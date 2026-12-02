@@ -25,7 +25,7 @@ try:
     from ...common.plots import TimePlot, TimeViewport, Trace
     from ...common.theme import (UI_ACCENT, UI_BACKGROUND, UI_BORDER, UI_MUTED,
                                  UI_PLOT, UI_TEXT, configure_style)
-    from ...common.widgets import Tooltip, Collapsible, ScrollPane
+    from ...common.widgets import Tooltip, ScrollPane, submenu
     from .acquire import RATES
     from .configuration import (Configuration, ProcessingSettings, default_path,
                                 read_configuration, write_configuration)
@@ -95,13 +95,16 @@ class BiopacGUI:
 
     def _build(self):
         parent = self.host or self.root
-        header = ttk.Frame(parent, style="App.TFrame", padding=(18, 12))
-        header.pack(fill="x")
-        ttk.Label(header, text="BIOPAC", style="PlotTitle.TLabel", font=("Helvetica", 19, "bold")).pack(side="left")
-        ttk.Label(header, text="MP160 · EDA100C / BioNomadix EDA · native Linux",
-                  style="WorkspaceMuted.TLabel").pack(side="left", padx=18)
+        # The workspace panels (HEEPidermis, Shimmer) show no embedded header;
+        # keep the title bar for the standalone window only.
         self.status = tk.StringVar(value="Disconnected")
-        ttk.Label(header, textvariable=self.status, style="Workspace.TLabel").pack(side="right")
+        if not self.embedded:
+            header = ttk.Frame(parent, style="App.TFrame", padding=(18, 12))
+            header.pack(fill="x")
+            ttk.Label(header, text="BIOPAC", style="PlotTitle.TLabel", font=("Helvetica", 19, "bold")).pack(side="left")
+            ttk.Label(header, text="MP160 · EDA100C / BioNomadix EDA · native Linux",
+                      style="WorkspaceMuted.TLabel").pack(side="left", padx=18)
+            ttk.Label(header, textvariable=self.status, style="Workspace.TLabel").pack(side="right")
 
         body = ttk.Frame(parent, style="App.TFrame", padding=(12, 0, 12, 10))
         body.pack(fill="both", expand=True)
@@ -122,7 +125,7 @@ class BiopacGUI:
             sidebar.bind("<Configure>", lambda _e: sidebar_canvas.configure(scrollregion=sidebar_canvas.bbox("all")))
             sidebar_canvas.bind("<Configure>", lambda e: sidebar_canvas.itemconfigure(sidebar_window, width=e.width))
 
-        network = self._section(sidebar, "01  MP160 connection")
+        network = self._section(sidebar, "Connection")
         self.interface, self.ip, self.output_dir = tk.StringVar(), tk.StringVar(), tk.StringVar()
         interface_field = self._field(network, "Ethernet interface (blank = find on any)",
                                       self.interface, 0,
@@ -141,7 +144,7 @@ class BiopacGUI:
         self.device_text = tk.StringVar(value="No device connected")
         ttk.Label(network, textvariable=self.device_text, style="Muted.TLabel", wraplength=298).grid(row=5, column=0, sticky="w", pady=(6, 0))
 
-        hardware = self._section(sidebar, "02  Acquisition + manual hardware settings")
+        hardware = self._section(sidebar, "Acquisition + manual hardware settings")
         self.profile_var = tk.StringVar()
         self.profile_combo = self._field(hardware, "Hardware profile (manual preset)", self.profile_var, 0,
                                         values=tuple(PROFILE_CHOICES), readonly=True, group=self.hardware_widgets)
@@ -212,7 +215,7 @@ class BiopacGUI:
         # rows with their own parameter dialogs), not a BIOPAC configuration:
         # the raw stream is always exported unmodified with default analysis.
 
-        files = ttk.Frame(sidebar) if self.embedded else self._section(sidebar, "03  Files")
+        files = ttk.Frame(sidebar) if self.embedded else self._section(sidebar, "Files")
         ttk.Label(files, text="Autosave folder (next connection)", style="Muted.TLabel").pack(anchor="w")
         output_entry = ttk.Entry(files, textvariable=self.output_dir)
         output_entry.pack(fill="x", pady=(3, 6))
@@ -291,10 +294,9 @@ class BiopacGUI:
 
     @staticmethod
     def _section(parent, text):
-        section = ttk.LabelFrame(parent, text=text, padding=10)
-        section.pack(fill="x", pady=(0, 10))
-        section.columnconfigure(0, weight=1)
-        return section
+        # Shared nested-section look, defined once in common.widgets so every
+        # device menu is built from the same code.
+        return submenu(parent, text)
 
     @staticmethod
     def _field(parent, label, variable, row, *, values=None, readonly=False, group=None):
@@ -767,7 +769,11 @@ class BiopacGUI:
     def export_csv(self, path=None):
         if not self.recording.samples or self.save_future is not None:
             return
-        path = path or filedialog.asksaveasfilename(parent=self.root, title="Save recording (rename CSV and sidecars)", defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        path = path or filedialog.asksaveasfilename(
+            parent=self.root, title="Save recording (rename CSV and sidecars)", defaultextension=".csv",
+            initialdir=str(self.session_path.parent if self.session_path
+                           else Path(__file__).resolve().parents[2] / "outs"),
+            filetypes=[("CSV", "*.csv")])
         if not path:
             return
         if self.session_path is not None:
@@ -811,11 +817,6 @@ class BiopacGUI:
     def apply_configuration(self, values):
         self._set_configuration(Configuration.parse(values))
 
-    def set_decomposition(self, algorithm, smoothing, prominence):
-        self.processing = replace(self.processing, algorithm=algorithm,
-                                  smoothing=smoothing, prominence=prominence)
-        self.analysis_key = None
-
     def load_config(self, path=None):
         if self.state != "disconnected" or self.pending:
             return
@@ -850,8 +851,7 @@ class BiopacGUI:
         recording = SimpleNamespace(samples=self.recording.samples, times=self.recording.times,
                                     segments=self.recording.segments.copy())
         data = SimpleNamespace(recording=recording, processing=self.processing,
-                               analysis=self.analysis, count=len(recording.times),
-                               compute_analysis=bool({"tonic_uS", "phasic_uS"}.intersection(requested)))
+                               analysis=self.analysis, count=len(recording.times))
         return SimpleNamespace(get_series=partial(BiopacGUI.get_series, data),
                                invalid_spans=partial(BiopacGUI.invalid_spans, data),
                                signals=lambda: BiopacGUI.signals(None),
@@ -886,14 +886,6 @@ class BiopacGUI:
             "voltage_V": {"times": selected_times, "values": volts if average else raw_v, "segments": identities},
             "conductance_uS": {"times": selected_times, "values": conductance if average else raw_g, "segments": identities},
         }
-        analysis = self.analysis
-        if getattr(self, "compute_analysis", False):
-            analysis = analyze_recording(selected, **asdict(self.processing))
-        if analysis.get("times"):
-            series["tonic_uS"] = {"times": analysis.get("times", []), "values": analysis.get("tonic", []),
-                                  "segments": analysis.get("segments")}
-            series["phasic_uS"] = {"times": analysis.get("times", []), "values": analysis.get("phasic", []),
-                                   "segments": analysis.get("segments")}
         return series
 
     def invalid_spans(self, low=None, high=None):
@@ -913,12 +905,15 @@ class BiopacGUI:
                 and (high is None or start <= high)]
 
     def signals(self) -> dict[str, dict]:
-        """Signal catalogue for the workspace signal-selection table."""
+        """Signal catalogue for the workspace signal-selection table.
+
+        Tonic/phasic is not offered here: it is a workspace feature row
+        ("features" source) computed from a conductance signal, not a
+        magnitude the amplifier measures.
+        """
         return {
             "voltage_V": {"label": "Amplifier voltage", "unit": "V"},
             "conductance_uS": {"label": "Skin conductance", "unit": "µS", "primary": True},
-            "tonic_uS": {"label": "Tonic conductance", "unit": "µS"},
-            "phasic_uS": {"label": "Phasic conductance", "unit": "µS"},
         }
 
     def save_recording(self):
