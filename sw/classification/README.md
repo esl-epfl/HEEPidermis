@@ -51,6 +51,16 @@ non-stress condition is class `not stress`. An annotation timestamp starts a
 class that holds until the next timestamp; interval end markers restore `-1`,
 giving half-open intervals.
 
+The `Discard intervals (s)` parameter (`TSP_DISCARD` in `tools/ts_params.py`,
+a list of half-open `(start, end)` pairs in the recording's time units) marks
+intervals that must never contribute to training, testing or scoring, such as
+artifacts, electrode movement or interruptions. The conversion stage marks the
+samples inside them invalid, feature extraction never interpolates gaps across
+them (a Discard boundary always splits the processing, so no window combines
+data from both sides), windows overlapping them get `Valid = 0` and label `-1`,
+and the SzCORE scoring removes them from the reference and hypothesis durations
+so they count neither as detections nor as false alarms.
+
 ### Scoring
 
 `classification/scoring.py` computes the performance metrics of the
@@ -176,8 +186,19 @@ python -m sw.classification.datasets.download_physionet
 python -m sw.classification.datasets.raw_to_timeseries physionet
 python -m sw.classification.datasets.download_case
 python -m sw.classification.datasets.raw_to_timeseries case [--arousal-threshold 5.0]
-python -m sw.classification.datasets.raw_to_timeseries gui <recording.csv> --name <subject>
+python -m sw.classification.datasets.raw_to_timeseries gui <recording.csv> --name <subject> [--device heepidermis|biopac|shimmer]
 ```
+
+The `gui` converter imports a workspace CSV saved by the measurement GUI.
+The source device is taken from the CSV's `workspace_device` column:
+HEEPidermis is preferred when present, otherwise the single device found is
+used, and a multi-device recording requires `--device heepidermis|biopac|shimmer`
+to pick one. GUI region
+annotations drive the labels: **Positive** regions become the `stress` class,
+unmarked time stays `not stress` baseline, and **Discard** regions are
+excluded from processing through `Discard intervals (s)` as described above.
+When a recording carries no regions, the automatic MIST `stress start/end`
+event labels are used instead.
 
 Model persistence: `save_model`/`load_model` in
 `classification/features_to_classification.py` store the fitted pipeline

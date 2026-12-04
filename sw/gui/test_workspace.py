@@ -3,6 +3,7 @@
 import csv
 import sys
 import tempfile
+import threading
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -96,6 +97,67 @@ class LoadCsvTests(unittest.TestCase):
         path = self.directory / name
         path.write_text(header + "\n1,2,3\n")
         return path
+
+    def test_native_load_prepares_off_tk_and_installs_once(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        ui_thread = threading.get_ident()
+        prepared = object()
+        threads = []
+
+        class PreparedPanel(SessionPanel):
+            def prepare_recording(self, path):
+                threads.append(threading.get_ident())
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("Test did not release the loader")
+                return prepared
+
+            def load_prepared_recording(self, path, data):
+                threads.append(threading.get_ident())
+                self.data = data
+                self.paths.append(path)
+                return path
+
+        ws = self.workspace
+        panel = PreparedPanel("biopac")
+        ws.panels["biopac"] = panel
+        path = self.write("native.csv", "time_s,adc_count")
+        with patch.object(app.filedialog, "askopenfilename", return_value=str(path)):
+            ws.load_csv()
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(panel.paths, [])
+        # Tk can process interaction while the reader is deliberately blocked.
+        callbacks = []
+        self.root.after(0, lambda: callbacks.append(True))
+        self.root.update()
+        self.assertEqual(callbacks, [True])
+        release.set()
+        ws.file_future.result(timeout=5)
+        ws._finish_file_operation()
+        self.assertIs(panel.data, prepared)
+        self.assertEqual(panel.paths, [str(path)])
+        self.assertNotEqual(threads[0], ui_thread)
+        self.assertEqual(threads[1], ui_thread)
+
+    def test_close_releases_tcl_only_grab_before_cleanup(self):
+        ws = self.workspace
+        # Ttk popdowns can own a grab without a corresponding Python widget.
+        self.root.tk.call("toplevel", ".test_modal")
+        self.root.tk.call("grab", "set", ".test_modal")
+        self.root.update_idletasks()
+        observations = []
+
+        def save():
+            observations.append((self.root.tk.call("grab", "current"), self.root.state(),
+                                 self.root.tk.call("wm", "state", ".test_modal")))
+
+        with patch.object(ws, "_save_state", side_effect=save), patch.object(ws, "close"), \
+                patch.object(self.root, "destroy"), patch.object(ws, "_exit_after_grace"):
+            ws._on_close()
+        grab, root_state, modal_state = observations[0]
+        self.assertFalse(grab)
+        self.assertEqual((root_state, modal_state), ("withdrawn", "withdrawn"))
 
     def test_header_detection(self):
         heepidermis = self.write("he.csv", "time_s,vco_p_uV,vco_n_uV,delta_v_uV,conductance_uS")
@@ -389,6 +451,71 @@ class LoadCsvTests(unittest.TestCase):
         ws._annotation_field_return()
         ws._annotation_edit_accept()
         self.assertEqual([(a.time, a.label) for a in ws.annotations], [(4.0, "renamed")])
+
+    def test_region_edges_edit_cancel_and_clear(self):
+        ws = self.workspace
+        ws.annotation_kind_var.set("Positive")
+        ws.viewport.cursor = 10.
+        ws._region_cursor(False)
+        ws.viewport.cursor = 30.
+        ws._on_plot_click(SimpleNamespace(annotation_lines=[]), 30.)
+        ws._region_cursor(True)
+        ws._annotation_add()
+        region = ws.annotations[0]
+        self.assertEqual((region.time, region.end, region.category), (10., 30., "Positive"))
+        # Positive regions take the selected menu color (green by default),
+        # and picking a color with the region selected re-colors it at once.
+        self.assertEqual(region.color, "#4caf50")
+        ws._set_annotation_color("#ff6b6b")
+        self.assertEqual(region.color, "#ff6b6b")
+        ws._annotation_edit()
+        ws.annotation_kind_var.set("Discard")
+        ws.annotation_end_var.set("40")
+        self.assertEqual((region.end, region.category), (40., "Discard"))
+        self.assertEqual(region.color, "#999999")  # Discard is always grey.
+        ws._annotation_edit_finish(cancel=True)
+        self.assertEqual((region.time, region.end, region.category), (10., 30., "Positive"))
+        ws._annotation_edit()
+        ws.annotation_kind_var.set("Discard")
+        ws.annotation_end_var.set("40")
+        ws._annotation_edit_finish(cancel=False)
+        self.assertEqual((region.end, region.category), (40., "Discard"))
+        # Picking a color while a Discard region is selected leaves it grey
+        # and keeps the choice for the next Positive region.
+        ws._set_annotation_color("#2467d6")
+        self.assertEqual(region.color, "#999999")
+        self.assertEqual(ws.annotation_color, "#2467d6")
+        ws._render_frame([], [])
+        self.assertTrue(ws.clear_recording())
+        self.assertEqual(ws.annotations, [])
+        self.assertEqual(ws.viewport.latest, 0.)
+        self.assertTrue(all(not plot.annotation_lines for plot in ws.row_plots.values()))
+
+    def test_repeated_edit_and_overwrite_preserves_rows_and_regions(self):
+        self.session_panels()
+        ws = self.workspace
+        ws.add_signal_row("features", "Tonic conductance", source_a="heepidermis:conductance_uS",
+                          smoothing=7, prominence=.13)
+        ws.annotations = [app.Annotation(0., "Positive", end=1., category="Positive")]
+        expected = ws._workspace_state()
+        path = self.directory / "roundtrip.csv"
+        for generation in range(4):
+            ws.annotations[0].description = f"edit {generation}, µS\nmultiline"
+            with patch.object(app.filedialog, "asksaveasfilename", return_value=str(path)):
+                ws.save_all()
+            ws.file_future.result(timeout=20)
+            ws._finish_file_operation()
+            with patch.object(app.filedialog, "askopenfilename", return_value=str(path)):
+                ws.load_csv()
+            ws.file_future.result(timeout=20)
+            ws._finish_file_operation()
+            self.assertEqual(ws._workspace_state(), expected)
+            self.assertEqual(len(ws.annotations), 1)
+            self.assertEqual(ws.annotations[0].end, 1.)
+            self.assertEqual(ws.annotations[0].description, f"edit {generation}, µS\nmultiline")
+            self.assertEqual(len(ws.recording_directories), 1)
+        for directory in ws.recording_directories:
+            directory.cleanup()
 
     def test_annotation_click_selects_within_one_percent_of_the_window(self):
         ws = self.workspace

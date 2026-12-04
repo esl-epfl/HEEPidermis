@@ -481,7 +481,10 @@ class ShimmerGUI:
         self.dirty = True
 
     def _event(self, kind, payload):
-        if kind == "state":
+        if kind == "preview":
+            self.clear_recording()
+            self.source_text.set("DEMO · rolling 5 minutes · not saved")
+        elif kind == "state":
             self.state = payload
             if payload not in ("connecting", "verifying"):
                 self.pending = False
@@ -519,6 +522,9 @@ class ShimmerGUI:
         elif kind == "samples":
             try:
                 self.recording.append(*payload)
+                if getattr(self, "preview", False):
+                    from ...common.preview import trim_recording
+                    trim_recording(self.recording)
             except ValueError as error:
                 self.notice.set(f"{error} — reconnect the device if this repeats.")
             self.viewport.update(self.recording.times[-1] if self.recording.times else 0.0)
@@ -641,18 +647,29 @@ class ShimmerGUI:
         except (OSError, ValueError, TypeError) as error:
             self.notice.set(f"Load failed: {error}")
             return None
+        return self.load_prepared_recording(path, (recording, metadata))
+
+    @staticmethod
+    def prepare_recording(path):
+        return load_recording(path)
+
+    def load_prepared_recording(self, path, prepared):
         self._reset_history()
-        self.recording, self.metadata = recording, metadata
+        self.recording, self.metadata = prepared
         self.session_path = None
-        self.viewport.update(recording.times[-1])
+        self.viewport.update(self.recording.times[-1])
         self.source_text.set(f"Loaded: {path}")
-        self._log(f"Loaded {len(recording.samples):,} samples from {path}.")
+        self._log(f"Loaded {len(self.recording.samples):,} samples from {path}.")
         return path
 
     def clear_recording(self):
         self._reset_history()
         self.session_path = None
         self.source_text.set("No recording loaded")
+
+    def set_preview(self, enabled):
+        self.preview = enabled
+        self.worker.submit("preview", enabled=enabled)
 
     def recording_snapshot(self):
         samples, count = self.recording.samples, len(self.recording.samples)

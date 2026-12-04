@@ -36,7 +36,7 @@ difference with evaluate_test, which drops such windows instead.
 
 import numpy as np
 
-from ..tools.ts_params import TSP_CLASSES, TSP_END_S, TSP_WINDOW_S
+from ..tools.ts_params import TSP_CLASSES, TSP_DISCARD, TSP_END_S, TSP_WINDOW_S
 
 SAMPLE_RATE_HZ = 1.0  # SzCORE recommendation: labels every second.
 
@@ -128,6 +128,23 @@ def _scoring_duration(annotations, hypothesis):
     return max(reference_end, max((end for _, end in hypothesis), default=0.))
 
 
+def _eligible_blocks(annotations, duration):
+    blocks, cursor = [], 0.
+    for start, end in _merge_spans(annotations.params.get(TSP_DISCARD, []), 0.):
+        start, end = max(0., min(duration, start)), max(0., min(duration, end))
+        if start > cursor:
+            blocks.append((cursor, start))
+        cursor = max(cursor, end)
+    if cursor < duration:
+        blocks.append((cursor, duration))
+    return blocks
+
+
+def _clip_spans(spans, blocks):
+    return [(max(a, start), min(b, end)) for start, end in blocks for a, b in spans
+            if a < end and b > start]
+
+
 def _metrics_from_counts(tp, fp, reference_events, duration_s):
     """SzCORE metrics: sensitivity, precision, F1 and false alarms per 24 h.
 
@@ -167,7 +184,9 @@ def sample_scoring(prediction, annotations, positive="stress", rate_hz=SAMPLE_RA
     reference = annotation_stress_spans(annotations, positive)
     hypothesis = prediction_stress_spans(prediction, positive)
     duration_s = _scoring_duration(annotations, hypothesis)
-    tp, fp, fn = _sample_counts(reference, hypothesis, rate_hz, duration_s)
+    blocks = _eligible_blocks(annotations, duration_s)
+    tp, fp, fn = _sample_counts(_clip_spans(reference, blocks), _clip_spans(hypothesis, blocks), rate_hz, duration_s)
+    duration_s = sum(end - start for start, end in blocks)
     scores = _metrics_from_counts(tp, fp, tp + fn, duration_s)
     return {"tp": tp, "fp": fp, "fn": fn, "duration_s": duration_s, "rate_hz": rate_hz, **scores}
 
@@ -186,22 +205,24 @@ def event_scoring(prediction, annotations, positive="stress", parameters=None):
     reference = annotation_stress_spans(annotations, positive)
     hypothesis = prediction_stress_spans(prediction, positive)
     duration_s = _scoring_duration(annotations, hypothesis)
-    reference = _split_spans(_merge_spans(reference, parameters.min_duration_between_events_s),
-                             parameters.max_event_duration_s)
-    hypothesis = _split_spans(_merge_spans(hypothesis, parameters.min_duration_between_events_s),
-                              parameters.max_event_duration_s)
-    extended = [(max(0., start - parameters.tolerance_start_s),
-                 min(duration_s, end + parameters.tolerance_end_s)) for start, end in reference]
-    detected = []
-    for span in extended:
-        coverage = sum(_overlap(span, event) for event in hypothesis)
-        if coverage / (span[1] - span[0]) > parameters.min_overlap + 1e-6:
-            detected.append(span)
-    tp = len(detected)
-    fp = sum(1 for event in hypothesis if all(_overlap(event, span) == 0. for span in detected))
-    scores = _metrics_from_counts(tp, fp, len(reference), duration_s)
-    return {"tp": tp, "fp": fp, "reference_events": len(reference),
-            "missed_events": len(reference) - tp, "duration_s": duration_s, **scores}
+    blocks = _eligible_blocks(annotations, duration_s)
+    tp = fp = reference_count = 0
+    for low, high in blocks:
+        ref = _split_spans(_merge_spans(_clip_spans(reference, [(low, high)]),
+                           parameters.min_duration_between_events_s), parameters.max_event_duration_s)
+        hyp = _split_spans(_merge_spans(_clip_spans(hypothesis, [(low, high)]),
+                           parameters.min_duration_between_events_s), parameters.max_event_duration_s)
+        extended = [(max(low, start - parameters.tolerance_start_s),
+                     min(high, end + parameters.tolerance_end_s)) for start, end in ref]
+        detected = [span for span in extended if
+                    sum(_overlap(span, event) for event in hyp) / (span[1] - span[0]) > parameters.min_overlap + 1e-6]
+        tp += len(detected)
+        fp += sum(1 for event in hyp if all(_overlap(event, span) == 0. for span in detected))
+        reference_count += len(ref)
+    duration_s = sum(end - start for start, end in blocks)
+    scores = _metrics_from_counts(tp, fp, reference_count, duration_s)
+    return {"tp": tp, "fp": fp, "reference_events": reference_count,
+            "missed_events": reference_count - tp, "duration_s": duration_s, **scores}
 
 
 def evaluate_szcore(predictions, annotations, positive="stress", rate_hz=SAMPLE_RATE_HZ,

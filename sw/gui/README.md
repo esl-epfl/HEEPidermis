@@ -20,7 +20,7 @@ The window is organized for wide screens:
   User annotations draw full-height vertical markers on every row.
 * **Bottom** — per-device report tabs on the left (output, messages, status),
   the **ANNOTATIONS** menu in the middle, and shared navigation on the right
-  (time zoom, live, save, load). The sash between the plots and the bottom bar
+  (time zoom, live, save, load, **CLEAR**, **Demo**). The sash between the plots and the bottom bar
   is draggable, so the reports and annotation menu can be given more vertical
   space when needed. A workspace **Messages** tab collects anything that could
   not be done (skipped recordings, unreadable rows, display errors).
@@ -82,10 +82,11 @@ workspace is saved (a CSV or a configuration), the selected test, the loaded
 configuration file and all form values are stored and restored on load.
 Only values that differ from the test's own defaults are passed as
 command-line flags, and **Launch options** accepts extra raw flags.
-Stroop and [MIST](tests/MIST/README.md) are implemented; MIST adds arithmetic
+Stroop, [MIST](tests/MIST/README.md) and [SSST](tests/SSST/README.md) are
+implemented; MIST adds arithmetic
 practice, rest, control and adaptive stress blocks, with keyboard/voice
 answers and the same colored markers and stress sounds.
-Placeholder folders (SSST — not implemented yet) still appear in the
+Placeholder folders (tests without a `spec.py`) still appear in the
 dropdown, but selecting one shows "No such test was found." and Open does
 nothing.
 
@@ -275,7 +276,11 @@ and all
 signal rows together**, over the full history available to the workspace at the
 snapshot. Export runs in the background while acquisition continues writing its
 original autosaves. The named snapshot is complete when the workspace status
-says it was saved; later samples belong to subsequent snapshots.
+says it was saved; later samples belong to subsequent snapshots. Saving over an
+existing workspace CSV is allowed and repeatable: the file is staged first and
+published with an atomic replace, so a failed save leaves the previous snapshot
+untouched and a load → modify → save cycle never pairs new data with stale
+settings. Saving over a device's own active autosave file is refused.
 
 Keep the following two files together:
 
@@ -291,7 +296,10 @@ Keep the following two files together:
   (`time_alignment.offsets_s`), and calibration/verification metadata needed
   to reload.
 
-The CSV's `workspace_kind` is `sample` for native data, `signal` for calculated
+The CSV's first row is a `workspace_kind="metadata"` record embedding the same
+settings as the sidecar, so the CSV is self-describing and an overwrite can
+never leave new data with an old sidecar. The `workspace_kind` is `sample` for
+native data, `signal` for calculated
 series, and `annotation` for user annotations. `workspace_device` identifies the
 source. Signal rows use
 `workspace_signal`, `time_s`, `workspace_value`, `workspace_unit`, and
@@ -302,11 +310,16 @@ their SDK column names. Transport-level UART logs and BIOPAC full-rate binary
 captures remain alongside the original device autosaves.
 
 **Load CSV…** restores the complete saved workspace in one operation, including
-the devices, signal table and annotations. All native
+the devices, signal table, annotations and every derived signal/comparison/feature
+row and classification output stored in the CSV, so a saved session reloads
+identically even when the original model file has moved. The file is parsed and
+every recording is prepared in the background (the status shows "Loading all
+devices and signals…"): the previously loaded plots stay visible and responsive
+until the new session is applied, so loading a long recording never freezes the
+workspace. All native
 recordings are validated before panels are changed. Stop HEEPidermis and
 disconnect BIOPAC before loading. Missing sidecars or incomplete recordings are
-reported rather than loading only part of the session. Choose a new filename
-when saving; existing workspace recordings are not overwritten.
+reported rather than loading only part of the session.
 
 For compatibility, Load CSV also imports older single-device CSVs, detecting
 HEEPidermis by `vco_p_uV` and BIOPAC by `adc_count`. Their native sidecars are
@@ -331,7 +344,9 @@ across the full menu height.
   in the marker color), **color**, **signal** association and **description**
   (kept in the menu; useful for notes) are set in the menu fields. Colors are
   picked from a discrete matrix (a luminosity ramp plus hue families) that
-  opens above the color button.
+  opens above the color button; the default is green. Picking a color with a
+  **Positive** region selected re-colors that region immediately; **Discard**
+  regions always stay grey.
 * **+ Add** inserts a marker at the shown timestamp with the current fields;
   it appears on the plots immediately.
 * **Edit** (only with a selected marker) applies field changes live; **Enter**
@@ -341,6 +356,29 @@ across the full menu height.
   re-creates it (e.g. after nudging the timestamp).
 * The list shows every annotation with its time and label; selecting one moves
   the inspect cursor to it, brings it into view and fills the fields.
+
+Region annotations mark a **time interval** instead of a single instant. The
+menu's kind box defaults to **Marker** (an instant); choosing **Discard** or
+**Positive** turns the annotation into a region:
+
+* **Discard** — the interval is bad data (artifacts, electrode movement,
+  interruptions). It is drawn as grey shading and is ignored by downstream
+  training/testing.
+* **Positive** — the interval is the training target (e.g. a stressor was
+  actually applied). Its shading is a dark tint of the color selected in the
+  menu (green by default), with the category label at full brightness.
+  Unmarked time is baseline.
+
+Create a region with the menu's **Set start** at the inspect cursor, move the
+cursor to the interval's end and press **Set end**, then **+ Add** with the kind
+chosen; the annotation list shows it as `start–end label`. Unlike point markers,
+clicking the plots never re-times a region — re-select it and use **Set
+start/Set end** to move its boundaries. Regions are exported with
+`annotation_category` and `annotation_end_s` CSV columns and restored by
+**Load CSV…**. `sw/classification`'s GUI import (see
+`sw/classification/README.md`) turns them into training labels: Positive
+intervals become the stress class, everything unmarked stays baseline, and
+Discard intervals are excluded from processing altogether.
 
 Annotations also have a permanent **annotations** row in the SIGNALS table. It
 has no trace color (each marker uses the color chosen in the menu) and its
@@ -393,7 +431,13 @@ Select an application and press **Build** to invoke `make jtag_build`. The green
 app. GDB loads and starts the target, then disconnects so JTAG can update the
 current and sampling rate during recording. The button becomes red **▮▮ PAUSE RECORDING** while recording; after pausing, it offers **Continue recording** if history remains, or **Start recording** after Reset.
 Pause closes the serial port and invokes `make jtag_close`. Closing the window also
-cleans up connections started by the GUI. **RESET** clears the plotted and
+cleans up connections started by the GUI; input focus is handed back to the
+desktop first, so keystrokes are never swallowed while devices are being shut
+down. The GUI also runs Tk without the desktop input-method bridge
+(`XMODIFIERS=@im=none`, set in `sw/gui/__init__.py`): on GNOME/X11, ibus can
+stall for a few seconds whenever a Tk client disconnects, leaving the whole
+desktop unable to type after any Tk window closes. Accents are unaffected —
+dead keys are composed by XKB, not ibus. **RESET** clears the plotted and
 in-memory history while paused; the next Start replaces `last_output.csv`.
 Use Save CSV first to retain a recording under a chosen name.
 
@@ -454,7 +498,15 @@ but do not enter conductance analysis or peak detection. The SDK is given the
 configured board clock and real hardware timing by the demo.
 
 The bottom row contains device **Output** and **Messages** reports plus shared
-**Navigation** and CSV actions. Firmware information starts with `[i]` on UART and appears in cyan with a timestamp;
+**Navigation** and CSV actions. **CLEAR** unloads the loaded recording from the
+workspace (plots, panels and annotations) without deleting any file on disk —
+use it to detach from a loaded CSV or to start fresh while keeping the saved
+snapshot. The **Demo · rolling 5 min** checkbutton beside it switches the whole
+workspace into a demonstration mode: every device records into a bounded
+5-minute rolling preview (nothing is written to autosaves or the workspace CSV),
+the plots follow a fixed 300 s window, and **Save CSV…** stays disabled for as
+long as the mode is on, so the demo can run for hours without filling memory or
+disk. Switching the mode off (or on) first clears the current recording. Firmware information starts with `[i]` on UART and appears in cyan with a timestamp;
 GUI guidance appears in amber. It includes rebuild/reset reminders, pending
 settings changes, acknowledgments, and acquisition feedback. The bottom output
 area has two columns: system/build/debug output on the left and the exact raw
@@ -496,7 +548,9 @@ is bypassed for plots, operating points and decomposition. The default moving av
 conductance line is calculated from the moving average of P − N. Set the
 averaging window to 1 to see the unfiltered signal. The x axes show seconds
 since recording started, including pauses and missing data. Use the **Time zoom −/+** buttons to adjust the visible
-time range, drag the horizontal scrollbar to review earlier samples, and press
+time range in fine steps (0.8×/1.25× per press); zooming keeps the inspect
+cursor at its place in the view, and in LIVE mode keeps the newest samples at
+the right edge. Drag the horizontal scrollbar to review earlier samples, and press
 **Live** to return to the newest data. The mouse wheel or a two-finger touchpad
 gesture scrolls vertically over the left menu and horizontally through time
 when the pointer is over the plots. Wheel gestures over entries, spinboxes,

@@ -37,10 +37,18 @@ class TimeViewport:
                                   max(0.0, self.latest - self.span)))
 
     def zoom(self, factor):
-        end = self.start + self.span
+        # The zoom pivots on the inspect cursor when one is set: its position
+        # inside the view stays fixed while the span changes. Without a cursor
+        # the right edge is kept, which in LIVE mode keeps the newest samples
+        # visible at the right while zooming in or out.
+        if self.cursor is None:
+            pivot, fraction = self.start + self.span, 1.0
+        else:
+            pivot = self.cursor
+            fraction = max(0.0, min(1.0, (self.cursor - self.start) / max(self.span, 1e-9)))
         self.span = max(1.0, min(7200.0, self.span * factor))
         if not self.follow:
-            self.start = max(0.0, end - self.span)
+            self.start = max(0.0, pivot - fraction * self.span)
         self.update(self.latest)
 
     def fractions(self):
@@ -260,6 +268,21 @@ class TimePlot(tk.Canvas):
         for a, b in self.areas:
             if b >= start and a <= end:
                 self.create_rectangle(x(max(a, start)), top, x(min(b, end)), bottom, fill="#6e2222", outline="")
+        # User training regions are distinct from inferred POSITIVE spans.
+        # Draw Discard last, matching its precedence during training/testing.
+        for stamp, annotation, selected in sorted(self.annotation_lines,
+                key=lambda item: getattr(item[1], "category", "") == "Discard"):
+            stop = getattr(annotation, "end", None)
+            if stop is not None and stop >= start and stamp <= end:
+                # Discard is fixed grey; Positive shading blends the color
+                # chosen in the annotation menu toward the canvas (the text
+                # keeps full brightness so the selection stays readable).
+                color = ("#505050" if annotation.category == "Discard"
+                         else blend(annotation.color or "#f08080", .42))
+                self.create_rectangle(x(max(stamp, start)), top, x(min(stop, end)), bottom,
+                                      fill=color, outline=annotation.color if selected else "")
+                self.create_text(x(max(stamp, start)) + 4, top + 10, anchor="w",
+                                 text=annotation.category, fill=annotation.color)
         for t in self.peaks:
             if start <= t <= end:
                 self.create_rectangle(x(max(start, t - 0.25)), top, x(min(end, t + 0.25)), bottom,

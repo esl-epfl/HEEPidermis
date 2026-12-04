@@ -218,5 +218,51 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(validate_configuration({}), {})   # Legacy bundles stay valid.
 
 
+class WorkerRevisionTests(unittest.TestCase):
+    """The inference worker must not rebuild source series when nothing changed."""
+
+    @staticmethod
+    def panel(revision):
+        from types import SimpleNamespace
+        import threading
+        import queue
+        from gui.sdk.classification.panel import ClassificationPanel
+        panel = ClassificationPanel.__new__(ClassificationPanel)
+        panel._lock = threading.Lock()
+        panel._results = queue.Queue()
+        panel.connected, panel.closed = True, False
+        panel._threshold_value, panel._model = .5, object()
+        panel._model_version, panel._fingerprint = 0, None
+        panel._source_value = "heepidermis:conductance_uS"
+        panel._model_path_value = "model.joblib"
+        panel._window_value, panel._step_value, panel._rate_value = 60., 15., 4.
+        snapshot = SimpleNamespace(revision=revision)
+        calls = []
+        snapshot.get_series = lambda: calls.append(1) or {
+            "conductance_uS": {"times": [0., 1.], "values": [2., 2.]}}
+        panel.series_provider = lambda: ({ "heepidermis": snapshot}, {})
+        return panel, calls
+
+    def test_unchanged_revision_skips_series_rebuild(self):
+        panel, calls = self.panel(revision=(7,))
+        panel._fingerprint = ("heepidermis:conductance_uS", (7,), .5, 0, "model.joblib",
+                              60., 15., 4., "")
+        self.assertTrue(panel._update_once())
+        self.assertEqual(calls, [])   # Series never rebuilt; no new windows.
+
+    def test_changed_revision_recomputes(self):
+        from unittest.mock import patch
+        from gui.sdk.classification import inference
+        panel, calls = self.panel(revision=(8,))
+        panel._fingerprint = ("heepidermis:conductance_uS", (7,), .5, 0, "model.joblib",
+                              60., 15., 4., "")
+        with patch.object(inference, "compute_outputs", return_value={"windows_valid": 0}) as compute:
+            self.assertTrue(panel._update_once())
+        self.assertEqual(calls, [1])
+        compute.assert_called_once()
+        kind, payload = panel._results.get_nowait()
+        self.assertEqual(kind, "outputs")
+
+
 if __name__ == "__main__":
     unittest.main()

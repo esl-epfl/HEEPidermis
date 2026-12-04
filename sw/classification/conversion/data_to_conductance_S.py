@@ -8,7 +8,7 @@ Algorithm and implementation references are listed in ../REFERENCES.md.
 import numpy as np
 
 from ..tools.timeseries import Timeseries
-from ..tools.ts_params import TSP_CHANNELS, TSP_MAGNITUDE, TSP_SUBJECT, TSP_UNITS
+from ..tools.ts_params import TSP_CHANNELS, TSP_DISCARD, TSP_MAGNITUDE, TSP_SUBJECT, TSP_UNITS
 
 
 def normalized_conductance(conductance):
@@ -68,6 +68,8 @@ def data_to_conductance_S(data):
     if "valid" in channels:
         valid = channel("valid", "validity", {"1": 1.})
         values[valid != 1] = np.nan
+    for start, end in data.params.get(TSP_DISCARD, ()):
+        values[(data.time >= start) & (data.time < end)] = np.nan
     result = Timeseries(data.name, values, data.time)
     result.params.update(data.params)
     result.params[TSP_MAGNITUDE], result.params[TSP_UNITS] = "conductance", "S"

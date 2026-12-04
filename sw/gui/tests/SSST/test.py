@@ -82,6 +82,7 @@ class Test(CognitiveTest):
         self._phases = phases(self.config)
         self._index = -1
         self._phase = None
+        self._section = None
         self._deadline = None
         self._phase_started = 0.0
         self._media = MediaPlayer()
@@ -119,6 +120,24 @@ class Test(CognitiveTest):
         self._active_line = None      # (index, text) of the line being sung
         self._line_start = 0          # Recognition finals where the line began
         self._song_folder = Path(self.config.songs_dir).expanduser() if self.config.songs_dir else SONGS_DIR
+
+    def mark(self, label, **details):
+        # Keep the standard diagnostic feed, but only six section boundaries
+        # become recording timeline markers (no per-phrase/lyric clutter).
+        details["workspace_marker"] = label in {
+            name + suffix for name in ("reading aloud", "Pitch", "Song")
+            for suffix in (" start", " end")}
+        return super().mark(label, **details)
+
+    def _set_section(self, section, **details):
+        if section == self._section:
+            return
+        if self._section:
+            details.setdefault("skipped", getattr(self, "_last_phase_skipped", False))
+            self.mark(self._section + " end", color="yellow", **details)
+        self._section = section
+        if section:
+            self.mark(section + " start", color="yellow")
 
     def _begin(self):
         self._root.title("Voice recognition and matching")
@@ -242,6 +261,7 @@ class Test(CognitiveTest):
         if self._phase is None:
             return
         phase = self._phase
+        self._last_phase_skipped = skipped
         self._poll_voice()
         if phase.name == "read":
             text = " ".join(self._final_text + ([self._partial] if self._partial else []))
@@ -302,6 +322,8 @@ class Test(CognitiveTest):
         self.mark(f"SSST {phase.name} end", color="yellow", trial=phase.trial,
                   skipped=skipped, aborted=aborted)
         self._phase = None
+        if aborted:
+            self._set_section(None, aborted=True)
 
     def _advance(self, skipped=False):
         previous = self._phase.name if self._phase else ""
@@ -333,6 +355,10 @@ class Test(CognitiveTest):
         self._enter(phase, preserve_clip=preserve_clip)
 
     def _enter(self, phase, preserve_clip=False):
+        section = ("reading aloud" if phase.name in ("neutral countdown", "read", "read verdict")
+                   else "Pitch" if phase.name in ("tone listen", "tone matching", "tone verdict")
+                   else "Song" if phase.name in ("preparation", "singing") else None)
+        self._set_section(section)
         self._phase, self.state = phase, phase.name
         now = time.monotonic()
         self._phase_started = now
@@ -492,6 +518,7 @@ class Test(CognitiveTest):
             self.mark("singing feedback", color="red", scripted=True, text=self._last_feedback)
 
     def _show_summary(self):
+        self._set_section(None)
         self._media.stop()
         if self._voice:
             self._voice.stop()

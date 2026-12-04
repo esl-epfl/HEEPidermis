@@ -9,7 +9,8 @@ from types import SimpleNamespace
 from ...common.background import submit
 from ...common.recording import rename_recording
 import bisect
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from ...common.preview import DisplayQueue, WINDOW_S
 from datetime import datetime
 import math
 import os
@@ -912,7 +913,8 @@ class VCOGui:
             width = min(1800, max(1100, root.winfo_screenwidth() - 80))
             height = min(950, max(700, root.winfo_screenheight() - 100))
             self.root.geometry(f"{width}x{height}")
-        self.events: queue.Queue[tuple] = queue.Queue()
+        self.events: queue.Queue[tuple] = DisplayQueue()
+        self.preview = False
         self.samples: list[Sample] = []
         self.times: list[float] = []
         self.uart_lines: list[str] = []
@@ -1175,19 +1177,59 @@ class VCOGui:
         if not filename:
             return
         try:
-            samples = read_recording(filename, self._requested_current_na() / 1000)
-            sidecar = recording_configuration_path(filename)
-            recording_configuration = read_configuration(sidecar) if sidecar.exists() else None
-            uart_sidecar = recording_uart_path(filename)
-            recording_uart = (uart_sidecar.read_text(encoding="utf-8", errors="replace").splitlines()
-                              if uart_sidecar.exists() else [])
-            if recording_configuration is not None:
-                validate_configuration(recording_configuration, self._configuration_choices(), len(SAMPLING_RATES_HZ))
-            with open(filename, newline="", encoding="utf-8-sig") as stream:
-                missing_current = "injected_current_uA" not in (csv.DictReader(stream).fieldnames or ())
+            prepared = self.prepare_recording(filename, self._configuration_snapshot(),
+                                              self._requested_current_na() / 1000)
         except (OSError, ValueError, csv.Error) as error:
             self._log(f"Could not load recording: {error}")
             return
+        return self.load_prepared_recording(filename, prepared)
+
+    @staticmethod
+    def prepare_recording(filename, configuration, default_current_ua=0.52):
+        samples = read_recording(filename, default_current_ua)
+        return VCOGui.prepare_loaded_recording(filename, samples, configuration)
+
+    @staticmethod
+    def prepare_loaded_recording(filename, samples, configuration):
+        """Build offline indexes and screen samples without accessing Tk."""
+        sidecar = recording_configuration_path(filename)
+        saved = read_configuration(sidecar) if sidecar.exists() else None
+        if saved is not None:
+            saved = validate_configuration(saved, VCOGui._configuration_choices(None), len(SAMPLING_RATES_HZ))
+        settings = {**configuration, **(saved or {})}
+        uart_sidecar = recording_uart_path(filename)
+        uart = (uart_sidecar.read_text(encoding="utf-8", errors="replace").splitlines()
+                if uart_sidecar.exists() else [])
+        with open(filename, newline="", encoding="utf-8-sig") as stream:
+            missing_current = "injected_current_uA" not in (csv.DictReader(stream).fieldnames or ())
+        data = SimpleNamespace(samples=samples, times=[sample.time_s for sample in samples],
+            history=RecordingHistory(), memory_used=0, memory_entries=[],
+            segment_id=max(sample.segment for sample in samples) + 1,
+            offset_uv=settings.get("voltage_offset_mv", 0.) * 1000,
+            motion_detector=MotionDetector(settings.get("motion_enabled", True),
+                settings.get("motion_window", 2.), settings.get("motion_threshold_mv", 1.) * 1000,
+                settings.get("motion_correlation", .8)))
+        for name in ("prefix_p", "prefix_n", "prefix_delta", "prefix_current", "prefix_p_hz",
+                     "prefix_n_hz", "prefix_p_hz_count", "prefix_n_hz_count"):
+            setattr(data, name, [0])
+        for index, sample in enumerate(samples):
+            if index:
+                previous = samples[index - 1]
+                tolerance = max(3.0, 2.5 / previous.sample_hz)
+                if sample.time_s - previous.time_s > tolerance:
+                    data.history.change(previous.time_s + min(tolerance, 1 / previous.sample_hz), "missing")
+            data.history.change(sample.time_s, "recording")
+            VCOGui._append_prefixes(data, sample)
+            VCOGui._screen_sample(data, sample, index)
+            if sample.stored_bytes:
+                data.memory_used += sample.stored_bytes
+                data.memory_entries.append((sample.time_s, sample.stored_bytes, sample.source, sample.segment))
+        data.history.change(samples[-1].time_s, "paused")
+        return data, saved, uart, missing_current
+
+    def load_prepared_recording(self, filename, prepared):
+        data, recording_configuration, recording_uart, missing_current = prepared
+        samples = data.samples
         self.reset_history()
         if recording_configuration is not None:
             self._apply_configuration(recording_configuration)
@@ -1206,25 +1248,10 @@ class VCOGui:
         self.loaded_recording = Path(filename)
         self.uart_lines = recording_uart
         self._replace_uart_output(recording_uart)
-        self.samples = samples
-        self.times = [sample.time_s for sample in samples]
+        self.__dict__.update(vars(data))
         self._update_uart_title()
         self._update_dlc_options_visibility()
-        self.segment_id = max(sample.segment for sample in samples) + 1
-        self.history = RecordingHistory()
-        for index, sample in enumerate(samples):
-            if index:
-                previous = samples[index - 1]
-                tolerance = max(3.0, 2.5 / previous.sample_hz)
-                if sample.time_s - previous.time_s > tolerance:
-                    self.history.change(previous.time_s + min(tolerance, 1 / previous.sample_hz), "missing")
-            self.history.change(sample.time_s, "recording")
-            self._append_prefixes(sample)
-            if sample.stored_bytes:
-                self.memory_used += sample.stored_bytes
-                self.memory_entries.append((sample.time_s, sample.stored_bytes, sample.source, sample.segment))
-        self.history.change(samples[-1].time_s, "paused")
-        self._screening_changed()
+        self._analysis_changed()
         self.follow_latest = self.cursor_follows_live = False
         self.view_start = samples[0].time_s
         self.cursor_time = samples[0].time_s
@@ -2016,6 +2043,8 @@ class VCOGui:
     SERIES_NAMES = ("p_mv", "n_mv", "conductance_uS")
 
     def plot_snapshot(self, requested=()):
+        if getattr(self, "preview", False):
+            self._trim_preview()
         data = SimpleNamespace(**{name: getattr(self, name) for name in
             ("samples", "times", "prefix_p", "prefix_n", "prefix_delta", "prefix_current",
              "offset_uv", "filter_size", "SERIES_NAMES")})
@@ -2765,6 +2794,8 @@ class VCOGui:
         self._draw_capacity_bar()
 
     def _persist_sample(self, sample: Sample) -> None:
+        if getattr(self, "preview", False):
+            return
         if self.capture is not None:
             return  # Serial thread already flushed this sample, before the GUI saw it.
         try:
@@ -2799,6 +2830,32 @@ class VCOGui:
 
     def clear_recording(self):
         self.reset_history()
+
+    def set_preview(self, enabled):
+        self.reset_history()
+        self.preview = self.events.preview = enabled
+
+    def _trim_preview(self):
+        if not self.times:
+            return
+        cutoff = self.times[-1] - WINDOW_S
+        first = bisect.bisect_left(self.times, cutoff)
+        if not first:
+            return
+        # Snapshot readers keep the previous lists and sample objects intact.
+        self.samples = [replace(sample, processing_start=max(0, sample.processing_start - first))
+                        for sample in self.samples[first:]]
+        self.times = self.times[first:]
+        for name in ("prefix_p", "prefix_n", "prefix_delta", "prefix_current", "prefix_p_hz",
+                     "prefix_n_hz", "prefix_p_hz_count", "prefix_n_hz_count"):
+            prefix = getattr(self, name)
+            base = prefix[first]
+            setattr(self, name, [value - base for value in prefix[first:]])
+        self.memory_entries = [entry for entry in self.memory_entries if entry[0] >= cutoff]
+        self.history.spans = [(max(start, cutoff), end, status)
+                              for start, end, status in self.history.spans if end >= cutoff]
+        self.history.start = max(self.history.start, cutoff)
+        self.analysis_generation += 1
 
     def recording_snapshot(self):
         """Native CSV rows frozen to the current sample count; no Tk work in the iterator."""
@@ -2906,6 +2963,8 @@ class VCOGui:
     def _append_uart_output(self, message: str) -> None:
         line = message.rstrip("\r\n")
         self.uart_lines.append(line)
+        if getattr(self, "preview", False):
+            del self.uart_lines[:-TERMINAL_LINES]
         self._append_output(self.uart_terminal, line)
         if self.session_path is not None and self.capture is None:
             try:
@@ -3386,13 +3445,14 @@ class VCOGui:
         self.stop_reader = threading.Event()
         if self.capture is None:
             self.capture = SerialCapture(self)
-            self.session_path = self.capture.path
+            self.session_path = None if self.preview else self.capture.path
         else:
             self.capture.resume(self)
         self.reader_thread = threading.Thread(target=self._read_serial, args=(port, self.stop_reader),
                                               name="heepidermis-capture", daemon=True)
         self.reader_thread.start()
-        self.recording_path_text.set(f"Autosave: {self.session_path}")
+        self.recording_path_text.set("DEMO · rolling 5 minutes · not saved" if self.preview
+                                     else f"Autosave: {self.session_path}")
         self._log(f"Serial connected: {port.port} at {port.baudrate} baud")
         return True
 
@@ -3714,6 +3774,8 @@ class VCOGui:
                 if code == 0 and on_success:
                     on_success()
         now = time.monotonic()
+        if getattr(self, "preview", False):
+            self._trim_preview()
         self._update_timeline(now)
         self._start_analysis(now)
         if now-self.last_render_clock >= 0.2:
@@ -3733,10 +3795,13 @@ class VCOGui:
             self.root.after_cancel(self.configuration_save_job)
         self._persist_configuration()
         self.shutting_down = True
-        self._stop_serial()
+        self.stop_reader.set()
         self._terminate_processes()
 
         def cleanup() -> None:
+            # Some USB serial drivers block during close. Never do that while
+            # the Tk thread is handing focus back to the desktop.
+            self._stop_serial()
             if self.reader_thread is not None:
                 self.reader_thread.join()
             if self.capture is not None:
@@ -3766,6 +3831,7 @@ class SerialCapture(VCOGui):
     """
 
     def __init__(self, panel):
+        self.preview = getattr(panel, "preview", False)
         self.path = OUT_DIR / "last_output.csv"
         self.lock = threading.RLock()
         self.csv_file = self.uart_file = None
@@ -3799,6 +3865,8 @@ class SerialCapture(VCOGui):
         self.pending_dlc_config = None
 
     def open(self):
+        if self.preview:
+            return
         with self.lock:
             if self.csv_file is not None:
                 return
@@ -3813,7 +3881,8 @@ class SerialCapture(VCOGui):
 
     def feed(self, line, received_at):
         with self.lock:
-            self.uart_file.write(line + "\n")
+            if not self.preview:
+                self.uart_file.write(line + "\n")
             info = line[3:].strip() if line.startswith("[i]") else line
             banner, rate, supply = GSR_BANNER.match(info), SAMPLING_ACK.match(info), SUPPLY_ACK.match(info)
             if banner:
@@ -3860,6 +3929,8 @@ class SerialCapture(VCOGui):
             sample.difference_word = min(32767, max(-32768, int(counts) // (1 << sample.difference_shift)))
         self.samples.append(sample)
         self.samples = self.samples[-2:]
+        if self.preview:
+            return sample
         g = conductance_us(sample.delta_uv, current, self.offset_uv) if sample.analysis_valid else None
         self.writer.writerow((f"{elapsed:.6f}", p_uv, n_uv, sample.delta_uv, f"{g:.6g}" if g is not None else "",
                               p_hz if p_hz is not None else "", n_hz if n_hz is not None else "", f"{current:g}",

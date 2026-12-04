@@ -384,6 +384,16 @@ class ClassificationPanel:
             self._results.put(("status", f"Series provider failed: {error}"))
             return True
         snapshot = snapshots.get(device)
+        window, step, rate = self._window_value, self._step_value, self._rate_value
+        revision = getattr(snapshot, "revision", None)
+        fingerprint = (source, revision, threshold, version, self._model_path_value,
+                       window, step, rate, units.get(source, ""))
+        # Reconstructing all source samples can itself be expensive. Check the
+        # snapshot revision before requesting them, including processing and
+        # alignment changes, rather than redoing this work every idle poll.
+        with self._lock:
+            if revision is not None and fingerprint == self._fingerprint:
+                return True
         data = None
         try:
             if snapshot is not None:
@@ -395,9 +405,8 @@ class ClassificationPanel:
             self._results.put(("status", f"Waiting for source data: {source}"))
             return True
         times = data["times"]
-        window, step, rate = self._window_value, self._step_value, self._rate_value
-        fingerprint = (source, len(times), round(float(times[-1]), 6), threshold,
-                       version, self._model_path_value, window, step, rate)
+        if revision is None:
+            fingerprint += (len(times), round(float(times[-1]), 6))
         with self._lock:
             unchanged = fingerprint == self._fingerprint
         if unchanged:
@@ -413,8 +422,10 @@ class ClassificationPanel:
             self._results.put(("error", f"Inference failed: {error}"))
             return True
         with self._lock:
+            if version != self._model_version or not self.connected:
+                return True  # A clear/load/model change invalidated this worker result.
             self._fingerprint = fingerprint
-        self._results.put(("outputs", outputs))
+        self._results.put(("outputs", (version, outputs)))
         return True
 
     # ------------------------------------------------------------- poller
@@ -427,7 +438,10 @@ class ClassificationPanel:
             while True:
                 kind, payload = self._results.get_nowait()
                 if kind == "outputs":
+                    version, payload = payload
                     with self._lock:
+                        if version != self._model_version or not self.connected:
+                            continue
                         self._outputs = payload
                         self._revision += 1
                     windows = payload.get("windows_valid", 0)
@@ -497,11 +511,11 @@ class ClassificationPanel:
     def signals(self):
         with self._lock:
             model, outputs = self._model, self._outputs
-        if model is None:
+        if model is None and not outputs:
             return {}
         catalogue = {}
         features = outputs.get("features", {})
-        for name in model["feature_names"]:
+        for name in (model["feature_names"] if model is not None else features):
             catalogue[name] = {"label": name, "unit": features.get(name, {}).get("unit", "")}
         catalogue["margin"] = {"label": "SVM margin", "unit": "1"}
         catalogue["margin threshold"] = {"label": "Margin threshold", "unit": "1"}
@@ -528,13 +542,17 @@ class ClassificationPanel:
     def get_series(self, low=None, high=None):
         with self._lock:
             outputs = self._outputs
+        return self._series_from_outputs(outputs, low, high)
+
+    @classmethod
+    def _series_from_outputs(cls, outputs, low=None, high=None):
         series = {}
         for name, entry in outputs.get("features", {}).items():
-            series[name] = self._trim(entry, low, high)
-        series["margin"] = self._trim(outputs.get("margin", {"times": [], "values": []}), low, high)
-        series["margin threshold"] = self._trim(
+            series[name] = cls._trim(entry, low, high)
+        series["margin"] = cls._trim(outputs.get("margin", {"times": [], "values": []}), low, high)
+        series["margin threshold"] = cls._trim(
             outputs.get("margin_threshold", {"times": [], "values": []}), low, high)
-        decision = self._trim(outputs.get("decision", {"times": [], "values": []}), low, high)
+        decision = dict(cls._trim(outputs.get("decision", {"times": [], "values": []}), low, high))
         decision["kind"] = "decision"
         spans = outputs.get("decision", {}).get("spans", [])
         if low is not None or high is not None:
@@ -550,12 +568,13 @@ class ClassificationPanel:
             outputs = dict(self._outputs)
             revision = self._revision
         times = outputs.get("window_times", [])
+        catalogue = self.signals()
 
         def get_series(low=None, high=None):
-            return self.get_series(low, high)
+            return self._series_from_outputs(outputs, low, high)
 
         return SimpleNamespace(
-            get_series=get_series, signals=self.signals,
+            get_series=get_series, signals=lambda: catalogue,
             invalid_spans=lambda *_args: [],
             revision=(revision,),
             clock_origin=self.clock_origin,
@@ -584,8 +603,18 @@ class ClassificationPanel:
         if source and source != self.source.get():
             self.source.set(source)
         path = values.get("model_path", "")
-        if path and path != self.model_path.get() and Path(path).is_file():
-            self.set_model(path)   # Resets the numeric fields to the model's values.
+        if path != self.model_path.get():
+            if path and Path(path).is_file():
+                self.set_model(path)   # Resets the numeric fields to the model's values.
+            else:
+                # Never classify a loaded recording with a previous workspace's
+                # model just because the requested model file has moved.
+                self.clear_recording()
+                with self._lock:
+                    self._model = None
+                self.model_path.set(path)
+                self._model_path_value = path
+                self.summary.set("Model unavailable; saved outputs can still be viewed" if path else "")
         # Numeric fields after the model load, so saved values win over the
         # model's trained defaults.
         if "threshold" in values:
@@ -602,9 +631,32 @@ class ClassificationPanel:
     # --------------------------------------------------------- housekeeping
 
     def clear_recording(self):
+        self.disconnect()
         with self._lock:
             self._outputs, self._fingerprint = {}, None
+            self._model_version += 1
             self._revision += 1
+
+    def load_signals(self, series):
+        """Restore saved derived data without needing the original model file."""
+        self.clear_recording()
+        outputs = {"features": {key: value for key, value in series.items()
+                                if key not in ("margin", "margin threshold", "decision")},
+                   "threshold": self.current_threshold() or 0.0}
+        for name, key in (("margin", "margin"), ("margin threshold", "margin_threshold"),
+                          ("decision", "decision")):
+            outputs[key] = series.get(name, {"times": [], "values": []})
+        outputs["window_times"] = outputs["margin"]["times"]
+        decision = outputs["decision"]
+        decision["spans"] = [(stamp - self._window_value, stamp)
+                             for stamp, value in zip(decision["times"], decision["values"]) if value == 1]
+        with self._lock:
+            self._outputs = outputs
+            self._revision += 1
+        if self._model is not None:
+            self.connect()  # Re-analyze loaded samples and subsequent setting edits.
+        else:
+            self.status.set("Saved classification restored · load a model to recompute")
 
     def load_recording(self, path):
         return None   # Nothing native to load; outputs are recomputed from sources.

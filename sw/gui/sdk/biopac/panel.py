@@ -279,8 +279,9 @@ class BiopacGUI:
             self.time_scroll.pack(fill="x")
             navigation = ttk.Frame(workspace, style="Workspace.TFrame")
             navigation.pack(fill="x", pady=(6, 6))
-            ttk.Button(navigation, text="− Zoom", command=lambda: self._zoom(2)).pack(side="left")
-            ttk.Button(navigation, text="+ Zoom", command=lambda: self._zoom(0.5)).pack(side="left", padx=5)
+            # Same fine 0.8x/1.25x steps as the workspace zoom buttons.
+            ttk.Button(navigation, text="− Zoom", command=lambda: self._zoom(1.25)).pack(side="left")
+            ttk.Button(navigation, text="+ Zoom", command=lambda: self._zoom(0.8)).pack(side="left", padx=5)
             self.live_button = ttk.Button(navigation, text="Follow live", command=self.follow)
             self.live_button.pack(side="left")
             self.view_status = tk.StringVar()
@@ -537,7 +538,10 @@ class BiopacGUI:
         self.analysis_key, self.last_analysis, self.dirty = None, 0.0, True
 
     def _event(self, kind, payload):
-        if kind == "state":
+        if kind == "preview":
+            self.clear_recording()
+            self.source_text.set("DEMO · rolling 5 minutes · not saved")
+        elif kind == "state":
             self.state = payload
             if payload not in ("connecting", "verifying"):
                 self.pending = False
@@ -572,6 +576,9 @@ class BiopacGUI:
             self.metadata["clock_origin_monotonic_s"] = self.clock_origin
         elif kind == "samples":
             self.recording.append(*payload)
+            if getattr(self, "preview", False):
+                from ...common.preview import trim_recording
+                trim_recording(self.recording)
             if self.recording.times:
                 self.viewport.update(self.recording.times[-1])
             self.dirty = True
@@ -741,19 +748,30 @@ class BiopacGUI:
         except (OSError, ValueError, TypeError) as error:
             self.notice.set(f"Load failed: {error}")
             return
+        return self.load_prepared_recording(path, (recording, metadata))
+
+    @staticmethod
+    def prepare_recording(path):
+        return load_recording(path)
+
+    def load_prepared_recording(self, path, prepared):
         self._reset_history()
-        self.recording, self.metadata = recording, metadata
+        self.recording, self.metadata = prepared
         self.session_path = None
-        self.viewport.update(recording.times[-1])
+        self.viewport.update(self.recording.times[-1])
         self.source_text.set(f"Loaded: {path}")
         self.notice.set("Loaded a saved recording. Hardware controls are for future acquisition; imported sample calibration is unchanged.")
-        self._log(f"Loaded {len(recording.samples):,} samples from {path}.")
+        self._log(f"Loaded {len(self.recording.samples):,} samples from {path}.")
         return path
 
     def clear_recording(self):
         self._reset_history()
         self.session_path = None
         self.source_text.set("No recording loaded")
+
+    def set_preview(self, enabled):
+        self.preview = enabled
+        self.worker.submit("preview", enabled=enabled)
 
     def recording_snapshot(self):
         """Native samples plus calibration/verification metadata for a workspace save."""

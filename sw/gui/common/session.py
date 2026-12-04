@@ -8,6 +8,7 @@ All functions here run without Tk or acquisition-worker access.
 
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -18,15 +19,15 @@ PREFIX = ("workspace_kind", "workspace_device", "workspace_signal", "workspace_r
           "workspace_value", "workspace_unit", "workspace_segment")
 # Columns written for workspace_kind == "annotation" rows. Older GUI versions
 # simply ignore them; newer versions tolerate files where they are missing.
-ANNOTATION_COLUMNS = ("annotation_color", "annotation_description")
+ANNOTATION_COLUMNS = ("annotation_color", "annotation_description", "annotation_end_s", "annotation_category")
 
 
 def metadata_path(path):
     return Path(str(path) + ".workspace.json")
 
 
-def write_session(path, configuration, recordings, signals, annotations=()):
-    """Publish a complete snapshot. Existing recordings are never overwritten.
+def write_session(path, configuration, recordings, signals, annotations=(), overwrite=False):
+    """Stage a complete snapshot before atomic publication.
 
     ``annotations`` is an optional iterable of plain dicts with the keys
     ``time``, ``label``, ``description``, ``color`` and ``signal`` (an empty
@@ -34,14 +35,14 @@ def write_session(path, configuration, recordings, signals, annotations=()):
     """
     path = Path(path)
     sidecar = metadata_path(path)
-    if path.exists() or sidecar.exists():
+    if not overwrite and (path.exists() or sidecar.exists()):
         raise FileExistsError("Choose a new filename; a workspace recording already exists there.")
     columns = [*PREFIX, "workspace_label", *ANNOTATION_COLUMNS]
     for recording in recordings.values():
         columns.extend(name for name in recording["columns"] if name not in columns)
     if "time_s" not in columns:
         columns.append("time_s")
-    metadata = {"format": FORMAT, "version": 1, "configuration": configuration,
+    metadata = {"format": FORMAT, "version": 2, "configuration": configuration,
                 "recordings": {key: {name: value for name, value in recording.items() if name != "rows"}
                                for key, recording in recordings.items()}}
     # Stage both files before publishing either. Hard links provide no-clobber
@@ -53,6 +54,10 @@ def write_session(path, configuration, recordings, signals, annotations=()):
         with staged_csv.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=columns)
             writer.writeheader()
+            # The CSV is authoritative: metadata and samples are committed by
+            # one rename, so a crash cannot pair new data with old settings.
+            writer.writerow({"workspace_kind": "metadata", "workspace_value":
+                             json.dumps(metadata, ensure_ascii=False, allow_nan=False)})
             for device, recording in recordings.items():
                 for values in recording["rows"]():
                     writer.writerow({**dict(zip(recording["columns"], values)),
@@ -69,7 +74,9 @@ def write_session(path, configuration, recordings, signals, annotations=()):
                                  "workspace_label": str(annotation.get("label") or ""),
                                  "workspace_value": "", "workspace_unit": "",
                                  "annotation_color": str(annotation.get("color") or ""),
-                                 "annotation_description": str(annotation.get("description") or "")})
+                                 "annotation_description": str(annotation.get("description") or ""),
+                                 "annotation_end_s": annotation.get("end", ""),
+                                 "annotation_category": annotation.get("category", "")})
             for signal in signals:
                 data = signal["data"]
                 segments = data.get("segments")
@@ -81,16 +88,24 @@ def write_session(path, configuration, recordings, signals, annotations=()):
                                       "workspace_unit": signal.get("unit", ""),
                                       "workspace_label": labels[index] if labels is not None else "",
                                      "workspace_segment": segments[index] if segments is not None else ""})
-        os.link(staged_json, sidecar)
-        try:
-            os.link(staged_csv, path)
-        except BaseException:
-            sidecar.unlink()
-            raise
+            stream.flush()
+            os.fsync(stream.fileno())
+        if overwrite:
+            # Publish the self-contained CSV first. The sidecar is a convenient
+            # mirror only; readers prefer the committed embedded metadata.
+            os.replace(staged_csv, path)
+            os.replace(staged_json, sidecar)
+        else:
+            os.link(staged_json, sidecar)
+            try:
+                os.link(staged_csv, path)
+            except BaseException:
+                sidecar.unlink()
+                raise
     return path
 
 
-def read_session(path, validators, aliases=None):
+def read_session(path, validators, aliases=None, preparers=None):
     """Extract and validate every native recording before any panel is changed.
 
     ``aliases`` renames legacy device keys while reading (e.g.
@@ -99,8 +114,11 @@ def read_session(path, validators, aliases=None):
     """
     path = Path(path)
     aliases = aliases or {}
-    metadata = json.loads(metadata_path(path).read_text(encoding="utf-8"))
-    if not isinstance(metadata, dict) or metadata.get("format") != FORMAT or metadata.get("version") != 1:
+    with path.open(newline="", encoding="utf-8-sig") as stream:
+        first = next(csv.DictReader(stream), {})
+    metadata = (json.loads(first["workspace_value"]) if first.get("workspace_kind") == "metadata"
+                else json.loads(metadata_path(path).read_text(encoding="utf-8")))
+    if not isinstance(metadata, dict) or metadata.get("format") != FORMAT or metadata.get("version") not in (1, 2):
         raise ValueError("Unsupported workspace recording format")
     configuration, recordings = metadata.get("configuration"), metadata.get("recordings")
     if (not isinstance(configuration, dict) or configuration.get("version") != 1 or
@@ -119,51 +137,93 @@ def read_session(path, validators, aliases=None):
             target = Path(directory.name) / f"{device}.csv"
             files[device], counts[device] = target, 0
             streams[device] = target.open("w", newline="", encoding="utf-8")
-            writers[device] = csv.DictWriter(streams[device], fieldnames=columns)
-            writers[device].writeheader()
+            writers[device] = csv.writer(streams[device])
+            writers[device].writerow(columns)
             for suffix, values in recording.get("sidecars", {}).items():
                 if suffix not in (".json", ".configuration.json"):
                     raise ValueError("Unsupported recording sidecar")
                 Path(str(target) + suffix).write_text(json.dumps(values), encoding="utf-8")
         with path.open(newline="", encoding="utf-8-sig") as stream:
-            reader = csv.DictReader(stream)
-            if not set(PREFIX).issubset(reader.fieldnames or []):
+            reader = csv.reader(stream)
+            columns = next(reader, [])
+            if not set(PREFIX).issubset(columns):
                 raise ValueError("Not a workspace CSV")
+            positions = {name: index for index, name in enumerate(columns)}
+            native_columns = {device: [positions[name] for name in recording["columns"]]
+                              for device, recording in recordings.items()}
             # Recordings may come from other GUI versions with unknown or
             # missing columns; unreadable rows are skipped and counted so the
             # rest of the workspace still loads.
-            annotations, skipped_rows = [], 0
-            for row in reader:
-                kind = row.get("workspace_kind") or ""
+            annotations, saved_signals, skipped_rows = [], {}, 0
+            for values in reader:
+                if not values:
+                    continue
+                if len(values) < len(columns):
+                    values += [None] * (len(columns) - len(values))
+                kind = values[positions["workspace_kind"]] or ""
+                if kind == "metadata":
+                    continue
+                device = values[positions["workspace_device"]] or ""
+                device = aliases.get(device, device)
+                if kind == "sample" and device in writers:
+                    # Native rows need only their own columns. Most other rows
+                    # are recomputable signals: avoid a wide dict allocation
+                    # for every sample of every exported trace.
+                    writers[device].writerow([values[index] for index in native_columns[device]])
+                    counts[device] += 1
+                    continue
+                if kind == "signal" and (device != "classification" or values[positions["workspace_row"]]):
+                    continue
+                row = dict(zip(columns, values))
                 if kind == "annotation":
                     try:
-                        annotations.append({
+                        annotation = {
                             "time": float(row.get("time_s")),
                             "label": row.get("workspace_label") or "",
                             "color": row.get("annotation_color") or "#ffffff",
                             "description": row.get("annotation_description") or "",
                             "signal": (f"{row.get('workspace_device')}:{row.get('workspace_signal')}"
                                        if row.get("workspace_signal") else ""),
-                        })
+                            "end": float(row["annotation_end_s"]) if row.get("annotation_end_s") else None,
+                            "category": row.get("annotation_category") or "",
+                        }
+                        if (not math.isfinite(annotation["time"]) or annotation["time"] < 0
+                                or (annotation["end"] is not None and
+                                    (not math.isfinite(annotation["end"]) or annotation["end"] <= annotation["time"]
+                                     or annotation["category"] not in ("Discard", "Positive")))):
+                            raise ValueError("Invalid annotation interval")
+                        annotations.append(annotation)
                     except (TypeError, ValueError):
                         skipped_rows += 1  # Annotation without a usable timestamp.
                     continue
                 if kind == "signal":
+                    # Classification is model-derived, not a native recording.
+                    # Keep its saved outputs even if the model has moved away.
+                    if row.get("workspace_device") == "classification" and not row.get("workspace_row"):
+                        try:
+                            stamp, value = float(row["time_s"]), float(row["workspace_value"])
+                            entry = saved_signals.setdefault(row["workspace_signal"],
+                                {"times": [], "values": [], "unit": row.get("workspace_unit", "")})
+                            entry["times"].append(stamp)
+                            entry["values"].append(value)
+                        except (KeyError, TypeError, ValueError):
+                            skipped_rows += 1
                     continue  # Recomputed from native samples and the restored signal table.
-                device = aliases.get(row.get("workspace_device") or "",
-                                     row.get("workspace_device") or "")
-                if kind != "sample" or device not in writers:
-                    skipped_rows += 1  # Unknown record kind or device: keep what we can.
-                    continue
-                writers[device].writerow({name: row[name] for name in recordings[device]["columns"]})
-                counts[device] += 1
+                skipped_rows += 1  # Unknown record kind or device: keep what we can.
         for stream in streams.values():
             stream.close()
+        prepared = {}
         for device, target in files.items():
             if counts[device] != recordings[device]["count"]:
                 raise ValueError(f"Incomplete recording for {device}")
-            validators[device](target)
-        return directory, configuration, files, {"annotations": annotations, "skipped_rows": skipped_rows}
+            data = validators[device](target)
+            prepare = (preparers or {}).get(device)
+            prepared[device] = (prepare(target, data, configuration.get("devices", {}).get(device, {}))
+                                if prepare else data)
+        return directory, configuration, files, {"annotations": annotations,
+                                                  "classification": saved_signals,
+                                                  "prepared": prepared,
+                                                 "skipped_rows": skipped_rows}
     except BaseException:
         for stream in streams.values():
             stream.close()

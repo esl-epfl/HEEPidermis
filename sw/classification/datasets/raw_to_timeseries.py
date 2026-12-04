@@ -12,6 +12,7 @@ agreement (datasets/README.md).
 
 import argparse
 import csv
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 import shutil
@@ -21,7 +22,7 @@ from scipy.signal import decimate
 
 from ..tools.timeseries import Timeseries
 from ..tools.ts_params import (
-    TSP_CHANNELS, TSP_CLASSES, TSP_CITATION, TSP_END_S, TSP_MAGNITUDE, TSP_SOURCE, TSP_SUBJECT, TSP_UNITS,
+    TSP_CHANNELS, TSP_CLASSES, TSP_CITATION, TSP_DISCARD, TSP_END_S, TSP_MAGNITUDE, TSP_SOURCE, TSP_SUBJECT, TSP_UNITS,
 )
 from .download_physionet import BASE, CITATION, ROOT, TEST_SUBJECTS, TRAIN_SUBJECTS
 
@@ -85,13 +86,34 @@ def physionet_to_timeseries(folder, name=None):
     return data, annotations
 
 
-def gui_to_timeseries(path, name):
-    """Return voltage data and explicit MIST annotations; filename text is not a label."""
+def gui_to_timeseries(path, name, device=None):
+    """Import GUI regions and native samples on their shared workspace clock."""
     path = Path(path)
     with path.open(newline="", encoding="utf-8-sig") as stream:
         rows = list(csv.DictReader(stream))
+    metadata_row = next((row for row in rows if row.get("workspace_kind") == "metadata"), None)
+    sidecar = Path(str(path) + ".workspace.json")
+    metadata = (json.loads(metadata_row["workspace_value"]) if metadata_row else
+                json.loads(sidecar.read_text()) if sidecar.exists() else {})
+    offsets = metadata.get("configuration", {}).get("time_alignment", {}).get("offsets_s", {})
+    devices = {row.get("workspace_device", "heepidermis") for row in rows
+               if row.get("workspace_kind", "sample") == "sample"} - {"tests"}
+    device = device or ("heepidermis" if "heepidermis" in devices else next(iter(devices)) if len(devices) == 1 else None)
+    if device not in ("heepidermis", "biopac", "shimmer"):
+        raise ValueError("Select a native signal source with --device heepidermis, biopac or shimmer.")
     samples = [row for row in rows if row.get("workspace_kind", "sample") == "sample"
-               and row.get("workspace_device", "heepidermis") == "heepidermis"]
+               and row.get("workspace_device", "heepidermis") == device]
+    if device != "heepidermis":
+        if not samples:
+            raise ValueError("No native samples for " + device)
+        samples = sorted({float(row["time_s"]): row for row in samples}.values(), key=lambda row: float(row["time_s"]))
+        times = np.array([float(row["time_s"]) + offsets.get(device, 0.) for row in samples])
+        column = "conductance_us_nominal" if device == "biopac" else "conductance_us"
+        values = [float(row[column]) if row.get(column) else np.nan for row in samples]
+        data = Timeseries(name, values, times)
+        data.params.update({TSP_SUBJECT: name, TSP_SOURCE: path.name,
+                            TSP_MAGNITUDE: "conductance", TSP_UNITS: "uS"})
+        return data, _gui_annotations(data, rows, offsets)
     if not samples or not {"time_s", "vco_p_uV", "vco_n_uV"}.issubset(samples[0]):
         raise ValueError("No HEEPidermis samples with time_s, vco_p_uV and vco_n_uV.")
     # Duplicate dLC timestamps represent successive states; the last state is retained.
@@ -100,7 +122,7 @@ def gui_to_timeseries(path, name):
     def numbers(key, default=np.nan):
         return np.array([float(row[key]) if row.get(key, "") != "" else default for row in samples])
 
-    time = numbers("time_s")
+    time = numbers("time_s") + offsets.get(device, 0.)
     p, n = numbers("vco_p_uV"), numbers("vco_n_uV")
     difference = numbers("delta_v_uV") if "delta_v_uV" in samples[0] else p - n
     valid = np.ones(len(samples), dtype=bool)
@@ -128,19 +150,54 @@ def gui_to_timeseries(path, name):
     data.params.update({TSP_SUBJECT: name, TSP_CHANNELS: channels, TSP_SOURCE: path.name,
                         "Differential": "Exported measured differential; raw P-N retained separately"})
     data.params[TSP_MAGNITUDE], data.params[TSP_UNITS] = "voltage", "uV"
+    return data, _gui_annotations(data, rows, offsets)
+
+
+def _gui_annotations(data, rows, offsets):
+    regions = []
+    for row in rows:
+        if row.get("workspace_kind") != "annotation" or not row.get("annotation_category"):
+            continue
+        start, end = float(row["time_s"]), float(row["annotation_end_s"])
+        category = row["annotation_category"]
+        if not np.isfinite([start, end]).all() or end <= start or category not in ("Discard", "Positive"):
+            raise ValueError("Invalid GUI training region")
+        regions.append((start, end, category))
+    if regions:
+        # Explicit regions override automatic task labels; unmarked time is baseline.
+        first = float(data.time[0])
+        last = float(data.time[-1]) + (float(np.median(np.diff(data.time))) if len(data.time) > 1 else 1.)
+        edges = sorted({first, last} | {max(first, min(last, value))
+                                       for start, end, _ in regions for value in (start, end)})
+        labels = []
+        for start in edges[:-1]:
+            active = {category for a, b, category in regions if a <= start < b}
+            labels.append(-1 if "Discard" in active else 1 if "Positive" in active else 0)
+        # Coalesce identical adjacent labels so windows crossing overlapping
+        # Positive regions are still eligible for training.
+        changes = [i for i, label in enumerate(labels) if i == 0 or label != labels[i - 1]]
+        annotations = Timeseries("ann_" + data.name, [labels[i] for i in changes] + [-1],
+                                 [edges[i] for i in changes] + [last])
+        discards = [(max(first, a), min(last, b)) for a, b, category in regions
+                    if category == "Discard" and b > first and a < last]
+        data.params[TSP_DISCARD] = discards
+        annotations.params.update({TSP_SUBJECT: data.params[TSP_SUBJECT], TSP_CLASSES: {0: "not stress", 1: "stress"},
+                                   TSP_MAGNITUDE: "annotation", TSP_UNITS: "class_index", TSP_END_S: last,
+                                   TSP_DISCARD: discards, "Label source": "GUI Positive versus baseline; Discard excluded"})
+        return annotations
     starts, intervals = {}, []
     events = [row for row in rows if row.get("workspace_kind", "sample") == "sample" and row.get("test") == "mist"]
     for row in sorted(events, key=lambda row: float(row["time_s"])):
         for phase, label in (("control", 0), ("stress", 1)):
             key = (row.get("run_id", ""), phase)
             if row.get("event_label") == phase + " start":
-                starts[key] = float(row["time_s"])
+                starts[key] = float(row["time_s"]) + offsets.get("tests", 0.)
             elif row.get("event_label") == phase + " end" and key in starts:
-                intervals.append((starts.pop(key), float(row["time_s"]), label))
+                intervals.append((starts.pop(key), float(row["time_s"]) + offsets.get("tests", 0.), label))
     annotations = annotations_from_intervals(data, intervals, {0: "not stress", 1: "stress"}) if intervals else None
     if annotations is not None:
-        annotations.params[TSP_SOURCE] = path.name
-    return data, annotations
+        annotations.params[TSP_SOURCE] = data.params[TSP_SOURCE]
+    return annotations
 
 
 def save_recording(data, annotations, directory):
@@ -300,6 +357,7 @@ if __name__ == "__main__":
     gui = subcommands.add_parser("gui")
     gui.add_argument("csv", type=Path)
     gui.add_argument("--name", required=True, help="Subject identifier, optionally with a session suffix")
+    gui.add_argument("--device", choices=("heepidermis", "biopac", "shimmer"))
     gui.add_argument("--output", type=Path, default=ROOT / "validation")
     args = parser.parse_args()
     if args.format == "physionet":
@@ -313,5 +371,5 @@ if __name__ == "__main__":
             if raw.exists() and raw.read_bytes() != args.csv.read_bytes():
                 raise FileExistsError(f"A different raw recording already exists at {raw}")
             shutil.copy2(args.csv, raw)
-        save_recording(*gui_to_timeseries(raw, args.name), args.output)
+        save_recording(*gui_to_timeseries(args.csv, args.name, args.device), args.output)
         print(f"Prepared {args.name} in {args.output}")

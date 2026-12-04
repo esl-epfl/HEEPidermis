@@ -174,3 +174,4 @@ TSP_FEATURE = "Feature name"
 TSP_PROCESSING = "Processing parameters"
 TSP_DECISION = "SVM decision"  # Timeseries of margins (raw margin minus threshold), not probabilities.
 TSP_THRESHOLD = "SVM decision threshold"  # Scalar margin cut applied at inference.
+TSP_DISCARD = "Discard intervals (s)"  # Half-open intervals, excluded even when interpolating gaps.

@@ -387,6 +387,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(all(e["score"] is None for e in task.events if "score" in e))
         endings = [e for e in task.timeline if e["label"].endswith(" end") and e["label"] != "SSST end"]
         self.assertTrue(all(e["details"]["skipped"] for e in endings))
+        visible = [e["label"] for e in task.timeline if e["details"].get("workspace_marker", True)]
+        self.assertEqual(visible, ["reading aloud start", "reading aloud end", "Pitch start",
+                                   "Pitch end", "Song start", "Song end"])
 
     def test_missing_media_can_be_retried_after_file_is_supplied(self):
         task = self.make_task(song="2", voice_enabled=False)

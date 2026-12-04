@@ -110,6 +110,8 @@ class Annotation:
     description: str = ""
     color: str = "#ffffff"
     signal: str = ""
+    end: float | None = None
+    category: str = ""
 
 
 def range_default(row: SignalRow):
@@ -416,6 +418,8 @@ class Workspace:
         self.annotation_edit_active = False
         self.annotation_edit_backup: dict | None = None
         self._edit_bind_ids: list[str] = []
+        self.demo_mode = tk.BooleanVar(value=False)
+        self._demo_active = False
 
         self._build()
         self._load_state()
@@ -610,12 +614,18 @@ class Workspace:
         self.transport_text = tk.StringVar(value="No device enabled")
         ttk.Label(nav, textvariable=self.transport_text, style="Muted.TLabel").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(2, 0))
-        ttk.Button(nav, text="−", width=4, command=lambda: self._zoom(2.0)).grid(row=3, column=0, padx=(0, 3), pady=(4, 0))
-        ttk.Button(nav, text="+", width=4, command=lambda: self._zoom(0.5)).grid(row=3, column=1, padx=3, pady=(4, 0))
+        # Fine steps (0.8x in, 1.25x out): each press is a subtle zoom, so a
+        # precise range is reachable without jumping past it.
+        ttk.Button(nav, text="−", width=4, command=lambda: self._zoom(1.25)).grid(row=3, column=0, padx=(0, 3), pady=(4, 0))
+        ttk.Button(nav, text="+", width=4, command=lambda: self._zoom(0.8)).grid(row=3, column=1, padx=3, pady=(4, 0))
         self.live_button = ttk.Button(nav, text="Live", command=self._go_live, style="Accent.TButton")
         self.live_button.grid(row=3, column=2, padx=(3, 0), pady=(4, 0))
-        ttk.Button(nav, text="Save CSV…", command=self.save_all).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.save_button = ttk.Button(nav, text="Save CSV…", command=self.save_all)
+        self.save_button.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ttk.Button(nav, text="Load CSV…", command=self.load_csv).grid(row=4, column=2, sticky="ew", pady=(4, 0))
+        ttk.Button(nav, text="CLEAR", command=self.clear_recording).grid(row=5, column=2, sticky="ew", pady=(4, 0))
+        ttk.Checkbutton(nav, text="Demo · rolling 5 min", variable=self.demo_mode,
+                        command=self._toggle_demo).grid(row=5, column=0, columnspan=2, sticky="w")
 
     # ----------------------------------------------------------------- devices
 
@@ -664,8 +674,11 @@ class Workspace:
         menu.columnconfigure(0, weight=1)
         menu.rowconfigure(3, weight=1)  # The description field takes the rest.
         self.annotation_time_var = tk.StringVar()
+        self.annotation_end_var = tk.StringVar()
+        self.annotation_kind_var = tk.StringVar(value="Marker")
         self.annotation_signal_var = tk.StringVar(value="(timestamp only)")
-        self.annotation_color = "#ffffff"
+        # Palette green by default: Positive regions take this color.
+        self.annotation_color = "#4caf50"
 
         actions = ttk.Frame(menu)
         actions.grid(row=0, column=0, sticky="ew")
@@ -693,7 +706,7 @@ class Workspace:
         # Only editable while an annotation is being edited; otherwise it shows
         # the timestamp where + Add would place a new marker.
         self.annotation_time_entry = ttk.Entry(controls, textvariable=self.annotation_time_var,
-                                               width=8, state="disabled")
+                                               width=8)
         self.annotation_time_entry.pack(side="left", padx=(2, 6))
         Tooltip(self.annotation_time_entry, "Selected annotation's timestamp "
                 "(editable while editing); otherwise where + Add would place a marker.")
@@ -702,7 +715,8 @@ class Workspace:
                                                  activebackground=self.annotation_color,
                                                  command=self._choose_annotation_color)
         self.annotation_color_button.pack(side="left")
-        Tooltip(self.annotation_color_button, "Annotation color (default white).")
+        Tooltip(self.annotation_color_button, "Annotation color (default green; "
+                "Positive regions take it, Discard stays grey).")
         ttk.Label(controls, text="Signal").pack(side="left", padx=(6, 0))
         self.annotation_signal_box = ttk.Combobox(controls, textvariable=self.annotation_signal_var,
                                                   width=14, state="readonly")
@@ -743,6 +757,30 @@ class Workspace:
                 "one moves the cursor to it and shows its fields here.")
 
         self._refresh_annotation_signal_choices()
+        region = ttk.Frame(menu)
+        region.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Combobox(region, textvariable=self.annotation_kind_var, state="readonly", width=9,
+                     values=("Marker", "Discard", "Positive")).pack(side="left")
+        ttk.Label(region, text="End s").pack(side="left", padx=(6, 2))
+        ttk.Entry(region, textvariable=self.annotation_end_var, width=9).pack(side="left")
+        ttk.Button(region, text="Set start", command=lambda: self._region_cursor(False)).pack(side="left", padx=3)
+        ttk.Button(region, text="Set end", command=lambda: self._region_cursor(True)).pack(side="left")
+        for variable in (self.annotation_time_var, self.annotation_end_var, self.annotation_kind_var):
+            variable.trace_add("write", self._apply_field_edits)
+
+    def _region_cursor(self, end):
+        stamp = self.viewport.cursor
+        if stamp is not None:
+            (self.annotation_end_var if end else self.annotation_time_var).set(f"{stamp:g}")
+
+    def _region_fields(self, stamp):
+        category = self.annotation_kind_var.get()
+        if category == "Marker":
+            return None, ""
+        end = float(self.annotation_end_var.get())
+        if not math.isfinite(end) or end <= stamp:
+            raise ValueError("Region end must be later than its start.")
+        return end, category
 
     def _device_toggled(self, key: str):
         device = next(item for item in DEVICES if item["key"] == key)
@@ -850,6 +888,8 @@ class Workspace:
             panel.series_provider = self._series_provider
             panel.on_change = self._rebuild_signal_choices
         self.panels[key] = panel
+        if self.demo_mode.get() and hasattr(panel, "set_preview"):
+            panel.set_preview(True)
         if hasattr(panel, "set_workspace_clock"):
             panel.set_workspace_clock(self.clock_origin)
         if key in self.saved_device_configurations:
@@ -873,6 +913,8 @@ class Workspace:
             except Exception as error:
                 traceback.print_exc()
                 self._log_error(f"Closing {device['name']} failed: {error}")
+        if self.closing:
+            return  # The window is going away; do not rebuild every table row.
         if key in self.report_tabs:
             self.reports.forget(self.report_tabs.pop(key))
         body = self.device_bodies.get(key)
@@ -968,7 +1010,9 @@ class Workspace:
         if self.file_future is not None and self.file_action == "load":
             def cleanup_loaded(future):
                 if not future.cancelled() and future.exception() is None:
-                    future.result()[0].cleanup()
+                    directory = future.result()[0]
+                    if directory is not None:
+                        directory.cleanup()
             self.file_future.add_done_callback(cleanup_loaded)
             self.file_future.cancel()
         for key in list(self.panels):
@@ -1129,7 +1173,9 @@ class Workspace:
         if source in series_keys:
             return source
         device, _, _signal = source.partition(":")
-        if device in {entry["key"] for entry in DEVICES} and device not in self.panels:
+        if source and device in {entry["key"] for entry in DEVICES} and (
+                getattr(self, "_restoring_configuration", False) or device not in self.panels
+                or not self.panels[device].signals()):
             return source
         return series_keys[0] if series_keys else ""
 
@@ -1210,7 +1256,7 @@ class Workspace:
             choices = self._signal_choices(row.device)
             widgets["signal"].configure(values=choices)
             if choices:
-                if row.signal not in choices:
+                if not row.signal:
                     row.signal = choices[0]
                 widgets["signal"].set(row.signal)
             else:
@@ -1631,9 +1677,18 @@ class Workspace:
     def _set_annotation_color(self, color):
         self.annotation_color = color
         self.annotation_color_button.configure(background=color, activebackground=color)
-        if self.annotation_edit_active and self.selected_annotation is not None:
-            self.selected_annotation.color = color
-            self._redraw_annotation_lines()
+        annotation = self.selected_annotation
+        if annotation is None or annotation.category == "Discard":
+            return  # Discard regions always stay grey; the pick awaits + Add.
+        if annotation.category == "Positive":
+            # Positive regions take the picked color immediately (their plot
+            # shading derives from it), whether they are being edited or not.
+            annotation.color = color
+            self._push_annotation_lines()
+            self._refresh_annotation_list()
+        elif self.annotation_edit_active:
+            annotation.color = color
+            self._push_annotation_lines()
 
     def _annotation_description_changed(self, _event=None):
         text = self.annotation_description_text
@@ -1655,8 +1710,17 @@ class Workspace:
             pass  # Incomplete while being typed; the last valid time is kept.
         else:
             if math.isfinite(stamp) and stamp >= 0:
-                annotation.time = stamp
-        self._redraw_annotation_lines()
+                try:
+                    end, category = self._region_fields(stamp)
+                except ValueError:
+                    return  # Keep the last valid interval while typing.
+                annotation.time, annotation.end, annotation.category = stamp, end, category
+                if category:
+                    annotation.label = category
+                    annotation.signal = ""
+                    # Same rule as + Add: Discard grey, Positive menu color.
+                    annotation.color = "#999999" if category == "Discard" else self.annotation_color
+        self._push_annotation_lines()
         self._refresh_annotation_list()
 
     def _redraw_annotation_lines(self):
@@ -1680,12 +1744,17 @@ class Workspace:
             self._annotation_edit_finish(cancel=True)
         self.selected_annotation = annotation
         if annotation is not None:
+            self.annotation_end_var.set("" if annotation.end is None else f"{annotation.end:g}")
+            self.annotation_kind_var.set(annotation.category or "Marker")
             self.annotation_time_var.set(f"{annotation.time:g}")
             set_widget_value(self.annotation_label_entry, annotation.label)
             set_widget_value(self.annotation_description_text, annotation.description)
             self.annotation_signal_var.set(annotation.signal or "(timestamp only)")
             self._refresh_annotation_signal_choices()
-            self.annotation_color = annotation.color or "#ffffff"
+            if annotation.category != "Discard":
+                # Keep the picker at the user's chosen color for Discard
+                # regions: their grey is forced, not selected.
+                self.annotation_color = annotation.color or "#ffffff"
             self.annotation_color_button.configure(background=self.annotation_color,
                                                    activebackground=self.annotation_color)
             self.viewport.follow = False
@@ -1705,7 +1774,8 @@ class Workspace:
             return
         box.delete(0, "end")
         for index, annotation in enumerate(self.annotations):
-            text = f"{annotation.time:g}s  {annotation.label or '(no label)'}"
+            end = f"–{annotation.end:g}" if annotation.end is not None else ""
+            text = f"{annotation.time:g}{end}s  {annotation.label or '(no label)'}"
             if annotation.signal:
                 text += f"  ·  {annotation.signal}"
             box.insert("end", text)
@@ -1722,6 +1792,8 @@ class Workspace:
     def _on_plot_click(self, plot, stamp):
         """A plot was clicked: select a marker within ±1% of the visible span."""
         if self.annotation_edit_active and self.selected_annotation is not None:
+            if self.selected_annotation.end is not None:
+                return  # Region edges use the explicit Set start / Set end buttons.
             # While editing, a plot click re-times the marker being edited.
             self.selected_annotation.time = float(stamp)
             self.annotation_time_var.set(f"{stamp:g}")
@@ -1730,6 +1802,8 @@ class Workspace:
             return
         if self.annotation_edit_active:
             self._annotation_edit_finish(cancel=True)
+        if self.annotation_kind_var.get() != "Marker":
+            return  # Pick each edge explicitly with Set start / Set end.
         tolerance = 0.01 * self.viewport.span
         candidates = [item for item in plot.annotation_lines
                       if abs(item[0] - stamp) <= tolerance and item[1] in self.annotations]
@@ -1776,6 +1850,16 @@ class Workspace:
                                 description=widget_value(self.annotation_description_text),
                                 color=self.annotation_color,
                                 signal=self._annotation_signal_value())
+        try:
+            annotation.end, annotation.category = self._region_fields(stamp)
+        except ValueError:
+            self._log_message("Regions: enter a finite end time later than the start.", show=True)
+            return
+        if annotation.category:
+            annotation.label, annotation.signal = annotation.category, ""
+            # Discard is always grey (it must read as "excluded"); Positive
+            # takes the color selected in the menu (green by default).
+            annotation.color = "#999999" if annotation.category == "Discard" else self.annotation_color
         self.annotations.append(annotation)
         self.annotations.sort(key=lambda item: item.time)
         # Show the new marker right away; the background frame computation
@@ -1789,9 +1873,7 @@ class Workspace:
         if annotation is None or self.annotation_edit_active:
             return
         self.annotation_edit_active = True
-        self.annotation_edit_backup = {"time": annotation.time, "label": annotation.label,
-                                       "description": annotation.description,
-                                       "color": annotation.color, "signal": annotation.signal}
+        self.annotation_edit_backup = asdict(annotation)
         self.annotation_time_entry.state(["!disabled"])
         self.annotation_hint.configure(text="Enter accepts · Esc cancels")
         # Root-level bindings catch Enter/Escape in any field while editing.
@@ -1807,6 +1889,15 @@ class Workspace:
     def _annotation_edit_finish(self, cancel):
         if not self.annotation_edit_active:
             return
+        if not cancel:
+            try:
+                stamp = float(self.annotation_time_var.get())
+                if not math.isfinite(stamp) or stamp < 0:
+                    raise ValueError("Invalid start")
+                self._region_fields(stamp)
+            except ValueError:
+                self._log_message("Annotations: enter valid start/end times before accepting.", show=True)
+                return
         for sequence, binding in zip(("<Return>", "<Escape>"), self._edit_bind_ids):
             try:
                 self.root.unbind(sequence, binding)
@@ -1819,7 +1910,7 @@ class Workspace:
                 setattr(annotation, name, value)
         self.annotation_edit_active = False
         self.annotation_edit_backup = None
-        self.annotation_time_entry.state(["disabled"])
+        self.annotation_time_entry.state(["!disabled"])
         self.annotation_hint.configure(text="")
         if annotation is not None:
             if not cancel:
@@ -1884,7 +1975,7 @@ class Workspace:
         start, span = self.viewport.start, self.viewport.span
         lines = {}
         for annotation in sorted(self.annotations, key=lambda item: item.time):
-            if not start - span <= annotation.time <= start + 2 * span:
+            if annotation.time > start + 2 * span or (annotation.end if annotation.end is not None else annotation.time) < start - span:
                 continue
             targets = (sorted(signal_stacks.get(annotation.signal, stacks))
                        if annotation.signal else sorted(stacks))
@@ -2119,6 +2210,8 @@ class Workspace:
                 self.refresh_job = self.root.after(50, self._refresh)
 
     def _refresh_display(self):
+        if self.file_action == "load":
+            return  # Let the loader use the CPU; the old plots stay visible.
         now = time.monotonic()
         if self.plot_future is not None:
             if not self.plot_future.done():
@@ -2139,6 +2232,9 @@ class Workspace:
         requested = {f"{row.device}:{row.signal}" for row in visible_rows}
         requested.update(source for row in visible_rows
                          for source in (row.source_a, row.source_b) if source)
+        classifier = self.panels.get("classification")
+        if classifier is not None and classifier.source.get():
+            requested.add(classifier.source.get())
         panels = {key: self._aligned_snapshot(key, panel.plot_snapshot({name.split(":", 1)[1] for name in requested
                                            if name.startswith(key + ":")}))
                   for key, panel in self.panels.items()}
@@ -2146,6 +2242,9 @@ class Workspace:
         # thread; AlignedSnapshots are plain-data reader views, safe to share.
         self._latest_snapshots = panels
         latest = max((panel.latest for panel in panels.values()), default=0.0)
+        if self.demo_mode.get():
+            self.viewport.span = 300.0
+            self.viewport.follow = True
         self.viewport.update(latest)
         self.time_scroll.set(*self.viewport.fractions())
         self.zoom_text.set(f"TIME ZOOM · {self.viewport.span:g} s")
@@ -2402,7 +2501,7 @@ class Workspace:
         if not states:
             text, enabled = "No device enabled", ()
         elif running:
-            text, enabled = "Recording all devices", ("pause", "stop")
+            text, enabled = ("DEMO · not saving" if self.demo_mode.get() else "Recording all devices"), ("pause", "stop")
         elif busy:
             text, enabled = "Waiting for device(s)…", ()
         else:
@@ -2416,8 +2515,57 @@ class Workspace:
 
     # --------------------------------------------------------------- sessions
 
+    def clear_recording(self):
+        """Unload in-memory data; original files are never removed."""
+        if self.file_future is not None or not self._can_load_workspace():
+            return False
+        self._annotation_edit_finish(cancel=True)
+        for panel in self.panels.values():
+            clear = getattr(panel, "clear_recording", None)
+            if clear is not None:
+                clear()
+        self.annotations = []
+        self.selected_annotation = None
+        self.annotation_time_var.set("")
+        self.annotation_end_var.set("")
+        self.annotation_kind_var.set("Marker")
+        set_widget_value(self.annotation_label_entry, "")
+        set_widget_value(self.annotation_description_text, "")
+        self.timeline_offsets.clear()
+        self.clock_origin = time.monotonic()
+        self._latest_snapshots = {}
+        self.feature_cache.clear()
+        self.error_seen.clear()
+        self.viewport.latest = self.viewport.start = 0.0
+        self.viewport.live()
+        for directory in self.recording_directories:
+            directory.cleanup()
+        self.recording_directories = []
+        self._refresh_annotation_list()
+        self._sync_annotation_buttons()
+        self._render_frame([], [])
+        self._navigate()  # Invalidates any in-flight rendering of the old data.
+        self.file_status.set("Recording cleared")
+        return True
+
+    def _toggle_demo(self):
+        enabled = self.demo_mode.get()
+        if not self.clear_recording():
+            self.demo_mode.set(self._demo_active)
+            return
+        self._demo_active = enabled
+        for panel in self.panels.values():
+            setter = getattr(panel, "set_preview", None)
+            if setter is not None:
+                setter(enabled)
+        self.save_button.state(["disabled" if enabled else "!disabled"])
+        if enabled:
+            self.viewport.span = 300.0
+            self.viewport.live()
+        self.file_status.set("DEMO · rolling 5 minutes · data is not saved" if enabled else "Ready to record")
+
     def save_all(self):
-        if self.file_future is not None:
+        if self.file_future is not None or self.demo_mode.get():
             return
         try:
             configuration = self._configuration_bundle()
@@ -2428,7 +2576,7 @@ class Workspace:
                 return
             renderer = Workspace.__new__(Workspace)
             renderer.panels = {key: self._aligned_snapshot(key, self.panels[key].plot_snapshot(self.panels[key].signals()))
-                               for key in recordings}
+                               for key in self.panels}
             configuration["time_alignment"] = {"offsets_s": dict(self.timeline_offsets),
                                                "clock": "host monotonic", "origin_monotonic_s": self.clock_origin}
             renderer.signal_rows = [replace(row) for row in self.signal_rows]
@@ -2436,11 +2584,7 @@ class Workspace:
             annotations = []
             for annotation in self.annotations:
                 try:
-                    annotations.append({"time": float(annotation.time),
-                                        "label": str(annotation.label),
-                                        "description": str(annotation.description),
-                                        "color": str(annotation.color),
-                                        "signal": str(annotation.signal)})
+                    annotations.append(asdict(annotation))
                 except (TypeError, ValueError):
                     self._log_message(f"Annotation not exported (invalid timestamp): {annotation!r}",
                                       show=True)
@@ -2450,8 +2594,12 @@ class Workspace:
                 initialdir=str(OUTPUTS_DIR), filetypes=[("Workspace CSV", "*.csv")])
             if not path:
                 return
+            for panel in self.panels.values():
+                active_path = getattr(panel, "session_path", None)
+                if active_path and Path(active_path).resolve() == Path(path).resolve():
+                    raise ValueError("Choose another filename while the device owns this autosave file.")
             self.file_future = submit(write_session, path, configuration, recordings,
-                                      renderer._export_signals(), annotations)
+                                      renderer._export_signals(), annotations, True)
             self.file_action = "save"
             self.file_status.set("Saving all devices and signals…")
         except (OSError, ValueError) as error:
@@ -2464,7 +2612,7 @@ class Workspace:
             catalogue = panel.signals()
             for name, data in panel.get_series().items():
                 series[f"{device}:{name}"] = data
-                yield {"device": device, "signal": name, "unit": catalogue[name].get("unit", ""), "data": data}
+                yield {"device": device, "signal": name, "unit": catalogue.get(name, {}).get("unit", ""), "data": data}
         # Include every configured row, including comparisons and feature measures.
         # Values use physical units; display-only amplification is saved in JSON.
         for index, row in enumerate(self.signal_rows):
@@ -2504,10 +2652,10 @@ class Workspace:
 
     def _can_load_workspace(self):
         for key, panel in self.panels.items():
-            if key == "biopac":
+            if key in ("biopac", "shimmer"):
                 busy = getattr(panel, "state", "disconnected") != "disconnected" or panel.pending
             else:
-                busy = getattr(panel, "recording_state", "stopped") != "stopped" or panel.operation is not None
+                busy = getattr(panel, "recording_state", "stopped") != "stopped" or getattr(panel, "operation", None) is not None
             busy = busy or getattr(panel, "save_future", None) is not None
             if busy:
                 messagebox.showinfo(parent=self.root, title="Load workspace",
@@ -2526,6 +2674,10 @@ class Workspace:
                 self.file_status.set(f"Saved workspace: {result.name}")
                 return
             directory, configuration, files, notes = result
+            if configuration is None:
+                device, path = next(iter(files.items()))
+                self._finish_native_load(device, path, notes["prepared"][device])
+                return
             try:
                 self._validate_configuration_bundle(configuration)
                 if not self._can_load_workspace():
@@ -2533,6 +2685,11 @@ class Workspace:
                     self.file_status.set("Load cancelled: devices are busy")
                     return
                 # Every recording was validated before touching any panel.
+                # Avoid re-screening the previous HEEPidermis recording while
+                # applying the replacement recording's processing settings.
+                heepidermis = self.panels.get("heepidermis")
+                if "heepidermis" in notes.get("prepared", {}) and hasattr(heepidermis, "load_prepared_recording"):
+                    heepidermis.clear_recording()
                 self._apply_configuration_bundle(configuration)
                 for device, panel in self.panels.items():
                     if device not in files:
@@ -2554,18 +2711,29 @@ class Workspace:
                         skipped.append((device, "panel could not be started"))
                         continue
                     try:
-                        loaded = (panel.load_csv(path) if device in ("biopac", "shimmer")
-                                  else panel.load_recording(path))
+                        if device in notes.get("prepared", {}) and hasattr(panel, "load_prepared_recording"):
+                            loaded = panel.load_prepared_recording(path, notes["prepared"][device])
+                        else:
+                            loaded = (panel.load_csv(path) if device in ("biopac", "shimmer")
+                                      else panel.load_recording(path))
                         if loaded is None:
                             raise ValueError("the device refused the recording")
                     except Exception as error:
                         skipped.append((device, str(error) or type(error).__name__))
                 self.timeline_offsets = {key: float(value) for key, value in
                                          configuration.get("time_alignment", {}).get("offsets_s", {}).items()}
+                classifier = self.panels.get("classification")
+                if classifier is not None:
+                    classifier.load_signals(notes.get("classification", {}))
+                self._latest_snapshots = {}
+                self.feature_cache.clear()
+                self._rebuild_signal_choices()
             except BaseException:
                 directory.cleanup()
                 raise
-            self.recording_directories.append(directory)
+            for previous in self.recording_directories:
+                previous.cleanup()
+            self.recording_directories = [directory]
             self.viewport.latest = 0
             self.viewport.live()
             # Import annotations best-effort: one malformed row must not sink
@@ -2577,7 +2745,8 @@ class Workspace:
                                             label=str(values.get("label") or ""),
                                             description=str(values.get("description") or ""),
                                             color=str(values.get("color") or "#ffffff"),
-                                            signal=str(values.get("signal") or ""))
+                                            signal=str(values.get("signal") or ""),
+                                            end=values.get("end"), category=values.get("category", ""))
                 except (KeyError, TypeError, ValueError):
                     skipped_annotations += 1
                     continue
@@ -2591,7 +2760,7 @@ class Workspace:
             set_widget_value(self.annotation_description_text, "")
             self.annotation_time_var.set("")
             self.annotation_signal_var.set("(timestamp only)")
-            self.annotation_color = "#ffffff"
+            self.annotation_color = "#4caf50"  # Same green default as at startup.
             self.annotation_color_button.configure(background=self.annotation_color,
                                                    activebackground=self.annotation_color)
             self._refresh_annotation_list()
@@ -2637,7 +2806,7 @@ class Workspace:
 
     def load_csv(self):
         """Restore a workspace CSV, or import a legacy single-device recording."""
-        if self.file_future is not None:
+        if self.file_future is not None or self.demo_mode.get():
             return
         path = filedialog.askopenfilename(
             parent=self.root, title="Load recording into the workspace",
@@ -2658,7 +2827,8 @@ class Workspace:
                                           {"heepidermis": read_heepidermis,
                                            "biopac": read_biopac, "tests": read_tests,
                                            "shimmer": read_shimmer},
-                                          {"stroop": "tests"})
+                                          {"stroop": "tests"},
+                                          {"heepidermis": VCOGui.prepare_loaded_recording})
                 self.file_action = "load"
                 self.file_status.set("Loading all devices and signals…")
                 return
@@ -2679,19 +2849,47 @@ class Workspace:
             messagebox.showerror(parent=self.root, title="Load CSV",
                                  message=f"The {device} panel could not be started.")
             return
+        prepare = getattr(panel, "prepare_recording", None)
+        if prepare is not None:
+            if not self._native_device_idle(device, panel):
+                return
+            args = ((path, panel._configuration_snapshot(), panel._requested_current_na() / 1000)
+                    if device == "heepidermis" else (path,))
+
+            def read_native():
+                return None, None, {device: path}, {"prepared": {device: prepare(*args)}}
+
+            self.file_future = submit(read_native)
+            self.file_action = "load"
+            self.file_status.set(f"Loading {device} recording…")
+            return
+        self._finish_native_load(device, path)
+
+    def _native_device_idle(self, device, panel):
         if device in ("biopac", "shimmer"):
             if getattr(panel, "state", "disconnected") != "disconnected" or panel.pending:
                 messagebox.showinfo(parent=self.root, title="Load CSV",
                                     message=f"Disconnect {device.upper()} (and wait for pending commands) "
                                             "before loading a recording into it.")
-                return
-            panel.load_csv(path)
+                return False
         else:
             if getattr(panel, "recording_state", "stopped") != "stopped" or panel.operation is not None:
                 messagebox.showinfo(parent=self.root, title="Load CSV",
                                     message="Pause the HEEPidermis recording and wait for hardware "
                                             "operations before loading a recording into it.")
-                return
+                return False
+        return True
+
+    def _finish_native_load(self, device, path, prepared=None):
+        panel = self.panels.get(device)
+        if panel is None or not self._native_device_idle(device, panel):
+            self.file_status.set("Load cancelled: device unavailable or busy")
+            return
+        if prepared is not None:
+            panel.load_prepared_recording(path, prepared)
+        elif device in ("biopac", "shimmer"):
+            panel.load_csv(path)
+        else:
             if panel.load_recording(path) is None:
                 return  # The panel log explains why the file was refused.
         self.timeline_offsets.pop(device, None)
@@ -2710,6 +2908,7 @@ class Workspace:
         self.viewport.live()
         self._show_report(device)
         self._navigate()
+        self.file_status.set(f"Loaded: {Path(path).name}")
 
     def _log_error(self, message):
         if message in self.error_seen:
@@ -2897,7 +3096,11 @@ class Workspace:
     def _apply_configuration_bundle(self, bundle):
         Workspace._migrate_legacy_bundle(bundle)
         self.saved_device_configurations = dict(bundle["devices"])
-        self._apply_workspace_state(bundle["workspace"])
+        self._restoring_configuration = True
+        try:
+            self._apply_workspace_state(bundle["workspace"])
+        finally:
+            self._restoring_configuration = False
         # Disabling an old panel can cache its current settings. The loaded
         # bundle is authoritative, including settings for disabled devices.
         # One device with incompatible settings must not sink the whole
@@ -2929,21 +3132,26 @@ class Workspace:
         return snapshots
 
     def _on_close(self):
-        # Hand focus back to the desktop before any cleanup: saving state and
-        # stopping devices can take seconds, and a still-mapped window keeps
-        # receiving (and swallowing) every keystroke until it disappears.
+        if self.closing:
+            return
+        # Release grabs *before* any I/O or widget teardown. Ttk combobox
+        # popdowns are Tcl-only windows, so grab_current()/winfo_children()
+        # cannot reliably find them. Include palettes and dialogs as well.
         try:
-            self.root.withdraw()
+            for window in self.root.tk.splitlist(self.root.tk.call("grab", "current")):
+                self.root.tk.call("grab", "release", window)
+            for window in self.root.tk.splitlist(self.root.tk.call("wm", "stackorder", self.root._w)):
+                self.root.tk.call("wm", "withdraw", window)
         except tk.TclError:
             pass
+        self.root.withdraw()
+        self.root.update_idletasks()  # Deliver unmap/ungrab requests now, not after cleanup.
         self._save_state()
         self.close()
         self.root.destroy()
-        # The Tk window (and with it the process's X connection, focus and any
-        # grab) is gone, but background teardown — JTAG close, serial readers,
-        # recording flushes — can stall on a wedged device. A lingering process
-        # keeps the desktop's keystrokes queued until it dies, so leave the
-        # workers a bounded grace period and then exit unconditionally.
+        # Background device teardown can still stall on a wedged device.
+        # This existing exit bound is independent of desktop input ownership;
+        # a worker that is still running does not itself capture keystrokes.
         threading.Thread(target=self._exit_after_grace, name="workspace-exit",
                          daemon=True).start()
 
