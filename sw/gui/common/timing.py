@@ -13,8 +13,17 @@ class AlignedSnapshot:
         else:
             series = self.snapshot.get_series(None if low is None else low - self.offset,
                                               None if high is None else high - self.offset)
-        return {key: {**data, "times": [stamp + self.offset for stamp in data["times"]]}
-                for key, data in series.items()}
+        aligned = {}
+        for key, data in series.items():
+            data = dict(data, times=[stamp + self.offset for stamp in data["times"]])
+            if "axis_events" in data:
+                data["axis_events"] = [(stamp + self.offset, change, kind)
+                                       for stamp, change, kind in data["axis_events"]]
+            if "raw_comparison" in data:
+                raw = data["raw_comparison"]
+                data["raw_comparison"] = dict(raw, times=[t + self.offset for t in raw["times"]])
+            aligned[key] = data
+        return aligned
 
     def invalid_spans(self, low=None, high=None):
         method = getattr(self.snapshot, "invalid_spans", None)

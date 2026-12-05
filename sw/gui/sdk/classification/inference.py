@@ -1,10 +1,10 @@
 """Pure live-inference computation for the Classification device.
 
 Every algorithmic step is delegated to ``sw/classification`` — model loading,
-unit conversion, the Setz feature extraction, SVM inference, plane margins and
-span merging — so GUI behaviour automatically follows any change there. The
-functions here only adapt interfaces: workspace series in, plain display
-dicts out. No Tk, no threads.
+unit conversion, feature extraction (whatever extractor defines the model's
+features), SVM inference, plane margins and span merging — so GUI behaviour
+automatically follows any change there. The functions here only adapt
+interfaces: workspace series in, plain display dicts out. No Tk, no threads.
 
 Class naming: the model's positive class (the margin-above-threshold side) is
 displayed as POSITIVE, the other as NEGATIVE, whatever the training called it.
@@ -27,9 +27,6 @@ SUPPORTED_UNITS = {
     "ohm": "resistance", "kohm": "resistance", "Mohm": "resistance",
 }
 
-_PLANE_RESOLUTION = 120
-_PLANE_PAD = .08   # Fraction of the data span added to each side of the plane.
-
 _MODULES = None
 
 
@@ -40,24 +37,33 @@ def classification_modules():
         if str(ROOT) not in sys_path():
             sys_path().insert(0, str(ROOT))
         from sw.classification.classification.features_to_classification import (
-            classify_features, load_model, plane_margins)
+            classify_features, leave_one_person_out, load_model, save_model, train_svm)
         from sw.classification.conversion.data_to_conductance_S import (
             data_to_conductance_S, normalized_conductance)
-        from sw.classification.features.conductance_S_to_features import (
-            conductance_S_to_features, extraction_options, feature_unit)
+        from sw.classification.datasets.io import load_dataset
+        from sw.classification.features.extract import (
+            extract_features, extraction_options, feature_unit)
+        from sw.classification.features.features import (
+            FEATURE_NAMES, GUI_DECOMPOSITION_FEATURES, MIST_LINEAR_FEATURES)
         from sw.classification.plots import _merged_spans, display_transform
         from sw.classification.tools.timeseries import Timeseries
         from sw.classification.tools.ts_params import (
-            TSP_DECISION, TSP_MAGNITUDE, TSP_UNITS, TSP_VALID, TSP_WINDOW_S)
+            TSP_ADAPTIVE_SIGMAS, TSP_ADAPTIVE_THRESHOLD, TSP_DECISION, TSP_MAGNITUDE,
+            TSP_UNITS, TSP_WINDOW_S)
         _MODULES = SimpleNamespace(
             classify_features=classify_features, load_model=load_model,
-            plane_margins=plane_margins, data_to_conductance_S=data_to_conductance_S,
+            train_svm=train_svm, save_model=save_model, leave_one_person_out=leave_one_person_out,
+            load_dataset=load_dataset,
+            data_to_conductance_S=data_to_conductance_S,
             normalized_conductance=normalized_conductance,
-            conductance_S_to_features=conductance_S_to_features,
-            extraction_options=extraction_options, feature_unit=feature_unit,
+            extract_features=extract_features, extraction_options=extraction_options,
+            feature_unit=feature_unit,
+            gui_features=GUI_DECOMPOSITION_FEATURES, setz_features=FEATURE_NAMES,
+            mist_features=MIST_LINEAR_FEATURES,
             merged_spans=_merged_spans, display_transform=display_transform,
             timeseries=Timeseries, tsp_magnitude=TSP_MAGNITUDE, tsp_units=TSP_UNITS,
-            tsp_valid=TSP_VALID, tsp_window=TSP_WINDOW_S, tsp_decision=TSP_DECISION)
+            tsp_window=TSP_WINDOW_S, tsp_decision=TSP_DECISION,
+            tsp_adaptive_threshold=TSP_ADAPTIVE_THRESHOLD, tsp_adaptive_sigmas=TSP_ADAPTIVE_SIGMAS)
     return _MODULES
 
 
@@ -110,102 +116,56 @@ def positive_spans(times, raw_margins, window_s, threshold=0.):
     return mods.merged_spans(spans)
 
 
-def training_ranges(model, names):
-    """Per-feature (low, high) over the model's training windows, raw units."""
-    low = {name: np.inf for name in names}
-    high = {name: -np.inf for name in names}
-    for features in model["training_features"].values():
-        for name in names:
-            values = np.asarray(features[name].data, dtype=float)
-            finite = values[np.isfinite(values)]
-            if len(finite):
-                low[name] = min(low[name], float(finite.min()))
-                high[name] = max(high[name], float(finite.max()))
-    return low, high
-
-
-def feature_plane(model, features, point_raw, resolution=_PLANE_RESOLUTION):
-    """Feature-space slice for the pane: grid extents, margins and axes.
-
-    The pair is the model's first two features. Omitted features are fixed to
-    the latest live values (``point_raw``), so the drawn boundary is the true
-    slice through the current operating point; missing values fall back to
-    the training medians inside plane_margins. Grid and point are returned in
-    display units (the same transformation the pipeline plots use).
-    """
-    mods = classification_modules()
-    names = tuple(model["feature_names"])
-    if len(names) < 2:
-        return None
-    pair = names[:2]
-    processing = dict(model["feature_options"])
-    scales = [mods.display_transform(mods.feature_unit(name, processing)) for name in names]
-    low, high = training_ranges(model, names)
-    live = {name: features[name].data for name in names}
-    for position, name in enumerate(names):
-        values = np.asarray(live[name], dtype=float)
-        finite = values[np.isfinite(values)]
-        if len(finite):
-            low[name] = min(low[name], float(finite.min()))
-            high[name] = max(high[name], float(finite.max()))
-    low = np.array([low[name] for name in pair])
-    high = np.array([high[name] for name in pair])
-    span = np.maximum(high - low, 1e-12) * _PLANE_PAD
-    uu, vv = np.meshgrid(np.linspace(low[0] - span[0], high[0] + span[0], resolution),
-                         np.linspace(low[1] - span[1], high[1] + span[1], resolution))
-    at = {name: value for name, value in (point_raw or {}).items() if np.isfinite(value)}
-    margins = mods.plane_margins(model, pair, uu, vv, at=at)
-    point_xy = None
-    if point_raw is not None and all(np.isfinite(point_raw.get(name, np.nan)) for name in pair):
-        point_xy = (float(point_raw[pair[0]]) * scales[0][0], float(point_raw[pair[1]]) * scales[1][0])
-    return {"pair": pair, "uu": uu * scales[0][0], "vv": vv * scales[1][0],
-            "margins": margins, "scales": scales, "point_xy": point_xy}
-
-
 def compute_outputs(model, threshold, times, values, unit,
-                    window_s=None, step_s=None, sample_rate_Hz=None):
+                    window_s=None, step_s=None, sample_rate_Hz=None,
+                    adaptive_window_s=None, adaptive_sigmas=1.):
     """One full live inference from a source series snapshot.
 
-    Returns a plain dict with the device's signals (display units), the
-    POSITIVE spans, the operating point and the feature-space plane, or raises
+    Returns a plain dict with the device's signals (display units) and the
+    POSITIVE spans, or raises
     on unusable input. ``threshold`` overrides the model's stored threshold
     (inference-time operating point, as in sw/classification main.py).
     ``window_s``/``step_s``/``sample_rate_Hz``, when given, override the
-    windowing the model was trained with (its stored feature options).
+    windowing the model was trained with (its stored feature options);
+    overrides the extractor does not accept are ignored (the GUI-decomposition
+    features, for example, always analyze at the recording's own rate).
+    ``adaptive_window_s`` (seconds) enables the adaptive threshold: each
+    window is POSITIVE above the mean + ``adaptive_sigmas`` std of the
+    trailing window's raw margins instead of the constant ``threshold``.
     """
     mods = classification_modules()
     threshold = float(threshold)
     processing = dict(model["feature_options"])
+    names = tuple(model["feature_names"])
     overrides = {"window_s": window_s, "step_s": step_s,
                  "sample_rate_Hz": sample_rate_Hz}
-    overrides = {key: value for key, value in overrides.items() if value is not None}
-    options = mods.extraction_options(processing)
+    overrides = {key: value for key, value in overrides.items()
+                 if value is not None and key in processing}
+    options = mods.extraction_options(processing, names)
     options.update(overrides)
-    names = tuple(model["feature_names"])
     conductance = mods.data_to_conductance_S(input_timeseries("live", times, values, unit))
     if processing.get("input_units") == "normalized":
         conductance = mods.normalized_conductance(conductance)
-    features = mods.conductance_S_to_features(conductance, feature_names=names, **options)
+    features = mods.extract_features(conductance, names, **options)
     # classify_features rejects feature settings that differ from the fitted
     # model; the windowing overrides are deliberate inference-time tuning, so
     # classify against a view of the model that records them.
     classify_model = (dict(model, feature_options={**processing, **overrides})
                       if overrides else model)
-    prediction = mods.classify_features(classify_model, features, threshold)
+    prediction = mods.classify_features(classify_model, features, threshold,
+                                        adaptive_window_s, adaptive_sigmas)
     window_s = float(prediction.params.get(mods.tsp_window, 0.) or 0.)
     window_times = [float(value) for value in prediction.time]
-    # classify_features stores margins already shifted by the threshold; the
-    # device exposes the raw margin plus the threshold as a separate signal.
-    raw_margins = np.asarray(prediction.params[mods.tsp_decision].data, dtype=float) + threshold
+    # classify_features stores margins already shifted by the applied
+    # threshold (constant, or the per-window adaptive cut); the device exposes
+    # the raw margin plus the applied threshold as separate signals.
+    shifted = np.asarray(prediction.params[mods.tsp_decision].data, dtype=float)
+    applied = prediction.params.get(mods.tsp_adaptive_threshold)
+    raw_margins = shifted + (np.asarray(applied.data, dtype=float) if applied is not None
+                             else threshold)
     finite = np.isfinite(raw_margins)
-    decision_values = np.where(finite, (raw_margins > threshold).astype(float), np.nan)
+    decision_values = np.where(finite, (shifted > 0).astype(float), np.nan)
     scales = {name: mods.display_transform(mods.feature_unit(name, processing)) for name in names}
-    point_raw = None
-    valid = np.asarray(features[names[0]].params[mods.tsp_valid].data, dtype=float) == 1
-    for index in range(len(window_times) - 1, -1, -1):
-        if valid[index] and all(np.isfinite(features[name].data[index]) for name in names):
-            point_raw = {name: float(features[name].data[index]) for name in names}
-            break
     return {
         "window_times": window_times,
         "threshold": threshold,
@@ -217,15 +177,135 @@ def compute_outputs(model, threshold, times, values, unit,
         "margin": {"times": window_times,
                    "values": [np.nan if not np.isfinite(value) else float(value)
                               for value in raw_margins]},
-        "margin_threshold": {"times": window_times, "values": [threshold] * len(window_times)},
+        "margin_threshold": {"times": window_times,
+                             "values": [float(value) for value in
+                                        (applied.data if applied is not None
+                                         else [threshold] * len(window_times))]},
         "decision": {"times": window_times,
                      "values": [np.nan if not np.isfinite(value) else float(value)
                                 for value in decision_values],
-                     "spans": positive_spans(np.asarray(window_times), raw_margins,
-                                             window_s, threshold)},
-        "point_raw": point_raw,
-        "point_display": ({name: float(point_raw[name]) * scales[name][0]
-                           for name in names} if point_raw is not None else None),
-        "plane": feature_plane(model, features, point_raw),
+                     "spans": positive_spans(np.asarray(window_times), shifted,
+                                             window_s, 0.)},
         "windows_valid": int(np.count_nonzero(finite)),
     }
+
+
+# ------------------------------------------------------------------ training
+
+def feature_sets_catalogue():
+    """Named training feature lists, newest/most-aligned option first."""
+    mods = classification_modules()
+    return (
+        ("GUI decomposition (3) · same solver as the Features rows",
+         tuple(mods.gui_features)),
+        ("MIST linear (5) · Setz et al. 2010", tuple(mods.mist_features)),
+        ("Setz 2010 · all 16 statistics", tuple(mods.setz_features)),
+    )
+
+
+def _extractor_kind(names):
+    """Which extractor a feature list selects ('gui', 'setz' or None)."""
+    mods = classification_modules()
+    names = set(names)
+    if names <= set(mods.gui_features):
+        return "gui"
+    if names <= set(mods.setz_features):
+        return "setz"
+    return None
+
+
+def model_summary(model):
+    """Multi-line description of exactly what a model was trained with.
+
+    This is the alignment contract shown to the user: the decomposition, the
+    feature vector and the windowing listed here are the same ones
+    compute_outputs() applies live, because both paths run the model's stored
+    feature_options through the same extractor.
+    """
+    names = list(model["feature_names"])
+    options = dict(model.get("feature_options", {}))
+    svc = model["pipeline"].named_steps.get("svc", None)
+    kernel = getattr(svc, "kernel", "?")
+    C = getattr(svc, "C", "?")
+    classes = " / ".join(str(label) for label in model.get("classes", {}).values())
+    lines = [f"{kernel} SVM (C {C}) · threshold {float(model.get('decision_threshold', 0.) or 0.):g} · "
+             f"classes: {classes} · trained on {len(model.get('subjects', []))} subject(s)"]
+    lines.append(f"Features ({len(names)}): {', '.join(names)}")
+    kind = None
+    try:
+        kind = _extractor_kind(names)
+    except Exception:
+        pass
+    if kind == "gui":
+        lines.append(f"Decomposition: GUI smoothness prior, λ {options.get('smoothing', '?')} · "
+                     f"peak prominence {options.get('prominence_uS', '?')} µS "
+                     "(identical to the workspace Features rows)")
+    elif kind == "setz":
+        lines.append("Extraction: Setz 2010 pipeline decomposition "
+                     "(4 Hz resample, 5 Hz low-pass, 0.05 Hz high-pass)")
+    windowing = (f"Windows: {options.get('window_s', '?')} s every {options.get('step_s', '?')} s"
+                 + (f" · min coverage {options.get('min_coverage'):.0%}"
+                    if isinstance(options.get("min_coverage"), (int, float)) else "")
+                 + (f" · max gap {options.get('max_gap_s')} s"
+                    if "max_gap_s" in options else "")
+                 + (f" · input {options.get('input_units', 'S')}"
+                    if options.get("input_units") not in (None, "S") else ""))
+    lines.append(windowing)
+    return "\n".join(lines)
+
+
+def train_model(dataset_dir, feature_names, extraction, kernel="linear", C=1.,
+                threshold=0., normalized=False, model_path=None, progress=None):
+    """Fit an SVM on a prepared dataset folder; returns (model, lopo_metrics).
+
+    ``extraction`` holds every GUI-side knob (window/step/coverage/max gap/
+    λ/prominence); ``extraction_options`` keeps only the ones the chosen
+    extractor accepts, so one field set serves both extractors. With the
+    GUI-decomposition feature list this runs the exact smoothness-prior
+    decomposition the workspace Features rows show. ``normalized`` (Setz
+    extractor only, as in main.py NORMALIZATION) normalizes each recording's
+    conductance before extraction. ``lopo_metrics`` is the
+    leave-one-person-out evaluation of the same configuration, or
+    {"error": ...} when the dataset cannot support it (fewer than two
+    subjects, single-class folds).
+    """
+    mods = classification_modules()
+
+    def tell(message):
+        if progress is not None:
+            progress(message)
+
+    names = tuple(feature_names)
+    tell(f"Loading dataset {dataset_dir} …")
+    recordings, annotations = mods.load_dataset(str(dataset_dir))
+    if not recordings:
+        raise ValueError(f"No recordings found in {dataset_dir}")
+    options = mods.extraction_options(dict(extraction), names)
+    if normalized:
+        if _extractor_kind(names) == "gui":
+            tell("Note: normalization applies to the Setz extractor only; "
+                 "GUI decomposition features always run on conductance in S.")
+            normalized = False
+    tell(f"Extracting {len(names)} feature(s) from {len(recordings)} recording(s) "
+         f"({', '.join(f'{key}={value}' for key, value in sorted(options.items()))}) …")
+    feature_sets = {}
+    for index, (name, ts) in enumerate(sorted(recordings.items()), 1):
+        data = mods.data_to_conductance_S(ts)
+        if normalized:
+            data = mods.normalized_conductance(data)
+        feature_sets[name] = mods.extract_features(data, names, **options)
+        tell(f"  extracted {name} ({index}/{len(recordings)})")
+    tell("Training SVM …")
+    model = mods.train_svm(feature_sets, annotations, feature_names=names,
+                           kernel=kernel, C=float(C), decision_threshold=float(threshold))
+    tell("Leave-one-person-out evaluation …")
+    try:
+        lopo = mods.leave_one_person_out(feature_sets, annotations, feature_names=names,
+                                         kernel=kernel, C=float(C),
+                                         decision_threshold=float(threshold))
+    except Exception as error:
+        lopo = {"error": str(error)}
+    if model_path is not None:
+        mods.save_model(model, model_path)
+        tell(f"Model saved to {model_path}")
+    return model, lopo

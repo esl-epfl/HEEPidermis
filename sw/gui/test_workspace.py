@@ -318,6 +318,44 @@ class LoadCsvTests(unittest.TestCase):
             self.workspace.device_frames[key]["variable"].set(True)
         return panels
 
+    def test_save_dialog_defaults_to_the_loaded_csv_name(self):
+        panels = self.session_panels()
+        ws = self.workspace
+        loaded = self.directory / "evening_session.csv"
+        write_session(loaded, ws._configuration_bundle(),
+                      {key: panel.recording_snapshot() for key, panel in panels.items()}, [])
+        with patch.object(app.filedialog, "askopenfilename", return_value=str(loaded)):
+            ws.load_csv()
+        ws.file_future.result(timeout=20)
+        ws._finish_file_operation()
+        self.assertEqual(ws.loaded_csv_path, str(loaded))
+        saved = self.directory / "renamed.csv"
+        with patch.object(app.filedialog, "asksaveasfilename", return_value=str(saved)) as dialog:
+            ws.save_all()
+        self.assertEqual(dialog.call_args.kwargs["initialfile"], "evening_session.csv")
+        ws.file_future.result(timeout=20)
+        ws._finish_file_operation()
+        # A save publishes the new file; the next Save defaults to that name.
+        with patch.object(app.filedialog, "asksaveasfilename", return_value=str(saved)) as dialog:
+            ws.save_all()
+        self.assertEqual(dialog.call_args.kwargs["initialfile"], "renamed.csv")
+        ws.file_future.result(timeout=20)
+        ws._finish_file_operation()
+
+    def test_deleted_stack_row_releases_its_plot_height(self):
+        ws = self.workspace
+        ws._ensure_stack_plots([1, 2])
+        self.assertEqual(int(ws.plot_area.rowconfigure(1)["weight"]), 1)
+        self.assertEqual(int(ws.plot_area.rowconfigure(2)["weight"]), 1)
+        # Deleting the last signal row of stack 2 must let the remaining plot
+        # grow into its space instead of sharing the pane with an empty row.
+        ws._ensure_stack_plots([1])
+        self.assertEqual(int(ws.plot_area.rowconfigure(1)["weight"]), 1)
+        self.assertEqual(int(ws.plot_area.rowconfigure(2)["weight"]), 0)
+        self.assertIn(ws.plot_area.rowconfigure(2)["uniform"], ("", None))
+        ws._ensure_stack_plots([1, 2])  # Re-adding the stack restores its share.
+        self.assertEqual(int(ws.plot_area.rowconfigure(2)["weight"]), 1)
+
     def test_one_save_and_load_restores_both_devices_and_all_signal_rows(self):
         panels = self.session_panels()
         ws = self.workspace
@@ -651,6 +689,21 @@ class RenderFrameTests(unittest.TestCase):
             [{"event_markers": [(1.0, "correct", "#3fbf5f", 0)]}], [])
         marker = self.workspace.row_plots[1].markers[0]
         self.assertEqual((1.0, "correct", "#3fbf5f", 0), tuple(marker))
+
+    def test_dlc_axis_markers_reach_the_canvas(self):
+        row = app.SignalRow(device="heepidermis", signal="conductance_uS")
+        data = {"times": [0, 1, 2], "values": [1., 2., 1.], "segments": [0, 0, 0],
+                "reconstruction_mode": "ZOH",
+                "axis_events": [(0.5, 1, None), (1, -1, "amplitude_down"),
+                                (1.5, 0, "time_overflow")]}
+        trace = self.workspace._build_trace(row, {"heepidermis:conductance_uS": data})
+        self.workspace._render_frame([trace], [])
+        plot = self.workspace.row_plots[1]
+        with patch.object(plot, "winfo_width", return_value=900), \
+                patch.object(plot, "winfo_height", return_value=300):
+            plot.redraw()
+        self.assertEqual(len(plot.find_withtag("dlc_level_change")), 2)
+        self.assertEqual(len(plot.find_withtag("dlc_time_overflow")), 1)
 
     def test_malformed_trace_is_skipped_without_losing_the_rest(self):
         good = {"row_key": (1, False), "times": [0.0, 1.0], "values": [1.0, 2.0],

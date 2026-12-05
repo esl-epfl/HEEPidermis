@@ -1,19 +1,26 @@
-"""Live EDA classification device: Setz/SVM inference over any workspace signal.
+"""Live EDA classification device: SVM inference over any workspace signal.
 
-The panel loads a sw/classification ``.joblib`` model, consumes one selected
-"device:signal" conductance series, and exposes as device signals:
+The panel loads a sw/classification ``.joblib`` model — the pipeline's current
+trained model (``sw/classification/outputs/svm.joblib``) by default — consumes
+one selected "device:signal" conductance series, and exposes as device
+signals:
 
 * one signal per model feature (display units),
-* the raw SVM ``margin`` plus a constant ``margin threshold`` signal, so the
-  operating point is visible where the margin crosses it,
+* the raw SVM ``margin`` plus a per-window ``margin threshold`` signal, so
+  the operating point is visible where the margin crosses it,
 * the ``decision`` — drawn as a red full-height area wherever the margin is
   POSITIVE (the device only knows POSITIVE/NEGATIVE, whatever the training
   called the classes).
 
-Its configuration pane shows the feature space (red/blue regions, the
-division and threshold, no support points) with the operating point as a
-white circle with black outline moving as live windows are classified.
-All algorithmic work happens in ``inference.py``, which delegates to
+Its configuration pane gathers every post-training tuning knob (decision
+threshold, adaptive threshold window and sigmas, live windowing) right above
+the status line. The summary under the model path states exactly what the
+loaded model was trained with — feature vector, decomposition/extractor,
+windowing and kernel — which is the same pipeline compute_outputs() applies
+live. The Training section can refit the SVM from a prepared dataset folder
+(sw/classification datasets) with all training-affecting parameters exposed;
+the result is saved to ``outputs/svm_retrained.joblib`` and loaded. All
+algorithmic work happens in ``inference.py``, which delegates to
 ``sw/classification``.
 """
 
@@ -25,22 +32,17 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 from types import SimpleNamespace
 
-from ...common.theme import UI_BORDER, UI_MUTED, UI_PLOT, UI_TEXT
-
 from . import inference
 
 ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_MODEL_DIR = ROOT / "sw/classification/outputs"
+DEFAULT_MODEL_PATH = DEFAULT_MODEL_DIR / "svm.joblib"
+TRAINED_MODEL_PATH = DEFAULT_MODEL_DIR / "svm_retrained.joblib"
+DEFAULT_DATASET_DIR = ROOT / "sw/classification/datasets/training"
 MODEL_FILETYPES = [("SVM models", "*.joblib"), ("All files", "*")]
+TRAIN_KERNELS = ("linear", "quadratic", "poly", "rbf")
 
 POLL_MS = 150          # Tk-side pickup of worker results and pane refresh.
-POSITIVE_COLOR = "#b22222"   # Decision area / POSITIVE region.
-NEGATIVE_COLOR = "#2e5f8a"   # NEGATIVE region.
-
-# Workspace feature-space pane colors (dark theme).
-PLANE_FIGURE_FACE = UI_PLOT
-PLANE_TEXT = UI_TEXT
-PLANE_MUTED = UI_MUTED
 
 
 def validate_configuration(values):
@@ -55,6 +57,20 @@ def validate_configuration(values):
             float(values["threshold"])
         except (TypeError, ValueError):
             raise ValueError("Invalid Classification threshold") from None
+    if "adaptive_window_min" in values:
+        try:
+            value = float(values["adaptive_window_min"])
+        except (TypeError, ValueError):
+            raise ValueError("Invalid Classification adaptive_window_min") from None
+        if not value >= 0:
+            raise ValueError("Invalid Classification adaptive_window_min")
+    if "adaptive_sigmas" in values:
+        try:
+            value = float(values["adaptive_sigmas"])
+        except (TypeError, ValueError):
+            raise ValueError("Invalid Classification adaptive_sigmas") from None
+        if not value >= 0:
+            raise ValueError("Invalid Classification adaptive_sigmas")
     for key in ("window_s", "step_s", "sample_rate_Hz"):
         if key in values:
             try:
@@ -63,11 +79,31 @@ def validate_configuration(values):
                 raise ValueError(f"Invalid Classification {key}") from None
             if not value > 0:
                 raise ValueError(f"Invalid Classification {key}")
+    # Training-section settings: refitting parameters, persisted like the rest.
+    if "dataset_path" in values and not isinstance(values["dataset_path"], str):
+        raise ValueError("Invalid Classification dataset_path")
+    if "training_features" in values and not isinstance(values["training_features"], str):
+        raise ValueError("Invalid Classification training_features")
+    if "train_kernel" in values and values["train_kernel"] not in TRAIN_KERNELS:
+        raise ValueError("Invalid Classification train_kernel")
+    for key, low, high in (("train_window_s", 1., 3600.), ("train_step_s", .1, 600.),
+                           ("train_min_coverage", 0., 1.), ("train_max_gap_s", 0., 600.),
+                           ("train_smoothing", 0., 1000.), ("train_prominence_uS", 0., 100.),
+                           ("train_C", 0., 1e6)):
+        if key in values:
+            try:
+                value = float(values[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"Invalid Classification {key}") from None
+            if not low <= value <= high:
+                raise ValueError(f"Invalid Classification {key}")
+    if "train_normalized" in values and not isinstance(values["train_normalized"], bool):
+        raise ValueError("Invalid Classification train_normalized")
     return values
 
 
 class ClassificationPanel:
-    """Addable like a device; computes Setz features + SVM inference live."""
+    """Addable like a device; computes the model's features + SVM inference live."""
 
     # The workspace hands this panel a series provider on creation (see
     # Workspace._enable_device): a callable returning ({device_key: snapshot},
@@ -94,20 +130,40 @@ class ClassificationPanel:
         self._results = queue.Queue()
         self._worker = None
         self._fingerprint = None   # Last computed source fingerprint.
+        self._training = None      # Background retrain thread, when running.
 
         self.model_path = tk.StringVar(value="")
         self.threshold_text = tk.StringVar(value="0")
+        self.adaptive_text = tk.StringVar(value="2")
+        self.sigmas_text = tk.StringVar(value="1")
         self.window_text = tk.StringVar(value="60")
         self.step_text = tk.StringVar(value="15")
         self.rate_text = tk.StringVar(value="4")
         self.source = tk.StringVar(value="")
+        # Training (retrain) settings; read when the Retrain button is pressed.
+        # Defaults mirror sw/classification main.py (FEATURE_OPTIONS, SVM_OPTIONS).
+        self.dataset_text = tk.StringVar(
+            value=str(DEFAULT_DATASET_DIR) if DEFAULT_DATASET_DIR.is_dir() else "")
+        self.training_features_text = tk.StringVar(value="")
+        self.train_window_text = tk.StringVar(value="60")
+        self.train_step_text = tk.StringVar(value="15")
+        self.train_coverage_text = tk.StringVar(value="0.9")
+        self.train_gap_text = tk.StringVar(value="1")
+        self.train_smoothing_text = tk.StringVar(value="200")
+        self.train_prominence_text = tk.StringVar(value="0.01")
+        self.kernel_text = tk.StringVar(value="linear")
+        self.C_text = tk.StringVar(value="1")
+        self.train_normalized = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value="No model loaded")
         self.summary = tk.StringVar(value="")
+        self.training_note = tk.StringVar(value="")
         self.hint = tk.StringVar()
         # Plain mirrors of the Tk variables for the worker thread: Tk variable
         # access is only safe on the main thread, so the traces below (which
         # run there) keep these copies current.
         self._threshold_value = 0.
+        self._adaptive_value = 2.   # Adaptive-threshold window, minutes (0 = fixed cut).
+        self._sigmas_value = 1.     # Standard deviations added to the trailing mean.
         self._window_value = 60.
         self._step_value = 15.
         self._rate_value = 4.
@@ -118,11 +174,26 @@ class ClassificationPanel:
         self._build_report(reports)
         self._poller = root.after(POLL_MS, self._poll)
         self.threshold_text.trace_add("write", self._on_threshold)
+        self.adaptive_text.trace_add("write", self._on_adaptive)
+        self.sigmas_text.trace_add("write", self._on_sigmas)
         self.window_text.trace_add("write", self._on_window)
         self.step_text.trace_add("write", self._on_step)
         self.rate_text.trace_add("write", self._on_rate)
         self.source.trace_add("write", self._on_source)
         self._update_hint()
+        self._load_default_model()
+
+    def _load_default_model(self):
+        """Take the pipeline's current trained model unless a saved config overrides it.
+
+        apply_configuration runs after creation for restored workspaces and
+        loads (or clears) whatever model path was saved there; this default
+        only fills the fresh-panel case.
+        """
+        if self.model_path.get():
+            return
+        if DEFAULT_MODEL_PATH.is_file():
+            self.set_model(str(DEFAULT_MODEL_PATH))
 
     # --------------------------------------------------------- Tk mirrors
 
@@ -133,6 +204,26 @@ class ClassificationPanel:
             return
         self._threshold_value = value
         self._nudge()
+
+    def _on_adaptive(self, *_args):
+        """Adaptive-threshold window in minutes; 0 disables the adaptive cut."""
+        try:
+            value = float(self.adaptive_text.get())
+        except (TypeError, ValueError):
+            return
+        if value == value and value >= 0:   # Reject NaN from partial edits.
+            self._adaptive_value = value
+            self._nudge()
+
+    def _on_sigmas(self, *_args):
+        """Standard deviations added to the adaptive cut's trailing mean."""
+        try:
+            value = float(self.sigmas_text.get())
+        except (TypeError, ValueError):
+            return
+        if value == value and value >= 0:   # Reject NaN from partial edits.
+            self._sigmas_value = value
+            self._nudge()
 
     def _on_window(self, *_args):
         self._update_positive("_window_value", self.window_text)
@@ -155,12 +246,24 @@ class ClassificationPanel:
         self._nudge()
 
     def _update_hint(self, *_args):
+        with self._lock:
+            options = dict(self._model.get("feature_options", {})) if self._model else {}
+        deviation = ""
+        if options:
+            trained = (float(options.get("window_s", self._window_value)),
+                       float(options.get("step_s", self._step_value)))
+            if any(abs(live - value) > 1e-9
+                   for live, value in zip((self._window_value, self._step_value), trained)):
+                deviation = ("\nNote: live windowing "
+                             f"({self._window_value:g} s / {self._step_value:g} s) differs from "
+                             f"the trained windowing ({trained[0]:g} s / {trained[1]:g} s); "
+                             "features are computed over different windows than in training.")
         self.hint.set(
             "The device adds one signal per model feature, the raw SVM "
             "margin with a constant margin-threshold signal, and the decision: a red\n"
             "area wherever the margin is POSITIVE. Windows (%g s, %g step) need "
-            "covered data before the first margin appears."
-            % (self._window_value, self._step_value))
+            "covered data before the first margin appears.%s"
+            % (self._window_value, self._step_value, deviation))
 
     def _on_source(self, *_args):
         self._source_value = self.source.get()
@@ -182,6 +285,14 @@ class ClassificationPanel:
         self.threshold_box = ttk.Spinbox(frame, from_=-50., to=50., increment=.1,
                                          textvariable=self.threshold_text, width=9)
         self.threshold_box.pack(anchor="w")
+        ttk.Label(frame, text="Adaptive threshold window (min; 0 = fixed cut)").pack(anchor="w", pady=(6, 0))
+        self.adaptive_box = ttk.Spinbox(frame, from_=0., to=120., increment=.5,
+                                        textvariable=self.adaptive_text, width=9)
+        self.adaptive_box.pack(anchor="w")
+        ttk.Label(frame, text="Adaptive threshold sigmas (mean + N·std)").pack(anchor="w", pady=(6, 0))
+        self.sigmas_box = ttk.Spinbox(frame, from_=0., to=10., increment=.5,
+                                      textvariable=self.sigmas_text, width=9)
+        self.sigmas_box.pack(anchor="w")
         ttk.Label(frame, text="Windowing (inference-time; defaults follow the loaded model)").pack(
             anchor="w", pady=(6, 0))
         windowing = ttk.Frame(frame)
@@ -193,27 +304,55 @@ class ClassificationPanel:
             ttk.Label(windowing, text=label).pack(side="left", padx=(0, 3))
             ttk.Spinbox(windowing, from_=low, to=high, increment=increment,
                         textvariable=variable, width=width).pack(side="left", padx=(0, 10))
+        ttk.Label(frame, text="Training (refit the SVM from a prepared dataset)").pack(
+            anchor="w", pady=(6, 0))
+        dataset_row = ttk.Frame(frame)
+        dataset_row.pack(fill="x")
+        self.dataset_entry = ttk.Entry(dataset_row, textvariable=self.dataset_text)
+        self.dataset_entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(dataset_row, text="Browse…", command=self._dataset_dialog).pack(
+            side="left", padx=(6, 0))
+        sets = self._training_sets()
+        self.training_features_box = ttk.Combobox(
+            frame, state="readonly", textvariable=self.training_features_text,
+            values=[label for label, _names in sets], width=52)
+        if sets:
+            self.training_features_box.set(sets[0][0])   # GUI decomposition first.
+        self.training_features_box.pack(anchor="w", pady=(3, 0))
+        training_row = ttk.Frame(frame)
+        training_row.pack(fill="x")
+        for label, variable, width, low, high, increment in (
+                ("Window (s)", self.train_window_text, 6, 5., 600., 5.),
+                ("Step (s)", self.train_step_text, 5, 1., 120., 1.),
+                ("Coverage", self.train_coverage_text, 5, .1, 1., .05),
+                ("Max gap (s)", self.train_gap_text, 4, .1, 60., .5),
+                ("λ", self.train_smoothing_text, 5, .1, 1000., 1.),
+                ("Prominence (µS)", self.train_prominence_text, 6, .001, 10., .005)):
+            ttk.Label(training_row, text=label).pack(side="left", padx=(0, 2))
+            ttk.Spinbox(training_row, from_=low, to=high, increment=increment,
+                        textvariable=variable, width=width).pack(side="left", padx=(0, 8))
+        svm_row = ttk.Frame(frame)
+        svm_row.pack(fill="x")
+        ttk.Label(svm_row, text="Kernel").pack(side="left", padx=(0, 2))
+        ttk.Combobox(svm_row, state="readonly", textvariable=self.kernel_text,
+                     values=list(TRAIN_KERNELS), width=9).pack(side="left", padx=(0, 10))
+        ttk.Label(svm_row, text="C").pack(side="left", padx=(0, 2))
+        ttk.Spinbox(svm_row, from_=.01, to=100., increment=.5,
+                    textvariable=self.C_text, width=5).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(svm_row, text="Normalized conductance (Setz only)",
+                        variable=self.train_normalized).pack(side="left")
+        self.training_button = ttk.Button(frame, text="Retrain SVM", command=self._start_training)
+        self.training_button.pack(anchor="w", pady=(4, 0))
+        ttk.Label(frame, textvariable=self.training_note, foreground="#8ab4c8",
+                  wraplength=520).pack(anchor="w", pady=(2, 0))
         ttk.Label(frame, text="Source signal (conductance)").pack(anchor="w", pady=(6, 0))
         self.source_box = ttk.Combobox(frame, textvariable=self.source, state="readonly",
                                        postcommand=self._refresh_sources)
         self.source_box.pack(fill="x")
-        ttk.Label(frame, text="Feature space", foreground="#8ab4c8").pack(anchor="w", pady=(8, 2))
-        self._build_space(frame)
         ttk.Label(frame, textvariable=self.status, foreground="#8ab4c8",
                   wraplength=520).pack(anchor="w", pady=(4, 0))
         ttk.Label(frame, textvariable=self.hint,
                   style="Muted.TLabel", wraplength=520).pack(anchor="w", pady=4)
-
-    def _build_space(self, parent):
-        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-        from matplotlib.figure import Figure
-        self._figure = Figure(figsize=(5.1, 3.8), dpi=96)
-        self._figure.patch.set_facecolor(PLANE_FIGURE_FACE)
-        self._axes = self._figure.add_subplot(111)
-        self._canvas = FigureCanvasTkAgg(self._figure, master=parent)
-        self._canvas.get_tk_widget().pack(fill="x")
-        self._drawn_key = None
-        self._draw_space()
 
     def _build_report(self, reports):
         report = ttk.Frame(reports, padding=8)
@@ -281,10 +420,13 @@ class ClassificationPanel:
                               ("sample_rate_Hz", self.rate_text)):
             if key in options:
                 variable.set(f"{float(options[key]):g}")
-        kernel = getattr(model["pipeline"].named_steps.get("svc", None), "kernel", "?")
-        names = ", ".join(model["feature_names"])
-        self.summary.set(f"{kernel} SVM · features: {names} · "
-                         f"threshold {stored:g} · trained on {len(model.get('subjects', []))} subject(s)")
+        try:
+            self.summary.set(inference.model_summary(model))
+        except Exception as error:
+            names = ", ".join(model["feature_names"])
+            self.summary.set(f"SVM · features: {names} · threshold {stored:g} "
+                             f"(summary unavailable: {error})")
+        self._update_hint()
         self.status.set(f"Model loaded: {Path(path).name}")
         self._log(f"Loaded {path}")
         self._nudge()
@@ -308,6 +450,84 @@ class ClassificationPanel:
         except (TypeError, ValueError):
             return None
         return value if value == value and value > 0 else None
+
+    # ------------------------------------------------------------ training
+
+    def _training_sets(self):
+        """(label, feature names) choices; empty when sw/classification is unavailable."""
+        try:
+            return list(inference.feature_sets_catalogue())
+        except Exception as error:
+            self.training_note.set(f"Training unavailable: {error}")
+            return []
+
+    def _dataset_dialog(self):
+        path = filedialog.askdirectory(parent=self.root, title="Training dataset folder",
+                                       initialdir=self.dataset_text.get() or str(ROOT))
+        if path:
+            self.dataset_text.set(path)
+
+    def _training_numbers(self):
+        """Parse the training fields; returns (options, error message)."""
+        options = {}
+        for key, variable, default in (
+                ("window_s", self.train_window_text, 60.), ("step_s", self.train_step_text, 15.),
+                ("min_coverage", self.train_coverage_text, .9), ("max_gap_s", self.train_gap_text, 1.),
+                ("smoothing", self.train_smoothing_text, 200.),
+                ("prominence_uS", self.train_prominence_text, .01)):
+            try:
+                options[key] = float(variable.get())
+            except (TypeError, ValueError):
+                return None, f"Invalid training {key.replace('_', ' ')}"
+        return options, None
+
+    def _start_training(self):
+        """Refit the SVM from the configured dataset on a background thread."""
+        if self._training is not None and self._training.is_alive():
+            return
+        dataset = self.dataset_text.get().strip()
+        if not dataset or not Path(dataset).is_dir():
+            self.status.set(f"Training dataset folder not found: {dataset or '—'}")
+            return
+        sets = dict(self._training_sets())
+        names = sets.get(self.training_features_text.get())
+        if not names:
+            self.status.set("Pick a training feature set.")
+            return
+        options, error = self._training_numbers()
+        if options is None:
+            self.status.set(error)
+            return
+        kernel = self.kernel_text.get()
+        try:
+            C = float(self.C_text.get())
+            assert C > 0
+        except (TypeError, ValueError, AssertionError):
+            self.status.set("Invalid training C")
+            return
+        threshold = self.current_threshold() or 0.
+        self.training_button.configure(state="disabled")
+        self.status.set("Training SVM …")
+        self._log(f"Retraining from {dataset} · {len(names)} feature(s) · "
+                  f"kernel {kernel} · C {C:g} · threshold {threshold:g}")
+        self._training = threading.Thread(
+            target=self._train_work,
+            args=(dataset, names, options, kernel, C, threshold,
+                  bool(self.train_normalized.get()), str(TRAINED_MODEL_PATH)),
+            name="classification-training", daemon=True)
+        self._training.start()
+
+    def _train_work(self, dataset, names, options, kernel, C, threshold, normalized, path):
+        """Worker side of _start_training; progress and results via the queue."""
+        try:
+            model, lopo = inference.train_model(
+                dataset, names, options, kernel=kernel, C=C, threshold=threshold,
+                normalized=normalized, model_path=path,
+                progress=lambda message: self._results.put(("status", message)))
+        except Exception as error:
+            self._results.put(("train_error", f"Training failed: {error}"))
+            return
+        self._results.put(("trained", (path, lopo)))
 
     # ------------------------------------------------------------- worker
 
@@ -368,6 +588,9 @@ class ClassificationPanel:
         threshold = self._threshold_value
         if threshold is None:
             return True
+        adaptive_min = self._adaptive_value
+        adaptive_window_s = adaptive_min * 60. if adaptive_min > 0 else None
+        sigmas = self._sigmas_value
         with self._lock:
             model, version = self._model, self._model_version
         if model is None:
@@ -386,8 +609,8 @@ class ClassificationPanel:
         snapshot = snapshots.get(device)
         window, step, rate = self._window_value, self._step_value, self._rate_value
         revision = getattr(snapshot, "revision", None)
-        fingerprint = (source, revision, threshold, version, self._model_path_value,
-                       window, step, rate, units.get(source, ""))
+        fingerprint = (source, revision, threshold, adaptive_min, sigmas, version,
+                       self._model_path_value, window, step, rate, units.get(source, ""))
         # Reconstructing all source samples can itself be expensive. Check the
         # snapshot revision before requesting them, including processing and
         # alignment changes, rather than redoing this work every idle poll.
@@ -414,7 +637,9 @@ class ClassificationPanel:
         try:
             outputs = inference.compute_outputs(model, threshold, times, data["values"],
                                                 units.get(source, ""), window_s=window,
-                                                step_s=step, sample_rate_Hz=rate)
+                                                step_s=step, sample_rate_Hz=rate,
+                                                adaptive_window_s=adaptive_window_s,
+                                                adaptive_sigmas=sigmas)
         except ValueError as error:
             self._results.put(("status", f"Waiting: {error}"))
             return True
@@ -448,63 +673,25 @@ class ClassificationPanel:
                     self.status.set(f"Classified {windows} window(s) · threshold {payload['threshold']:g}")
                 elif kind == "status":
                     self.status.set(payload)
+                elif kind == "trained":
+                    path, lopo = payload
+                    self.training_button.configure(state="normal")
+                    windows = lopo.get("scored_windows", 0)
+                    self._log(f"Retrained model saved to {path} · LOPO "
+                              f"accuracy {lopo.get('accuracy', float('nan')):.3f}, "
+                              f"balanced {lopo.get('balanced_accuracy', float('nan')):.3f} "
+                              f"over {windows} window(s)")
+                    self.set_model(path)   # Loads + full summary + nudges inference.
+                elif kind == "train_error":
+                    self.training_button.configure(state="normal")
+                    self.status.set(payload)
+                    self._log(payload)
                 elif kind == "error":
                     self.status.set(payload)
                     self._log(payload)
         except queue.Empty:
             pass
-        self._draw_space()
         self._poller = self.root.after(POLL_MS, self._poll)
-
-    # ------------------------------------------------------ feature space
-
-    def _plane_key(self, plane):
-        if plane is None:
-            return None
-        point = plane.get("point_xy")
-        margins = plane["margins"]
-        return (id(margins), float(margins.sum()), point,
-                self.current_threshold(), self.model_path.get())
-
-    def _draw_space(self):
-        """Redraw the feature-space pane when plane, point or threshold move."""
-        with self._lock:
-            plane = self._outputs.get("plane")
-            threshold = self._outputs.get("threshold", self.current_threshold())
-        key = self._plane_key(plane)
-        if key == self._drawn_key:
-            return
-        self._drawn_key = key
-        axes = self._axes
-        axes.clear()
-        axes.set_facecolor(PLANE_FIGURE_FACE)
-        if plane is None:
-            axes.text(.5, .5, "Load a model with at least two features",
-                      ha="center", va="center", color=PLANE_MUTED, transform=axes.transAxes)
-        else:
-            pair, uu, vv, margins = plane["pair"], plane["uu"], plane["vv"], plane["margins"]
-            axes.contourf(uu, vv, margins > threshold, levels=[-.5, .5, 1.5],
-                          colors=[NEGATIVE_COLOR, POSITIVE_COLOR], alpha=.55)
-            if margins.min() < threshold < margins.max():
-                axes.contour(uu, vv, margins, levels=[threshold], colors="white", linewidths=1.4)
-            if threshold:
-                axes.contour(uu, vv, margins, levels=[0], colors="white",
-                             linewidths=.8, linestyles="dotted")
-            if plane.get("point_xy") is not None:
-                # The operating point: white circle, black outline.
-                axes.plot([plane["point_xy"][0]], [plane["point_xy"][1]], "o",
-                          markerfacecolor="white", markeredgecolor="black",
-                          markersize=9, zorder=5)
-            axes.set_xlabel(f"{pair[0]} ({plane['scales'][0][1]})", color=PLANE_MUTED)
-            axes.set_ylabel(f"{pair[1]} ({plane['scales'][1][1]})", color=PLANE_MUTED)
-            axes.set_title(f"POSITIVE above the solid line (threshold {threshold:g}); "
-                           f"dotted: fitted margin 0", color=PLANE_MUTED, fontsize=8)
-            for spine in axes.spines.values():
-                spine.set_color(UI_BORDER)
-            axes.tick_params(colors=PLANE_MUTED, labelsize=8)
-            axes.text(.02, .02, "○ operating point (live)", color=PLANE_TEXT, fontsize=7,
-                      transform=axes.transAxes)
-        self._canvas.draw_idle()
 
     # ------------------------------------------------- signals & snapshots
 
@@ -590,11 +777,39 @@ class ClassificationPanel:
         values = {"model_path": self.model_path.get(), "source": self.source.get()}
         if threshold is not None:
             values["threshold"] = threshold
+        try:
+            adaptive = float(self.adaptive_text.get())
+        except (TypeError, ValueError):
+            adaptive = None
+        if adaptive is not None and adaptive == adaptive and adaptive >= 0:
+            values["adaptive_window_min"] = adaptive
+        try:
+            sigmas = float(self.sigmas_text.get())
+        except (TypeError, ValueError):
+            sigmas = None
+        if sigmas is not None and sigmas == sigmas and sigmas >= 0:
+            values["adaptive_sigmas"] = sigmas
         for key, variable in (("window_s", self.window_text), ("step_s", self.step_text),
                               ("sample_rate_Hz", self.rate_text)):
             value = self._current_positive(variable)
             if value is not None:
                 values[key] = value
+        # Training-section settings: restored so a retrain reproduces the
+        # same fit after loading a workspace.
+        values["dataset_path"] = self.dataset_text.get()
+        values["training_features"] = self.training_features_text.get()
+        values["train_kernel"] = self.kernel_text.get()
+        values["train_normalized"] = bool(self.train_normalized.get())
+        for key, variable, default in (
+                ("train_window_s", self.train_window_text, 60.),
+                ("train_step_s", self.train_step_text, 15.),
+                ("train_min_coverage", self.train_coverage_text, .9),
+                ("train_max_gap_s", self.train_gap_text, 1.),
+                ("train_smoothing", self.train_smoothing_text, 200.),
+                ("train_prominence_uS", self.train_prominence_text, .01),
+                ("train_C", self.C_text, 1.)):
+            value = self._current_positive(variable)
+            values[key] = default if value is None else value
         return values
 
     def apply_configuration(self, values):
@@ -621,8 +836,38 @@ class ClassificationPanel:
             text = f"{float(values['threshold']):g}"
             if text != self.threshold_text.get():
                 self.threshold_text.set(text)
+        if "adaptive_window_min" in values:
+            text = f"{float(values['adaptive_window_min']):g}"
+            if text != self.adaptive_text.get():
+                self.adaptive_text.set(text)
+        if "adaptive_sigmas" in values:
+            text = f"{float(values['adaptive_sigmas']):g}"
+            if text != self.sigmas_text.get():
+                self.sigmas_text.set(text)
         for key, variable in (("window_s", self.window_text), ("step_s", self.step_text),
                               ("sample_rate_Hz", self.rate_text)):
+            if key in values:
+                text = f"{float(values[key]):g}"
+                if text != variable.get():
+                    variable.set(text)
+        # Training-section settings last; they never touch live inference.
+        if "dataset_path" in values:
+            self.dataset_text.set(values["dataset_path"])
+        if "training_features" in values and values["training_features"]:
+            known = [label for label, _names in self._training_sets()]
+            if values["training_features"] in known:
+                self.training_features_text.set(values["training_features"])
+        if "train_kernel" in values:
+            self.kernel_text.set(values["train_kernel"])
+        if "train_normalized" in values:
+            self.train_normalized.set(bool(values["train_normalized"]))
+        for key, variable in (("train_window_s", self.train_window_text),
+                              ("train_step_s", self.train_step_text),
+                              ("train_min_coverage", self.train_coverage_text),
+                              ("train_max_gap_s", self.train_gap_text),
+                              ("train_smoothing", self.train_smoothing_text),
+                              ("train_prominence_uS", self.train_prominence_text),
+                              ("train_C", self.C_text)):
             if key in values:
                 text = f"{float(values[key]):g}"
                 if text != variable.get():

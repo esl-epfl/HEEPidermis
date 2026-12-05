@@ -76,6 +76,7 @@ class Trace:
     steps: bool = False
     line: bool = True
     spline: bool = False
+    axis_events: object = ()  # (time, signed level change, packet kind)
 
 
 def blend(color: str, alpha: float, background: str = UI_PLOT) -> str:
@@ -232,13 +233,30 @@ class TimePlot(tk.Canvas):
         start, span = self.viewport.start, self.viewport.span
         end = start + span
         x = lambda t: left + (t - start) / span * (right - left)
+        # Invalid (red) regions and user Discard regions must not stretch the
+        # y autorange: samples inside them are skipped when collecting range
+        # values below, although they are still drawn. Spans are sorted so the
+        # per-sample check is a single advancing pointer (times ascend).
+        excluded = list(self.invalid)
+        for stamp, annotation, _selected in self.annotation_lines:
+            if getattr(annotation, "category", "") == "Discard":
+                stop = getattr(annotation, "end", None)
+                if stop is not None:
+                    excluded.append((float(stamp), float(stop)))
+        excluded.sort()
         visible, ranges = [], {False: [], True: []}
         for trace in self.traces:
             first = max(0, bisect.bisect_left(trace.times, start) - 1)
             last = min(len(trace.times), bisect.bisect_right(trace.times, end) + 1)
             runs, run_t, run_y, previous = [], [], [], None
+            outside, span_index = [], 0  # Range values outside excluded spans.
             for i in range(first, last):
                 value = trace.values[i]
+                stamp = trace.times[i]
+                while span_index < len(excluded) and excluded[span_index][1] < stamp:
+                    span_index += 1
+                inside = (span_index < len(excluded)
+                          and excluded[span_index][0] <= stamp)
                 segment = trace.segments[i] if trace.segments is not None else 0
                 if not math.isfinite(value) or previous is not None and segment != previous:
                     if run_t:
@@ -246,11 +264,13 @@ class TimePlot(tk.Canvas):
                     run_t, run_y = [], []
                 previous = segment
                 if math.isfinite(value):
-                    run_t.append(trace.times[i])
+                    run_t.append(stamp)
                     run_y.append(value)
+                    if not inside:
+                        outside.append(value)
             if run_t:
                 runs.append((run_t, run_y))
-            ranges[trace.right].extend(value for _, ys in runs for value in ys)
+            ranges[trace.right].extend(outside)
             visible.append((trace, runs))
         bounds = {}
         for axis, values in ranges.items():
@@ -321,6 +341,7 @@ class TimePlot(tk.Canvas):
                               x, y, start, span, right, left, top)
         else:
             self._draw_traces(ordered, x, y, start, span, right, left, top)
+        self._draw_axis_events(ordered, x, start, end, bottom)
         # White feature annotations at data coordinates; they move and zoom
         # with the signal because they are redrawn from (time, value) each frame.
         for t, value, label, right_axis in self.annotations:
@@ -348,18 +369,20 @@ class TimePlot(tk.Canvas):
             self.create_text(width - 4, top - 3, text=self.right_unit, anchor="se",
                              fill="#8eafff", font=("Helvetica", 8))
         # Legend: one clear color swatch per signal, grouped by its axis side.
+        # Entries flow away from each plot edge and wrap onto a second
+        # title-row line when the first is full; when both sides have entries
+        # each keeps to its own half, so several signals on one axis can never
+        # overlap the legend of the other axis.
         legend_font = tkfont.Font(family="Helvetica", size=8)
-        cursor_x = 16 + tkfont.Font(family="Helvetica", size=10, weight="bold").measure(self.title)
-        for trace in self.traces:
-            if trace.name and not trace.right:
-                cursor_x = self._legend_entry(cursor_x, 15, trace, legend_font)
-                if cursor_x > right - 140:
-                    break
-        for trace in reversed(self.traces):
-            if trace.name and trace.right:
-                cursor_x = self._legend_entry(width - 10, 15, trace, legend_font, "e")
-                if cursor_x < left + 140:
-                    break
+        title_font = tkfont.Font(family="Helvetica", size=10, weight="bold")
+        mid = (left + right) / 2
+        left_traces = [t for t in self.traces if t.name and not t.right]
+        right_traces = [t for t in reversed(self.traces) if t.name and t.right]
+        start = 16 + title_font.measure(self.title)
+        left_limit = mid if right_traces else right - 12
+        right_limit = mid + 10 if left_traces else left + 12
+        self._legend_group(left_traces, start, left_limit, legend_font, "w")
+        self._legend_group(right_traces, width - 10, right_limit, legend_font, "e")
         if not ranges[False] and not ranges[True] and not markers:
             message = ("No signals with data — add rows in SIGNALS or load a CSV"
                        if not self.traces and not self.annotation_lines else
@@ -392,6 +415,34 @@ class TimePlot(tk.Canvas):
                         px, py = x(t), y(value, trace.right)
                         self.create_oval(px - 2.5, py - 2.5, px + 2.5, py + 2.5,
                                          fill=fill, outline="")
+
+    def _draw_axis_events(self, items, x, start, end, bottom):
+        """dLC crossings and time overflows stay visible at the bottom axis.
+
+        Aggregate repeated packets per pixel/direction so dense bursts cannot
+        hide either direction or overflow type, and drawing stays bounded.
+        """
+        for trace, _runs in items:
+            buckets = {}
+            for stamp, change, kind in trace.axis_events:
+                if not start <= stamp <= end:
+                    continue
+                # Conductance is inverse to the encoded P-N voltage drop.
+                direction = -1 if change > 0 else 1 if change < 0 else 0
+                if not direction and kind not in ("overflow", "time_overflow"):
+                    continue
+                key = (round(x(stamp)), direction)
+                buckets[key] = True
+            for px, direction in buckets:
+                color = blend(trace.color, trace.alpha)
+                if direction:
+                    base = bottom - (4 if direction > 0 else 20)
+                    tip = base - 12 if direction > 0 else base + 12
+                    self.create_line(px, base, px, tip, arrow=tk.LAST, fill=color,
+                                     width=1.5, tags="dlc_level_change")
+                else:
+                    self.create_oval(px - 3, bottom - 34, px + 3, bottom - 28,
+                                     outline=color, width=1.5, tags="dlc_time_overflow")
 
     def _draw_markers(self, markers, x, top, bottom, right, left):
         """Vertical event lines with colored labels beside them."""
@@ -451,16 +502,51 @@ class TimePlot(tk.Canvas):
             self.create_text(left, bottom - 3 - lane * 12, text=label, anchor="sw",
                              fill=color, font=font)
 
-    def _legend_entry(self, px, py, trace, font, anchor="w"):
-        """Draw one legend entry (color box + name); returns the next edge x."""
+    def _legend_group(self, traces, start_x, limit_x, font, anchor="w"):
+        """Draw one axis side's legend: entries flow away from the plot edge
+        (anchor "w" rightwards, "e" leftwards) and wrap onto a second
+        title-row line when the first is full. Entries never cross limit_x,
+        which keeps the left and right legends apart; whatever does not fit
+        two rows is summarized as '+N more' instead of overlapping."""
+        step = 1 if anchor == "w" else -1
+        available = abs(limit_x - start_x)
+        rows, current, used = [], [], 0
+        dropped = 0
+        for trace in traces:
+            entry = 29 + font.measure(trace.name)  # swatch + gaps + text
+            if current and used + entry > available:
+                rows.append(current)
+                current, used = [], 0
+            if len(rows) >= 2 or entry > available:
+                dropped += 1
+                continue
+            current.append(trace)
+            used += entry
+        if current:
+            rows.append(current)
+        end_x = start_x
+        for index, row in enumerate(rows):
+            px = start_x
+            for trace in row:
+                self._draw_legend_entry(px, 15 + index * 13, trace, font, anchor)
+                px += step * (29 + font.measure(trace.name))
+            end_x = px
+        if dropped and rows:
+            more = f"+{dropped} more"
+            if abs(end_x - limit_x) >= font.measure(more) + 4:
+                self.create_text(end_x + step * 2, 15 + (len(rows) - 1) * 13 - 4,
+                                 text=more, anchor="w" if anchor == "w" else "e",
+                                 fill=UI_MUTED, font=font)
+
+    def _draw_legend_entry(self, px, py, trace, font, anchor="w"):
+        """Draw one legend entry (color box + name) starting/ending at px."""
         fill = blend(trace.color, trace.alpha)
         text_width = font.measure(trace.name)
         if anchor == "w":
             self.create_rectangle(px, py - 8, px + 9, py + 1, fill=fill, outline=UI_BORDER)
             self.create_text(px + 13, py - 4, text=trace.name, anchor="w",
                              fill=UI_ACCENT, font=font)
-            return px + 13 + text_width + 16
-        self.create_text(px, py - 4, text=trace.name, anchor="e", fill=UI_ACCENT, font=font)
-        self.create_rectangle(px - text_width - 13, py - 8, px - text_width - 4, py + 1,
-                              fill=fill, outline=UI_BORDER)
-        return px - text_width - 13 - 16
+        else:
+            self.create_text(px, py - 4, text=trace.name, anchor="e", fill=UI_ACCENT, font=font)
+            self.create_rectangle(px - text_width - 13, py - 8, px - text_width - 4, py + 1,
+                                  fill=fill, outline=UI_BORDER)

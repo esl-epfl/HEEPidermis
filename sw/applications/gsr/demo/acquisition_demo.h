@@ -25,6 +25,10 @@ static void raw_metadata(uint32_t rate, uint32_t supply, uint32_t current,
 static uint32_t raw_sample(uint32_t index, const vco_pair_sample_t *pair,
                        uint32_t current, int32_t difference, uint32_t difference_rate) {
     uint32_t sample_cycle = timer_get_cycles();
+#ifdef GSR_USE_DLC
+    // Keep the acquisition timestamp for software dLC even without an R frame.
+    if (gsr_dlc_enabled && !gsr_dlc_compare_raw) return sample_cycle;
+#endif
     _writestr("R"); field(index); field(sample_cycle); field(current); field(idac_current_code());
     field(pair->p_Hz); field(pair->n_Hz); field(pair->p_count); field(pair->n_count);
     field(pair->p_fine); field(pair->n_fine);
@@ -57,6 +61,7 @@ static int run_acquisition(const uart_t *uart) {
     bool dlc_enabled = gsr_dlc_enabled != 0U;
     uint32_t dlc_log_setting = gsr_dlc_log_width;
     uint32_t dlc_time_setting = gsr_dlc_time_bits;
+    uint32_t dlc_hysteresis_setting = gsr_dlc_hysteresis;
 #endif
     bool p_ready = false;
     uint32_t last_dlc_launch = last_signal;
@@ -94,7 +99,7 @@ configure:
 #if defined(GSR_USE_DLC) && GSR_DIFFERENTIAL_MODE == 0
     if (dlc_enabled) {
         if (dlc_prepare(rate, supply, current, 0U, 0,
-                        dlc_log_setting, dlc_time_setting)) return 1;
+                        dlc_log_setting, dlc_time_setting, dlc_hysteresis_setting)) return 1;
     } else {
         if (vco_initialize(VCO_CHANNEL_DIFFERENTIAL, hardware_rate) != VCO_STATUS_OK) return 1;
         dlc_initialized = dlc_pending = false;
@@ -115,6 +120,7 @@ configure:
     print_setting("dLC enabled: ", dlc_enabled, "\n");
     print_setting("dLC level width: ", 1U << dlc_log_setting, " counts\n");
     print_setting("dLC time bits: ", dlc_time_setting, "\n");
+    print_setting("dLC hysteresis: ", dlc_hysteresis_setting, "\n");
 #endif
     _writestr("[i] GSR demo ready.\n");
 
@@ -218,19 +224,23 @@ configure:
         uint32_t requested_dlc_enabled = gsr_dlc_enabled;
         uint32_t requested_log_width = gsr_dlc_log_width;
         uint32_t requested_time_bits = gsr_dlc_time_bits;
+        uint32_t requested_hysteresis = gsr_dlc_hysteresis;
         if (requested_dlc_enabled != (uint32_t)dlc_enabled ||
-            requested_log_width != dlc_log_setting || requested_time_bits != dlc_time_setting) {
+            requested_log_width != dlc_log_setting || requested_time_bits != dlc_time_setting ||
+            requested_hysteresis != dlc_hysteresis_setting) {
             if (dlc_enabled && dlc_pending) continue;
             if (requested_dlc_enabled > 1U || requested_log_width > 15U ||
-                requested_time_bits < 1U || requested_time_bits > 6U) {
+                requested_time_bits < 1U || requested_time_bits > 6U || requested_hysteresis > 1U) {
                 gsr_dlc_enabled = dlc_enabled;
                 gsr_dlc_log_width = dlc_log_setting;
                 gsr_dlc_time_bits = dlc_time_setting;
-                _writestr("[i] dLC change failed: invalid width/time allocation.\n");
+                gsr_dlc_hysteresis = dlc_hysteresis_setting;
+                _writestr("[i] dLC change failed: invalid width/time/hysteresis configuration.\n");
             } else {
                 dlc_enabled = requested_dlc_enabled != 0U;
                 dlc_log_setting = requested_log_width;
                 dlc_time_setting = requested_time_bits;
+                dlc_hysteresis_setting = requested_hysteresis;
                 goto configure;
             }
         }
@@ -295,7 +305,7 @@ configure:
                 if (!dlc_initialized) {
                     dlc_reference_p = p_hz; dlc_reference_n = n_hz;
                     if (dlc_prepare(rate, supply, current, p_hz, difference,
-                                    dlc_log_setting, dlc_time_setting)) return 1;
+                                    dlc_log_setting, dlc_time_setting, dlc_hysteresis_setting)) return 1;
                 }
             }
 #endif

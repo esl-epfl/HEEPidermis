@@ -1,12 +1,18 @@
-# EDA classification: conductance → Setz features → SVM
+# EDA classification: conductance → features → SVM
 
-A modular pipeline for electroderal-activity classification, implementing the
+A modular pipeline for electroderal-activity classification. It implements the
 16 EDA features and the linear-SVM model of:
 
 > C. Setz, B. Arnrich, J. Schumm, R. La Marca, G. Tröster and U. Ehlert,
 > "Discriminating Stress From Cognitive Load Using a Wearable EDA Device,"
 > *IEEE Transactions on Information Technology in Biomedicine*, 14(2), 2010,
 > [doi:10.1109/TITB.2009.2036164](https://doi.org/10.1109/TITB.2009.2036164)
+
+and, alternatively, a three-feature set computed from the measurement GUI's
+own tonic/phasic decomposition (see "Feature sets" below). The pipeline is
+currently configured and trained for that GUI-decomposition set (features
+`phasic_peak_rate_per_min`, `phasic_peak_amplitude_S`, `tonic_slope_S_per_s`;
+decomposition λ = 200, peak prominence 0.01 µS, 60 s windows / 15 s step).
 
 Everything that flows through the pipeline is a `Timeseries` instance (the
 class bundled in `tools/timeseries.py`): the raw recording, the converted
@@ -40,7 +46,7 @@ Each stage lives in its own module and has a single Timeseries interface:
 | Stage | Module | Input | Output |
 | --- | --- | --- | --- |
 | Conversion | `conversion/data_to_conductance_S.py` | Timeseries, any magnitude/units declared in `params` | Timeseries, conductance in S |
-| Features | `features/conductance_S_to_features.py` | Timeseries, conductance in S | dictionary `{name: Timeseries}`, one entry per feature |
+| Features | `features/extract.py` (dispatch) → `features/conductance_S_to_features.py` or `features/gui_eda_to_features.py` | Timeseries, conductance in S | dictionary `{name: Timeseries}`, one entry per feature |
 | Classification | `classification/features_to_classification.py` | feature dictionary + `ann_<name>` annotations | dictionary of Timeseries with class indices |
 
 Annotations are Timeseries objects named `ann_<recording name>`. Their data
@@ -109,13 +115,43 @@ by column position. Feature extraction accepts keyword options
 parameters, see `DEFAULTS` in `conductance_S_to_features.py`).
 
 The feature names themselves are defined once in `features/features.py`: each
-possible feature is a string constant there, `conductance_S_to_features`
-labels its outputs with those constants, and `main.py` builds the `FEATURES`
-list it passes to the extractor (and to the SVM) from those constants. The
-extractor linearly interpolates invalid conductance samples between their
-nearest valid neighbours (`interpolate_gaps`), so the features are continuous
-across short artifacts; only large time gaps and segment boundaries still
-split the processing. The SVM kernel and hyperparameters are set through
+possible feature is a string constant there, the extractors label their
+outputs with those constants, and `main.py` builds the `FEATURES`
+list it passes to the extractor (and to the SVM) from those constants.
+
+### Feature sets
+
+The extractor is chosen automatically from the requested feature names
+(`features/extract.py`), so a saved model always re-extracts with its own
+extractor — in `main.py`, in the validation cell and in the GUI's live
+inference alike. Mixing features from different extractors in one model is
+rejected.
+
+- **Setz features** (`FEATURE_NAMES`, `features/conductance_S_to_features.py`):
+  the 16 features of the paper, from the pipeline's own conductance
+  decomposition. The extractor linearly interpolates invalid conductance
+  samples between their nearest valid neighbours (`interpolate_gaps`), so the
+  features are continuous across short artifacts; only large time gaps and
+  segment boundaries still split the processing. The input `NORMALIZATION`
+  (below) is only supported by this set.
+- **GUI-decomposition features** (`GUI_DECOMPOSITION_FEATURES`,
+  `features/gui_eda_to_features.py`): reuses the measurement GUI's own
+  tonic/phasic decomposition (`sw/gui/common/eda.py`, smoothness-prior solver,
+  peak detection with the configured `smoothing` and `prominence_uS`) so that
+  training features and the live workspace view agree. `smoothing` is the λ of
+  the prior `(I + lambda**2 D2.T D2) tonic = conductance`: the GUI default is
+  1.0 (a very flexible tonic); larger values give a stiffer tonic and push
+  more of the signal into the phasic driver (the pipeline trains with 200).
+  Three features per
+  window: `phasic_peak_rate_per_min` (detected phasic peaks per minute),
+  `phasic_peak_amplitude_S` (mean phasic amplitude at the detected peaks) and
+  `tonic_slope_S_per_s` (tonic level slope). This extractor is stricter about
+  continuity than the live GUI: the processing splits at gaps larger than
+  `max_gap_s` (default 1 s) and at Discard boundaries, so no training window
+  combines samples from separate acquisition segments. It always runs on
+  conductance in siemens.
+
+The SVM kernel and hyperparameters are set through
 `SVM_OPTIONS` in `main.py` (`linear`, `quadratic`, `poly` or `rbf`), and
 `COMPARE_KERNELS` prints a leave-one-person-out comparison of all of them.
 
@@ -170,7 +206,30 @@ decision side opposite to the stress region is a missed stress window. Overlappi
 plots, so a time stretch is never shaded twice. The recording view
 (`plot_recording`, used for the training/test samples and for the validation
 recording) shades annotated stress in red and, outside the training set,
-stress-predicted windows in blue.
+stress-predicted windows in blue. When the plotted features come from the
+GUI-decomposition extractor, it also adds two rows right below the
+conductance: the tonic level and the phasic driver (both in µS) of the very
+decomposition behind the feature values (using the extractor's stored
+settings), with the detected phasic peaks marked as stars on the phasic row.
+
+Instead of the constant cut, `classify_features` accepts `adaptive_window_s`
+and `adaptive_sigmas`: each window is then predicted as stress when its raw
+margin exceeds the mean plus `adaptive_sigmas` standard deviations of the raw
+margins of the trailing `adaptive_window_s` seconds (valid windows with
+`time >= t - window_s` and strictly before `t`, so a window never counts
+itself). Windows without enough
+history — the first ones after start-up — fall back to the constant
+`decision_threshold`. This adapts the operating point to the local margin
+level, which suppresses stress over-prediction on recordings whose margins
+drift away from the training distribution; more sigmas demand a stronger
+stand-out (fewer stress detections), 0 compares against the trailing mean
+alone. It is an inference-time parameter
+only (no retraining); `main.py` exposes the window as `ADAPTIVE_THRESHOLD_MIN`
+(minutes, `None` for the constant cut) and the sigma count as
+`ADAPTIVE_SIGMAS`, and the applied per-window cuts are
+stored with the prediction (`TSP_ADAPTIVE_THRESHOLD`), so `plot_recording`
+draws the operating point as it moves instead of a fixed threshold line. The
+GUI's Classification device has the same controls (see below).
 
 ## Data preparation
 
@@ -209,11 +268,16 @@ Saved `.joblib` models are also consumed live by the measurement GUI: the
 workspace's **Classification** device loads a model, converts any selected
 device signal with the same conversion chain (`data_to_conductance_S`,
 `normalized_conductance` when the model expects normalized input), extracts
-the Setz features with `conductance_S_to_features` + `extraction_options`,
-and classifies each window with `classify_features` and a live-tunable
-inference-time threshold. Changes here (features, thresholds, conversion)
-are therefore reflected in the GUI without GUI-side re-implementations; see
-`sw/gui/README.md` and `sw/gui/sdk/classification/`.
+the model's features with the extractor that defines them (chosen from the
+stored feature names, so Setz and GUI-decomposition models both work) and
+`extraction_options`, and classifies each window with `classify_features`,
+a live-tunable inference-time threshold and an optional adaptive-threshold
+window. Changes here (features, thresholds, conversion) are therefore
+reflected in the GUI without GUI-side re-implementations; see
+`sw/gui/README.md` and `sw/gui/sdk/classification/`. The GUI can also refit
+the SVM itself (feature set, extraction options, kernel/C, with
+leave-one-person-out metrics) and saves such models to
+`outputs/svm_retrained.joblib`.
 
 ## Inspecting recordings
 
@@ -228,9 +292,14 @@ annotation bands across all rows. Optionally set `PLOT_FEATURES` (for example
 
 ```sh
 python -m unittest discover -s sw/classification/tests -v
-MPLBACKEND=Agg python sw/classification/main.py
 ```
 
-The tests cover unit conversion, the feature statistics of the paper, gap
-handling, annotation semantics, training-fold isolation in leave-one-person-out
-and model persistence.
+The tests cover unit conversion, the feature statistics of the paper, the
+GUI-decomposition features, the adaptive threshold, gap handling, annotation
+semantics, training-fold isolation in leave-one-person-out and model
+persistence.
+
+`main.py` and `viewer.py` are notebook-cell scripts (`# In[]:` cells with an
+optional `%matplotlib inline` magic): run them cell by cell in Jupyter
+(or an interactive window), not with plain `python`. For non-interactive runs
+set a non-GUI backend, e.g. `MPLBACKEND=Agg`.

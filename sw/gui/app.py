@@ -61,6 +61,9 @@ TRANSFORM_CHOICES = ("line", "markers", "steps", "spline")
 COMPARISON_CHOICES = ("NRMSE (A vs B)", "Correlation (A vs B)", "Difference (A − B)", "Ratio (A / B)")
 PLOT_ROWS_MAX = 16
 REFRESH_MS = 200
+# Seconds a display rebuild may run before the status bar announces it; faster
+# frames complete silently so the status text does not flash on every tick.
+PLOT_STATUS_DELAY_S = 0.4
 # Seconds the close sequence may take in the background before the process is
 # force-exited (device flushes normally finish well inside this window).
 CLOSE_GRACE_S = 3.0
@@ -93,7 +96,7 @@ class SignalRow:
     # Feature-extraction settings (device == "features"): the decomposition
     # algorithm and peak parameters used by this feature row.
     algorithm: str = ""
-    smoothing: float = 1.0
+    smoothing: float = 200.0
     prominence: float = 0.01
 
 
@@ -412,6 +415,8 @@ class Workspace:
         self.refresh_job = None
         self.file_future = None
         self.file_action = None
+        self.loaded_csv_path = None  # Last CSV loaded here; Save defaults to its name.
+        self._pending_csv_path = None
         self.recording_directories = []
         self.annotations: list[Annotation] = []
         self.selected_annotation: Annotation | None = None
@@ -1432,6 +1437,8 @@ class Workspace:
             except (TypeError, ValueError):
                 return
             row.algorithm = algorithm.get()
+            # The cache is shared with the plot renderer: clearing it makes
+            # every feature row recompute from the new parameters.
             self.feature_cache.clear()
             self._state_changed()
 
@@ -1993,13 +2000,26 @@ class Workspace:
     # --------------------------------------------------------------- plotting
 
     def _collect_series(self):
+        """Display-window series plus full-history series for feature rows.
+
+        Feature rows (peak detection, tonic/phasic decomposition) always
+        analyse the whole recorded history of their source: the smoothness-
+        prior solve is anchored to the start of the recording, so analysing a
+        sliding viewport window would retroactively change already-plotted
+        values whenever the view moves or grows. Display traces keep the
+        bounded window; only feature rows read the full versions below.
+        """
         series = {}
+        feature_series = {}
         latest = 0.0
         # Displayed window plus one window to each side, at most: panels only
         # compute (and the workspace only keeps) the data that can be plotted.
         window = self.viewport.span
         low = self.viewport.start - window
         high = self.viewport.start + 2.0 * window
+        feature_sources = {row.source_a for row in self.signal_rows
+                           if row.device == "features" and row.source_a
+                           and not row.hidden}
         for device in DEVICES:
             panel = self.panels.get(device["key"])
             if panel is None:
@@ -2015,9 +2035,24 @@ class Workspace:
                 if data.get("times"):
                     latest = max(latest, data["times"][-1])
                 series[f"{device['key']}:{name}"] = self._trim_series(data, low, high)
+        # Full history for the sources feature rows analyse. A panel that
+        # cannot deliver it falls back to the windowed series: degraded, not
+        # missing. (All device panels accept a no-argument get_series().)
+        for source in sorted(feature_sources):
+            panel = self.panels.get(source.partition(":")[0])
+            data = None
+            if panel is not None:
+                try:
+                    data = panel.get_series().get(source.partition(":")[2])
+                except Exception:
+                    data = None
+            if data and data.get("times"):
+                feature_series[source] = data
+            elif source in series:
+                feature_series[source] = series[source]
         # The newest sample ever seen stays the navigation reference even when
         # the retained window is scrolled away from it.
-        return series, max(latest, self.viewport.latest)
+        return series, feature_series, max(latest, self.viewport.latest)
 
     @staticmethod
     def _trim_series(data, low, high):
@@ -2037,15 +2072,33 @@ class Workspace:
             trimmed["segments"] = data["segments"][first:last]
         if data.get("labels") is not None:
             trimmed["labels"] = data["labels"][first:last]
+        if data.get("analysis") is not None:
+            trimmed["analysis"] = dict(data["analysis"])
+            for key in ("sources", "sample_rates", "dlc_packets"):
+                if key in trimmed["analysis"]:
+                    trimmed["analysis"][key] = trimmed["analysis"][key][first:last]
         return trimmed
 
+    def _source_revision(self, source: str):
+        """Identity of the source data behind a feature row.
+
+        The owning panel's revision covers new samples *and* changed device
+        processing (filter size, analysis settings), so cached features are
+        invalidated whenever their input changes — but never merely because
+        the viewport moved. ``repr`` keeps it hashable for any panel type.
+        """
+        panel = self.panels.get(source.partition(":")[0])
+        return repr(getattr(panel, "revision", None))
+
     def _cached_peaks(self, row: SignalRow, data):
-        """Peak detection with a cache; recomputed only on new data or params."""
+        """Peak detection with a cache; recomputed only on new data, changed
+        feature parameters, or changed processing of the source signal."""
         times = data["times"]
         if len(times) < 3:
             return None
         key = (row.source_a, row.algorithm or ALGORITHMS[1],
                round(float(row.smoothing), 6), round(float(row.prominence), 6),
+               self._source_revision(row.source_a),
                len(times), round(float(times[-1]), 6))
         cached = self.feature_cache.get(key)
         if cached is None:
@@ -2054,12 +2107,11 @@ class Workspace:
                     times, data["values"], data.get("segments"),
                     is_phasic="phasic" in row.source_a.lower(),
                     algorithm=row.algorithm or ALGORITHMS[1],
-                    smoothing=row.smoothing, prominence=row.prominence)
+                    smoothing=row.smoothing, prominence=row.prominence, analysis=data.get("analysis"))
             except Exception as error:
                 raise RuntimeError(f"Feature {row.signal} failed: {error}") from error
             self.feature_cache[key] = cached
-            while len(self.feature_cache) > 12:
-                self.feature_cache.pop(next(iter(self.feature_cache)))
+            self._trim_feature_cache()
         return cached
 
     def _build_feature_trace(self, row: SignalRow, series):
@@ -2101,13 +2153,23 @@ class Workspace:
                 trace["annotations"].append((measure["time"], measure["value"], label, right))
         return trace
 
+    def _trim_feature_cache(self):
+        """Bound the shared cache; tolerant of a concurrent clear."""
+        while len(self.feature_cache) > 12:
+            oldest = next(iter(self.feature_cache), None)
+            if oldest is None:
+                break
+            self.feature_cache.pop(oldest, None)
+
     def _cached_decomposition(self, row: SignalRow, data):
-        """Tonic/phasic series with a cache; recomputed only on new data or params."""
+        """Tonic/phasic series with a cache; recomputed only on new data,
+        changed feature parameters, or changed processing of the source."""
         times = data["times"]
         if len(times) < 3:
             return None
         key = ("series", row.source_a, row.algorithm or ALGORITHMS[1],
                round(float(row.smoothing), 6), round(float(row.prominence), 6),
+               self._source_revision(row.source_a),
                len(times), round(float(times[-1]), 6))
         cached = self.feature_cache.get(key)
         if cached is None:
@@ -2115,24 +2177,35 @@ class Workspace:
                 cached = features.decompose(
                     times, data["values"], data.get("segments"),
                     algorithm=row.algorithm or ALGORITHMS[1],
-                    smoothing=row.smoothing, prominence=row.prominence)
+                    smoothing=row.smoothing, prominence=row.prominence, analysis=data.get("analysis"))
             except Exception as error:
                 raise RuntimeError(f"Feature {row.signal} failed: {error}") from error
             self.feature_cache[key] = cached
-            while len(self.feature_cache) > 12:
-                self.feature_cache.pop(next(iter(self.feature_cache)))
+            self._trim_feature_cache()
         return cached
 
     def _build_series_feature_trace(self, row: SignalRow, data, description):
-        """Tonic/phasic feature rows: the decomposition drawn as a full trace."""
+        """Tonic/phasic feature rows: the decomposition drawn as a full trace.
+
+        The decomposition is computed and cached over the full history (see
+        ``_collect_series``) so past values never move with the viewport; only
+        the displayed window is handed to the plot, both to bound Tk work and
+        because compact_series would otherwise thin the whole recording
+        instead of just the visible part.
+        """
         decomposition = self._cached_decomposition(row, data)
         if decomposition is None:
             return None
         tonic, phasic = decomposition
         values = tonic if description["component"] == "tonic" else phasic
         right = row.axis == "Right"
-        return {"times": list(data["times"]), "values": values.tolist(),
-                "segments": data.get("segments"),
+        times, segments = data["times"], data.get("segments")
+        window = self.viewport.span
+        low, high = self.viewport.start - window, self.viewport.start + 2.0 * window
+        first = max(0, bisect.bisect_left(times, low) - 1)
+        last = min(len(times), bisect.bisect_right(times, high) + 1)
+        return {"times": list(times[first:last]), "values": values[first:last].tolist(),
+                "segments": None if segments is None else segments[first:last],
                 "name": f"{row.signal} · {row.source_a}", "right": right,
                 "color": row.color, "alpha": row.alpha, "zorder": row.zorder,
                 "markers": False, "steps": False, "line": True,
@@ -2140,9 +2213,12 @@ class Workspace:
                 "unit": self._signal_unit(row.source_a), "label": row.signal,
                 "peaks": [], "annotations": [], "y_range": self._row_range(row)}
 
-    def _build_trace(self, row: SignalRow, series):
+    def _build_trace(self, row: SignalRow, series, feature_series=None):
+        data = {}
         if row.device == "features":
-            return self._build_feature_trace(row, series)
+            # Feature rows analyse the full-history series when available.
+            return self._build_feature_trace(
+                row, feature_series if feature_series is not None else series)
         if row.device == "comparison":
             if not row.signal or row.source_a not in series or row.source_b not in series:
                 return None
@@ -2183,11 +2259,14 @@ class Workspace:
         return {"times": times, "values": values, "segments": segments, "name": name,
                 "right": row.axis == "Right", "color": row.color, "alpha": row.alpha,
                 "zorder": row.zorder, "markers": row.transform == "markers",
-                "steps": row.transform == "steps", "line": row.transform != "markers",
-                "spline": row.transform == "spline",
+                "steps": (data["reconstruction_mode"] == "ZOH" if data.get("reconstruction_mode")
+                          else row.transform == "steps"), "line": row.transform != "markers",
+                "spline": row.transform == "spline" and not data.get("reconstruction_mode"),
                 "row_key": (row.stack, row.axis == "Right"),
                 "amplify": row.amplify, "unit": unit, "label": label,
-                "peaks": [], "annotations": [], "y_range": self._row_range(row)}
+                "peaks": [], "annotations": [], "y_range": self._row_range(row),
+                "axis_events": data.get("axis_events", []),
+                "raw_comparison": data.get("raw_comparison")}
 
     def _refresh(self):
         if self.refresh_job is not None:
@@ -2215,7 +2294,12 @@ class Workspace:
         now = time.monotonic()
         if self.plot_future is not None:
             if not self.plot_future.done():
-                self.plot_status.set(f"Loading visualization… {now - self.plot_started:.1f}s · capture continues")
+                # Stay quiet for fast frames: only a genuinely slow rebuild
+                # (heavy computation, huge history) announces itself, so the
+                # status bar stops flashing "Loading…"/"up to date" at every
+                # navigation or live-data tick.
+                if now - self.plot_started > PLOT_STATUS_DELAY_S:
+                    self.plot_status.set(f"Loading visualization… {now - self.plot_started:.1f}s · capture continues")
                 return
             future, self.plot_future = self.plot_future, None
             built, invalid = future.result()
@@ -2259,7 +2343,12 @@ class Workspace:
         renderer.signal_rows = [replace(row) for row in self.signal_rows]
         renderer.annotations = list(self.annotations)
         renderer.selected_annotation = self.selected_annotation
-        renderer.feature_cache, renderer.error_seen = {}, set()
+        # The feature cache is shared with the application and lives across
+        # frames: already-plotted features must not recompute (and shift)
+        # just because the view changed. It is cleared only when parameters
+        # change (_configure_feature), on clear_recording and on workspace
+        # load. error_seen stays per-frame so errors are re-reported once.
+        renderer.feature_cache, renderer.error_seen = self.feature_cache, set()
         self.plot_request_generation = self.plot_generation
         self.plot_started = now
         self.plot_future = submit(renderer._compute_frame)
@@ -2271,9 +2360,19 @@ class Workspace:
         return AlignedSnapshot(snapshot, self.timeline_offsets.get(key, 0.0))
 
     def _compute_frame(self):
-        series, latest = self._collect_series()
+        series, feature_series, latest = self._collect_series()
         built = [trace for row in self.signal_rows if not row.hidden
-                 for trace in [self._build_trace(row, series)] if trace]
+                 for trace in [self._build_trace(row, series, feature_series)] if trace]
+        for trace in list(built):
+            raw = trace.pop("raw_comparison", None)
+            if raw and raw["times"]:
+                raw = self._trim_series(raw, self.viewport.start - self.viewport.span,
+                                        self.viewport.start + 2 * self.viewport.span)
+                values, _ = amplify_values(raw["values"], trace["amplify"])
+                built.append(dict(trace, times=raw["times"], values=values, segments=None,
+                                  name=trace["name"] + " · raw comparison", markers=True,
+                                  line=False, steps=False, spline=False, axis_events=[],
+                                  alpha=trace["alpha"] * 0.4))
 
         # "normalize row/axis": one common scale per stack+axis group,
         # overriding every other amplification in that group.
@@ -2303,8 +2402,20 @@ class Workspace:
                 merged[-1] = (merged[-1][0], max(last, merged[-1][1]))
             else:
                 merged.append((first, last))
+        window_low = self.viewport.start - self.viewport.span
+        window_high = self.viewport.start + 2.0 * self.viewport.span
         for trace in built:
+            if "axis_events" in trace:
+                trace["axis_events"] = [event for event in trace["axis_events"]
+                                        if window_low <= event[0] <= window_high]
             trace.update(compact_series(trace))
+            # Peaks/annotations are sparse event lists; full-history feature
+            # rows can span the whole recording. Keep only the displayed
+            # window before the stride cap, so capping never hides markers
+            # that are on screen (the plot filters by time again anyway).
+            trace["peaks"] = [t for t in trace["peaks"] if window_low <= t <= window_high]
+            trace["annotations"] = [a for a in trace["annotations"]
+                                    if window_low <= a[0] <= window_high]
             for key in ("annotations", "peaks"):
                 values = trace[key]
                 trace[key] = values[::max(1, (len(values) + 199) // 200)]
@@ -2385,7 +2496,7 @@ class Workspace:
                 segments=trace.get("segments"), alpha=trace.get("alpha", 1.0),
                 zorder=trace.get("zorder", 0), markers=trace.get("markers", False),
                 steps=trace.get("steps", False), line=trace.get("line", True),
-                spline=trace.get("spline", False)))
+                spline=trace.get("spline", False), axis_events=trace.get("axis_events", ())))
             if trace.get("decision_spans"):
                 areas_per_stack.setdefault(stack, []).extend(trace["decision_spans"])
             y_range = trace.get("y_range")
@@ -2445,12 +2556,21 @@ class Workspace:
                 self.row_plots[number] = plot
         self.plot_area.rowconfigure(0, weight=0)
         for number in self.row_plots:
-            self.plot_area.rowconfigure(number, weight=1, uniform="stacks")
+            if number in stacks:
+                self.plot_area.rowconfigure(number, weight=1, uniform="stacks")
+            else:
+                # A stack with no signal rows any more must stop reserving an
+                # equal share of the pane; otherwise the remaining plots never
+                # grow into the space left by the deleted row.
+                self.plot_area.rowconfigure(number, weight=0, uniform="")
 
     def _navigate(self):
         self.plot_generation += 1
         self.plot_next = 0
-        self.plot_status.set("Loading visualization… · capture continues")
+        # No immediate "Loading…" text here: most frames finish inside the
+        # next refresh tick, and alternating status text made the bar flash.
+        # _refresh_display shows the loading message only once a frame has
+        # actually been pending for a while (PLOT_STATUS_DELAY_S).
 
     def _scroll(self, action, value, *_args):
         if action == "moveto":
@@ -2533,6 +2653,7 @@ class Workspace:
         set_widget_value(self.annotation_description_text, "")
         self.timeline_offsets.clear()
         self.clock_origin = time.monotonic()
+        self.loaded_csv_path = None
         self._latest_snapshots = {}
         self.feature_cache.clear()
         self.error_seen.clear()
@@ -2580,7 +2701,9 @@ class Workspace:
             configuration["time_alignment"] = {"offsets_s": dict(self.timeline_offsets),
                                                "clock": "host monotonic", "origin_monotonic_s": self.clock_origin}
             renderer.signal_rows = [replace(row) for row in self.signal_rows]
-            renderer.feature_cache, renderer.error_seen = {}, set()
+            # The feature cache is shared with the display renderer: exported
+            # values reuse the exact decompositions shown on screen.
+            renderer.feature_cache, renderer.error_seen = self.feature_cache, set()
             annotations = []
             for annotation in self.annotations:
                 try:
@@ -2591,7 +2714,9 @@ class Workspace:
             OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
             path = filedialog.asksaveasfilename(
                 parent=self.root, title="Save all devices and signals", defaultextension=".csv",
-                initialdir=str(OUTPUTS_DIR), filetypes=[("Workspace CSV", "*.csv")])
+                initialdir=str(OUTPUTS_DIR),
+                initialfile=Path(self.loaded_csv_path).name if self.loaded_csv_path else "",
+                filetypes=[("Workspace CSV", "*.csv")])
             if not path:
                 return
             for panel in self.panels.values():
@@ -2672,6 +2797,7 @@ class Workspace:
             result = future.result()
             if action == "save":
                 self.file_status.set(f"Saved workspace: {result.name}")
+                self.loaded_csv_path = str(result)
                 return
             directory, configuration, files, notes = result
             if configuration is None:
@@ -2767,6 +2893,7 @@ class Workspace:
             self._sync_annotation_buttons()
             self._push_annotation_lines()
             self._navigate()
+            self.loaded_csv_path = self._pending_csv_path
             skipped_unknown = int(notes.get("skipped_rows", 0) or 0)
             if skipped_annotations or skipped_unknown:
                 self._log_message(
@@ -2823,6 +2950,7 @@ class Workspace:
                 from .sdk.biopac.recording import load_recording as read_biopac
                 from .sdk.shimmer.recording import load_recording as read_shimmer
                 from .sdk.tests.recording import read_recording as read_tests
+                self._pending_csv_path = path
                 self.file_future = submit(read_session, path,
                                           {"heepidermis": read_heepidermis,
                                            "biopac": read_biopac, "tests": read_tests,
@@ -2893,6 +3021,7 @@ class Workspace:
             if panel.load_recording(path) is None:
                 return  # The panel log explains why the file was refused.
         self.timeline_offsets.pop(device, None)
+        self.loaded_csv_path = path
         # Make the loaded recording visible right away: follow its newest
         # samples, and add a row if the table has none for this device. The
         # row shows the device's primary magnitude; if the top stack already

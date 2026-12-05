@@ -19,8 +19,9 @@ from sklearn.svm import SVC
 from ..features.features import MIST_LINEAR_FEATURES
 from ..tools.timeseries import Timeseries
 from ..tools.ts_params import (
-    TSP_CLASSES, TSP_DECISION, TSP_END_S, TSP_MAGNITUDE, TSP_PROCESSING, TSP_SUBJECT,
-    TSP_THRESHOLD, TSP_UNITS, TSP_VALID, TSP_WINDOW_S,
+    TSP_ADAPTIVE_THRESHOLD, TSP_ADAPTIVE_SIGMAS, TSP_ADAPTIVE_WINDOW_S, TSP_CLASSES, TSP_DECISION,
+    TSP_END_S, TSP_MAGNITUDE, TSP_PROCESSING, TSP_SUBJECT, TSP_THRESHOLD,
+    TSP_UNITS, TSP_VALID, TSP_WINDOW_S,
 )
 
 
@@ -145,26 +146,66 @@ def train_svm(feature_sets, annotations, feature_names=MIST_LINEAR_FEATURES, **s
             "algorithm_reference": "Setz et al. (2010), doi:10.1109/TITB.2009.2036164"}
 
 
-def classify_features(model, features, decision_threshold=None):
+def adaptive_thresholds(margins, times, window_s, fallback, sigmas=1.):
+    """Per-window adaptive margin cuts: trailing mean + ``sigmas`` std deviations.
+
+    For each window at time t, the cut is the mean + ``sigmas`` standard
+    deviations (population std) of the valid raw margins of the trailing
+    ``window_s`` seconds strictly before t, so a decision never uses its own
+    margin and the logic is causal (usable live). Windows without any valid
+    trailing history — the start of a recording — fall back to the fixed
+    threshold.
+    """
+    margins, times = np.asarray(margins, dtype=float), np.asarray(times, dtype=float)
+    thresholds = np.full(len(margins), float(fallback))
+    for n in range(len(margins)):
+        history = margins[(times >= times[n] - window_s) & (times < times[n])]
+        history = history[np.isfinite(history)]
+        if len(history):
+            thresholds[n] = history.mean() + sigmas * history.std()
+    return thresholds
+
+
+def classify_features(model, features, decision_threshold=None, adaptive_window_s=None,
+                      adaptive_sigmas=1.):
     """Return a class-index Timeseries with the decision-margin Timeseries in params.
 
     decision_threshold overrides the threshold stored in the model (None keeps
     it), so the operating point can be tuned at inference time without
     refitting; the plotted margins are raw margin minus threshold, so their
     sign is the predicted class and zero is the operating point.
+
+    adaptive_window_s, when set, replaces the constant cut by an adaptive one:
+    the mean + ``adaptive_sigmas`` standard deviations of the raw margins of
+    the trailing adaptive_window_s seconds, so a window is stress when it
+    stands out from the subject's recent general activity rather than from a
+    fixed boundary. Windows without trailing history (recording start) fall
+    back to the fixed decision_threshold, and the applied per-window cuts
+    travel with the prediction in TSP_ADAPTIVE_THRESHOLD (the sigma count in
+    TSP_ADAPTIVE_SIGMAS).
     """
     first = features[model["feature_names"][0]]
     if first.params[TSP_PROCESSING] != model["feature_options"]:
         raise ValueError("Inference feature settings differ from the fitted model.")
     threshold = model.get("decision_threshold", 0.) if decision_threshold is None else decision_threshold
+    if adaptive_window_s is not None and (not np.isfinite(adaptive_window_s) or adaptive_window_s <= 0):
+        raise ValueError("adaptive_window_s must be a positive number of seconds.")
+    if adaptive_window_s is not None and (not np.isfinite(adaptive_sigmas) or adaptive_sigmas < 0):
+        raise ValueError("adaptive_sigmas must be a nonnegative number of standard deviations.")
     x, valid = feature_matrix(features, model["feature_names"])
     prediction, decision = np.full(len(first.time), np.nan), np.full(len(first.time), np.nan)
+    applied = np.full(len(first.time), float(threshold))
     if valid.any():
         lookup = {label: index for index, label in model["classes"].items()}
         classes = model["pipeline"].classes_
-        # decision_threshold: the raw margin must exceed it to be classified as
-        # the positive class (stress); it shifts the effective decision boundary.
-        margins = model["pipeline"].decision_function(x[valid]) - threshold
+        # decision_threshold (fixed) or the adaptive cut: the raw margin must
+        # exceed it to be classified as the positive class (stress); either
+        # way it shifts the effective decision boundary.
+        raw = model["pipeline"].decision_function(x[valid])
+        if adaptive_window_s is not None:
+            applied[valid] = adaptive_thresholds(raw, np.asarray(first.time)[valid],
+                                                 adaptive_window_s, threshold, adaptive_sigmas)
+        margins = raw - applied[valid]
         decision[valid] = margins
         prediction[valid] = [lookup[classes[1]] if value > 0 else lookup[classes[0]] for value in margins]
     params = {TSP_SUBJECT: first.params[TSP_SUBJECT], TSP_WINDOW_S: first.params[TSP_WINDOW_S],
@@ -173,6 +214,12 @@ def classify_features(model, features, decision_threshold=None):
     margins = Timeseries(first.name, decision, first.time)
     margins.params[TSP_MAGNITUDE], margins.params[TSP_UNITS] = "svm_margin", "1"
     params[TSP_DECISION] = margins
+    if adaptive_window_s is not None:
+        thresholds = Timeseries(first.name, applied, first.time)
+        thresholds.params[TSP_MAGNITUDE], thresholds.params[TSP_UNITS] = "svm_margin", "1"
+        params[TSP_ADAPTIVE_THRESHOLD] = thresholds
+        params[TSP_ADAPTIVE_WINDOW_S] = float(adaptive_window_s)
+        params[TSP_ADAPTIVE_SIGMAS] = float(adaptive_sigmas)
     result = Timeseries(first.name, prediction, first.time)
     result.params.update(params)
     result.params[TSP_MAGNITUDE], result.params[TSP_UNITS] = "classification", "class_index"

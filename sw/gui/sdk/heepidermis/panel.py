@@ -34,6 +34,7 @@ from ...common.theme import (UI_BACKGROUND, UI_SURFACE, UI_SURFACE_RAISED, UI_PL
 from ...common.widgets import SUBMENU_INDENT, Tooltip, Collapsible, ScrollPane
 
 from .acquisition import DLCDecoder, RecordingHistory
+from .processing import is_raw_comparison, reconstruct_conductance
 from .recording import (Sample, MotionDetector, conductance_us, read_recording,
                        invalid_periods, buffer_loss_periods, recording_configuration_path,
                        recording_uart_path, DIFFERENTIAL_MODES)
@@ -939,6 +940,7 @@ class VCOGui:
         self.applied_dlc = bool(read_define("GSR_DLC_ENABLED"))
         self.applied_dlc_log_width = read_define("GSR_DLC_LOG_WIDTH")
         self.applied_dlc_time_bits = read_define("GSR_DLC_TIME_BITS")
+        self.applied_dlc_hysteresis = bool(read_define("GSR_DLC_HYSTERESIS"))
         self.applied_dlc_buffer_events = read_define("GSR_DLC_BUFFER_EVENTS")
         self.pending_dlc_config = None
         self.dlc_request_id = 0
@@ -1032,7 +1034,7 @@ class VCOGui:
 
     def _initialize_configuration(self):
         names = ("project", "mcu_freq", "port", "baud", "sampling_index", "current_code", "differential_mode",
-                 "supply_follow", "supply_index", "use_dlc", "dlc_width", "dlc_time_bits", "dlc_buffer_events", "compare_dlc", "dlc_interpolation", "memory_color",
+                 "supply_follow", "supply_index", "use_dlc", "dlc_width", "dlc_time_bits", "dlc_hysteresis", "dlc_buffer_events", "compare_dlc", "dlc_interpolation", "memory_color",
                  "filter_window", "rate_window", "algorithm", "smoothing", "peak_prominence", "motion_enabled",
                  "motion_window", "motion_threshold_mv", "motion_correlation", "voltage_offset_mv")
         self.configuration_variables = {name: getattr(self, name) for name in names}
@@ -1235,17 +1237,25 @@ class VCOGui:
             self._apply_configuration(recording_configuration)
             if "dlc_buffer_events" in recording_configuration:
                 self.applied_dlc_buffer_events = int(recording_configuration["dlc_buffer_events"])
+        self.applied_dlc_hysteresis = bool((recording_configuration or {}).get("dlc_hysteresis", False))
         for line in reversed(recording_uart):
             fields = line.split(",")
-            if fields[0] == "B" and len(fields) == 14:
+            if fields[0] == "B" and len(fields) in (10, 11, 12, 13, 14, 15):
                 try:
-                    capacity = int(fields[13])
+                    hysteresis = int(fields[14]) if len(fields) == 15 else 0
+                    if hysteresis not in (0, 1):
+                        continue
+                    if len(fields) >= 14:
+                        capacity = int(fields[13])
+                        if not 1 <= capacity <= 1024:
+                            continue
+                        self.applied_dlc_buffer_events = capacity
                 except ValueError:
                     continue
-                if 1 <= capacity <= 1024:
-                    self.applied_dlc_buffer_events = capacity
-                    break
+                self.applied_dlc_hysteresis = bool(hysteresis)
+                break
         self.loaded_recording = Path(filename)
+        self.dlc_hysteresis.set(self.applied_dlc_hysteresis)
         self.uart_lines = recording_uart
         self._replace_uart_output(recording_uart)
         self.__dict__.update(vars(data))
@@ -1458,18 +1468,24 @@ class VCOGui:
             "Chooses how dLC crossings reconstruct the conductance trajectory. ZOH holds each level; Linear joins crossings with ramps; Quadratic uses degree-two curves; Spline uses natural cubic curves. Time-overflow packets advance the clock but are not amplitude knots.")
         self.dlc_interpolation_box.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(7, 0))
         self.dlc_interpolation_box.bind("<<ComboboxSelected>>", self._dlc_interpolation_changed)
-        self.compare_dlc = tk.BooleanVar(value=False)
+        self.compare_dlc = tk.BooleanVar(value=bool(read_define("GSR_DLC_COMPARE_RAW")))
         self.compare_dlc_checkbox = ttk.Checkbutton(
             self.dlc_options, text="Compare raw conductance dots with dLC output",
-            variable=self.compare_dlc, command=self._compare_dlc_changed)
+            variable=self.compare_dlc, command=lambda: self._compare_dlc_changed(apply=True))
         self.compare_dlc_checkbox.grid(row=4, column=0, columnspan=2, sticky="w", pady=(7, 0))
-        tip(self.compare_dlc_checkbox, "Overlays faint raw conductance samples with the reconstructed dLC output so compression error and event timing can be compared directly.")
-        ttk.Label(self.dlc_options, text="Axis markers: stacked arrows are level overflows; hollow circles are time overflows.",
-                  wraplength=440, font=("TkDefaultFont", 8)).grid(row=5, column=0, columnspan=2,
+        tip(self.compare_dlc_checkbox, "Enables raw R packets over UART and overlays raw conductance dots with the reconstructed dLC output. Unchecked, only dLC data and metadata/heartbeat packets are transmitted.")
+        self.dlc_hysteresis = tk.BooleanVar(value=bool(read_define("GSR_DLC_HYSTERESIS")))
+        self.dlc_hysteresis_checkbox = tip(ttk.Checkbutton(
+            self.dlc_options, text="Enable 1-level hysteresis", variable=self.dlc_hysteresis,
+            command=self._dlc_runtime_changed),
+            "Enables the hardware dLC hysteresis to suppress crossing chatter on direction reversals. Updates live by reseeding the dLC stream; saved configurations and firmware builds retain this setting.")
+        self.dlc_hysteresis_checkbox.grid(row=5, column=0, columnspan=2, sticky="w", pady=(7, 0))
+        ttk.Label(self.dlc_options, text="Axis markers: arrows show crossings/amplitude overflows; hollow circles show time overflows.",
+                  wraplength=440, font=("TkDefaultFont", 8)).grid(row=6, column=0, columnspan=2,
                                                                     sticky="w", pady=(3, 0))
-        self.dlc_status = tk.StringVar(value="Level/time update live; changing the buffer size requires Build.")
+        self.dlc_status = tk.StringVar(value="Level/time/hysteresis update live; changing the buffer size requires Build.")
         ttk.Label(self.dlc_options, textvariable=self.dlc_status, wraplength=440,
-                  font=("TkDefaultFont", 8)).grid(row=6, column=0, columnspan=2, sticky="w", pady=(3, 0))
+                  font=("TkDefaultFont", 8)).grid(row=7, column=0, columnspan=2, sticky="w", pady=(3, 0))
         if not self.use_dlc.get(): self.dlc_options.grid_remove()
         self._differential_mode_changed(log=False)
         ttk.Label(serial_section, text="Serial port").grid(row=0, column=0, sticky="w")
@@ -1510,7 +1526,7 @@ class VCOGui:
         self.algorithm.trace_add("write", self._analysis_changed)
         ttk.Label(processing_section, text="Smoothing λ").grid(row=2, column=0, sticky="w")
         ttk.Label(processing_section, text="Peak prominence (µS)").grid(row=2, column=1, sticky="w", padx=8)
-        self.smoothing = tk.StringVar(value="1")
+        self.smoothing = tk.StringVar(value="200")
         self.peak_prominence = tk.StringVar(value="0.01")
         smoothing_spin = tip(ttk.Spinbox(processing_section, from_=0.1, to=1000, increment=1, textvariable=self.smoothing, width=10),
                              "Controls the strength of tonic/phasic smoothing. Higher values favor a smoother tonic baseline and assign faster changes to the phasic component.")
@@ -2049,10 +2065,13 @@ class VCOGui:
             ("samples", "times", "prefix_p", "prefix_n", "prefix_delta", "prefix_current",
              "offset_uv", "filter_size", "SERIES_NAMES")})
         data.count = len(self.times)
+        data.interpolation_mode = self.dlc_interpolation.get() if hasattr(self, "dlc_interpolation") else "ZOH"
+        data.show_raw_comparison = bool(self.compare_dlc.get()) if hasattr(self, "compare_dlc") else False
         return SimpleNamespace(get_series=partial(VCOGui.get_series, data),
                                invalid_spans=partial(VCOGui.invalid_spans, data),
                                signals=lambda: VCOGui.signals(None),
-                               revision=(data.count, self.analysis_generation, self.filter_size, self.offset_uv),
+                               revision=(data.count, self.analysis_generation, self.filter_size, self.offset_uv,
+                                         data.interpolation_mode, data.show_raw_comparison),
                                clock_origin=getattr(self, "first_sample_clock", None)
                                if getattr(self, "loaded_recording", None) is None else None,
                                latest=self.times[-1] if self.times else 0.0)
@@ -2061,14 +2080,14 @@ class VCOGui:
         """Signal series for the workspace plot engine: {name: trace data}.
 
         Values are computed exactly like the device's own plots: moving-average
-        windows never cross a processing segment, and dLC rows use the
-        instantaneous sample. Missing/invalid values are NaN so the shared
+        windows never cross a processing segment, and dLC conductance uses the
+        selected event reconstruction. Missing/invalid values are NaN so the shared
         engine breaks the trace instead of inventing a connection.
 
         With *low*/*high* (the displayed window plus one window of margin,
         passed by the workspace) the series are computed only over that span,
-        so per-tick cost stays bounded no matter how long the session runs;
-        the prefix sums remain global, so the maths is unchanged.
+        with complete neighbouring dLC segments retained for interpolation.
+        The prefix sums remain global, so moving-average maths is unchanged.
         """
         if not self.times:
             return {}
@@ -2079,6 +2098,13 @@ class VCOGui:
             first = max(0, bisect.bisect_left(self.times, low) - self.filter_size)
             last = len(samples) if high is None else min(len(samples), bisect.bisect_right(self.times, high))
         last = min(last, getattr(self, "count", last))
+        # Interpolation needs the complete dLC segment (especially splines),
+        # even when the workspace asks for a narrow viewport.
+        while first > 0 and samples[first].source == "dlc" and samples[first - 1].processing_start == samples[first].processing_start:
+            first -= 1
+        end = min(len(samples), getattr(self, "count", len(samples)))
+        while 0 < last < end and samples[last - 1].source == "dlc" and samples[last].processing_start == samples[last - 1].processing_start:
+            last += 1
         index_range = range(first, last)
         segments = [samples[index].processing_start for index in index_range]
         series: dict[str, dict] = {}
@@ -2096,6 +2122,23 @@ class VCOGui:
         window_times = self.times[first:last]
         for name, values in data.items():
             series[name] = {"times": window_times, "values": values, "segments": segments}
+        selected = samples[first:last]
+        if any(sample.source == "dlc" for sample in selected):
+            mode = (self.dlc_interpolation.get() if hasattr(self, "dlc_interpolation")
+                    else self.interpolation_mode)
+            conductance = reconstruct_conductance(selected, data["conductance_uS"], mode)
+            conductance["axis_events"] = [(s.time_s, s.dlc_level_change, s.dlc_kind)
+                                          for s in selected if s.source == "dlc" and s.dlc_byte is not None]
+            conductance["reconstruction_mode"] = mode
+            compare = (self.compare_dlc.get() if hasattr(self, "compare_dlc")
+                       else self.show_raw_comparison)
+            if compare:
+                raw = [s for s in selected if is_raw_comparison(s) and s.analysis_valid]
+                conductance["raw_comparison"] = {
+                    "times": [s.time_s for s in raw],
+                    "values": [conductance_us(s.raw_delta_uv, s.current_ua, self.offset_uv)
+                               or math.nan for s in raw]}
+            series["conductance_uS"] = conductance
         return series
 
     def invalid_spans(self, low=None, high=None):
@@ -2231,10 +2274,21 @@ class VCOGui:
         if self.uart_title.cget("text") != title:
             self.uart_title.configure(text=title)
 
-    def _compare_dlc_changed(self) -> None:
+    def _compare_dlc_changed(self, *, apply=False) -> None:
         if getattr(self, "diff_plot", None) is not None:
             self.diff_plot.compare_dlc = bool(self.compare_dlc.get())
             self.diff_plot.redraw()
+        if apply and not self.configuration_loading and self.loaded_recording is None:
+            try:
+                if self.project.get() == "gsr/demo":
+                    write_defines({"GSR_DLC_COMPARE_RAW": int(self.compare_dlc.get())}, DEMO_SOURCE)
+                self._send_dlc_comparison()
+            except (OSError, ValueError) as error:
+                self._log(f"Could not apply raw comparison: {error}")
+
+    def _send_dlc_comparison(self):
+        if self.recording_state == "running" and self.firmware_is_demo and self.serial_port is not None:
+            self.serial_port.write(f"C={int(self.compare_dlc.get())}\n".encode("ascii"))
 
     def _dlc_interpolation_changed(self, _event=None) -> None:
         mode = self.dlc_interpolation.get()
@@ -2252,16 +2306,16 @@ class VCOGui:
         log_width = width.bit_length() - 1
         if not 1 <= time_bits <= 6:
             raise ValueError("dLC time bits must be between 1 and 6.")
-        return bool(self.use_dlc.get()), log_width, time_bits
+        return bool(self.use_dlc.get()), log_width, time_bits, bool(self.dlc_hysteresis.get())
 
     def _dlc_runtime_changed(self, _event=None) -> None:
         if self.configuration_loading or self.loaded_recording is not None:
             return
         try:
-            enabled, log_width, time_bits = self._requested_dlc_config()
+            enabled, log_width, time_bits, hysteresis = self._requested_dlc_config()
             if self.project.get() == "gsr/demo":
                 write_defines({"GSR_DLC_ENABLED": int(enabled), "GSR_DLC_LOG_WIDTH": log_width,
-                               "GSR_DLC_TIME_BITS": time_bits}, DEMO_SOURCE)
+                               "GSR_DLC_TIME_BITS": time_bits, "GSR_DLC_HYSTERESIS": int(hysteresis)}, DEMO_SOURCE)
         except (OSError, ValueError) as error:
             self.dlc_status.set(str(error))
             self._log(f"Could not save dLC configuration: {error}")
@@ -2519,9 +2573,11 @@ class VCOGui:
         try:
             fields = line.split(",")
             if fields[0] == "B":
-                if len(fields) not in (10, 11, 12, 13, 14): raise ValueError("Bad dLC metadata length")
-                has_current_code = len(fields) in (11, 13, 14)
-                new_protocol = len(fields) in (12, 13, 14)
+                if len(fields) not in (10, 11, 12, 13, 14, 15): raise ValueError("Bad dLC metadata length")
+                has_current_code = len(fields) in (11, 13, 14, 15)
+                new_protocol = len(fields) in (12, 13, 14, 15)
+                hysteresis = int(fields[14]) if len(fields) == 15 else 0
+                if hysteresis not in (0, 1): raise ValueError("Bad dLC hysteresis setting")
                 if has_current_code:
                     clock, rate, log_width, time_bits, discard, level, reference, current, current_code, cycle = map(int, fields[1:11])
                 else:
@@ -2531,7 +2587,7 @@ class VCOGui:
                     mode, supply = map(int, fields[11:13] if has_current_code else fields[10:12])
                     if mode not in (0, 1): raise ValueError("dLC requires HW or chip software mode")
                     self.applied_mode, self.applied_supply_hz = mode, supply/1000
-                if len(fields) == 14:
+                if len(fields) >= 14:
                     buffer_events = int(fields[13])
                     if not 1 <= buffer_events <= 1024:
                         raise ValueError("Bad dLC buffer size")
@@ -2542,16 +2598,18 @@ class VCOGui:
                     raise ValueError("iDAC current/code mismatch")
                 self.dlc_decoder = DLCDecoder(level, log_width, time_bits, discard, max(1.0, rate/1000), reference, reference_p=new_protocol)
                 self.applied_dlc_log_width, self.applied_dlc_time_bits = log_width, time_bits
+                self.applied_dlc_hysteresis = bool(hysteresis)
                 self.last_dlc_event_sample = None
                 self.dlc_clock_hz, self.dlc_previous_cycle = clock, cycle
                 self.dlc_origin_s, self.dlc_elapsed_s = self._elapsed(received_at), 0.0
                 self.applied_sampling_hz, self.applied_dlc = rate/1000, True
                 self._update_uart_title()
                 self.segment_id += 1
-                if self.pending_dlc_config == (True, log_width, time_bits):
+                hysteresis_note = "on" if hysteresis else "off"
+                if self.pending_dlc_config == (True, log_width, time_bits, bool(hysteresis)):
                     self._finish_dlc_request(
-                        f"dLC applied: width {1 << log_width} counts · {time_bits} time bits.")
-                self._log(f"dLC reconstruction: width {1<<log_width} counts, {time_bits} time bits; moving average bypassed.")
+                        f"dLC applied: width {1 << log_width} counts · {time_bits} time bits · hysteresis {hysteresis_note}.")
+                self._log(f"dLC reconstruction: width {1<<log_width} counts, {time_bits} time bits, hysteresis {hysteresis_note}; moving average bypassed.")
                 return True
             if fields[0] == "X":
                 if len(fields) != 3: raise ValueError("Bad dLC buffer-loss frame")
@@ -2559,7 +2617,7 @@ class VCOGui:
                 if not 1 <= capacity <= 1024: raise ValueError("Bad dLC buffer capacity")
                 self._dlc_time(cycle)
                 reference = next((sample for sample in reversed(self.samples)
-                                  if sample.source == "dlc" and sample.dlc_byte is None), None)
+                                  if sample.source == "dlc"), None)
                 if reference is not None:
                     reference.buffer_loss = True
                     self._analysis_changed()
@@ -2583,9 +2641,8 @@ class VCOGui:
                 else: raise ValueError("Bad dLC heartbeat")
                 decoder.n_hz = p_hz if decoder.reference_p else n_hz
                 stamp = self._dlc_time(cycle)
-                if not self.last_raw_fields:
-                    self._record_reconstructed(p_hz, n_hz, current, received_at, stamp, None,
-                                               current_code=current_code)
+                self._record_reconstructed(p_hz, n_hz, current, received_at, stamp, None,
+                                           kind="heartbeat", current_code=current_code)
             else:
                 if len(fields) == 8:
                     sequence, cycle, current, current_code, p_hz, n_hz = map(int, fields[1:7])
@@ -3065,6 +3122,7 @@ class VCOGui:
             self.dlc_checkbox.configure(state="disabled" if mode == 2 else "normal")
             self.dlc_width_box.configure(state="readonly")
             self.dlc_time_spin.configure(state="normal")
+            self.dlc_hysteresis_checkbox.configure(state="normal")
         self.dlc_status.set(status)
         self._log(status)
 
@@ -3087,7 +3145,8 @@ class VCOGui:
         except ValueError as error:
             self.dlc_status.set(str(error))
             return
-        if requested == (self.applied_dlc, self.applied_dlc_log_width, self.applied_dlc_time_bits):
+        if requested == (self.applied_dlc, self.applied_dlc_log_width, self.applied_dlc_time_bits,
+                         self.applied_dlc_hysteresis):
             self.dlc_status.set("Firmware dLC configuration already matches.")
             return
         self.dlc_request_id += 1
@@ -3096,13 +3155,15 @@ class VCOGui:
         self.dlc_checkbox.configure(state="disabled")
         self.dlc_width_box.configure(state="disabled")
         self.dlc_time_spin.configure(state="disabled")
+        self.dlc_hysteresis_checkbox.configure(state="disabled")
         self.dlc_status.set("Applying dLC configuration via JTAG…")
-        enabled, log_width, time_bits = requested
+        enabled, log_width, time_bits, hysteresis = requested
 
         def worker():
             try:
                 addresses = write_runtime_words({"gsr_dlc_log_width": log_width,
                                                  "gsr_dlc_time_bits": time_bits,
+                                                 "gsr_dlc_hysteresis": int(hysteresis),
                                                  "gsr_dlc_enabled": int(enabled)})
                 self.events.put(("dlc_write_done", request_id, requested, addresses, None))
             except (OSError, ValueError, RuntimeError) as error:
@@ -3346,6 +3407,8 @@ class VCOGui:
                     if not 1 <= buffer_events <= 1024:
                         raise ValueError("dLC event buffer must be 1–1024 packets.")
                     changes.update(GSR_DLC_ENABLED=int(self.use_dlc.get()), GSR_DLC_LOG_WIDTH=log_width, GSR_DLC_TIME_BITS=time_bits,
+                                   GSR_DLC_COMPARE_RAW=int(self.compare_dlc.get()),
+                                   GSR_DLC_HYSTERESIS=int(self.dlc_hysteresis.get()),
                                    GSR_DLC_BUFFER_EVENTS=buffer_events, GSR_DIFFERENTIAL_MODE=mode, VCO_SUPPLY_RATE_MILLIHZ=supply)
                 write_defines(changes, DEMO_SOURCE if project == "gsr/demo" else TEST_SOURCE)
                 if project == "gsr/demo" and sampling < 1:
@@ -3620,6 +3683,7 @@ class VCOGui:
                         self.plots_dirty = True
                     if line == "GSR demo ready.":
                         self.firmware_is_demo = True
+                        self._send_dlc_comparison()
                         self._apply_startup_current_if_ready()
                     banner = GSR_BANNER.match(line)
                     if banner:

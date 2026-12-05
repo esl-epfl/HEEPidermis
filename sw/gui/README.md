@@ -35,7 +35,7 @@ own SDK package; the workspace only renders the panels and plots the signals:
 | HEEPidermis (X-HEEP VCO GSR board) | `sw/gui/sdk/heepidermis` | Full acquisition + dLC + analysis |
 | BIOPAC MP160 (EDA100C / BioNomadix) | `sw/gui/sdk/biopac` | Full native Linux UDP acquisition |
 | Test events (Stroop, MIST, SSST) | `sw/gui/sdk/tests` | Passive local listener + test launcher |
-| Classification (live SVM) | `sw/gui/sdk/classification` | Live Setz features + SVM inference over any device signal |
+| Classification (live SVM) | `sw/gui/sdk/classification` | Live feature extraction + SVM inference over any device signal |
 | Shimmer | `sw/gui/sdk/shimmer` | Placeholder (not implemented yet) |
 | Empatica (E4) | `sw/gui/sdk/empatica` | Placeholder (not implemented yet) |
 
@@ -118,16 +118,24 @@ stored in the workspace JSON sidecar and restored on load.
 ### Classification device (live SVM inference)
 
 The Classification device runs the `sw/classification` pipeline live on any
-device signal — it adds no hardware, it computes. Enable it like a device,
-then in its configuration menu:
+device signal — it adds no hardware, it computes. Enable it like a device and
+it starts from the pipeline's current trained model
+(`sw/classification/outputs/svm.joblib`): kernel, feature list and trained
+settings fill the pane immediately. Use **Load…** to pick a different
+`.joblib` model instead. Then in its configuration menu (the tuning knobs sit
+right above the status line):
 
-1. **Load…** a `.joblib` model trained by `sw/classification` (e.g.
-   `sw/classification/outputs/svm.joblib`). The pane shows the kernel, the
-   model's feature list and the stored decision threshold.
-2. Set the **Decision threshold**: the raw SVM margin must exceed it for a
+1. Set the **Decision threshold**: the raw SVM margin must exceed it for a
    window to be classified POSITIVE. Editing it takes effect immediately
    (inference-time operating point, no retraining) and is stored with the
    workspace.
+2. Optionally set the **Adaptive threshold window** (minutes; 0 = fixed cut):
+   instead of the constant cut, each window is then POSITIVE when its raw
+   margin exceeds the mean + N·std of the raw margins of the trailing window
+   (windows without history fall back to the decision threshold). The
+   **Adaptive threshold sigmas** field sets N (0 compares against the
+   trailing mean alone). Editing either takes effect immediately and is
+   stored with the workspace.
 3. Tune the **Windowing** fields — window size (s), window step (s) and the
    resampling rate (Hz) used by the live feature extraction. Loading a model
    fills them from the model's trained extraction settings; editing a field
@@ -141,8 +149,31 @@ then in its configuration menu:
    representation (`input_units`, e.g. normalized conductance) is applied
    automatically.
 
+The summary under the model path states exactly what the loaded model was
+trained with — kernel and C, the full feature vector, the decomposition or
+extractor that produced it (for GUI-decomposition models: the same
+smoothness-prior solver the workspace **Features** rows use, with its λ and
+peak prominence), the windowing and the classes. Those are the settings live
+inference re-applies, so the features plotted in the SIGNALS table are the
+ones the SVM decides on.
+
+The **Training** section can refit the SVM from a prepared dataset folder
+(the `sw/classification` `datasets/training` `.pkl`/`ann_*.pkl` pairs, made
+with `raw_to_timeseries.py`). Every training-affecting parameter is exposed:
+feature set (GUI decomposition, MIST linear, all 16 Setz statistics), window
+size/step, minimum coverage, maximum gap, decomposition λ and peak
+prominence, conductance normalization (Setz extractor only), SVM kernel and
+C; the decision threshold is taken from the threshold field. **Retrain SVM**
+runs the fit (plus a leave-one-person-out evaluation, logged with its
+accuracy) on a background thread and saves the result to
+`sw/classification/outputs/svm_retrained.joblib`, which is then loaded; the
+pipeline's own `svm.joblib` is never overwritten from the GUI. The training
+fields are stored with the workspace so a retrain reproduces the same fit.
+
 Press the device's **Connect** (or the shared **Start**): a background worker
-extracts the Setz features from the latest source data and classifies every
+extracts the model's features (the extractor is chosen from the model's
+stored feature names, so Setz and GUI-decomposition models both work) from
+the latest source data and classifies every
 window, re-computing whenever new samples arrive. Because windows are long
 (60 s window, 15 s step by default — the model's extraction settings, tunable
 in the pane), the first margin appears only after enough covered source data
@@ -153,19 +184,12 @@ The device adds these signals to the SIGNALS table:
 * **one signal per model feature** — the live feature values in display units
   (e.g. µS, peaks/min), window-end timestamps;
 * **SVM margin** — the raw decision function per window;
-* **Margin threshold** — the constant operating point, so the margin crossing
-  is visible when plotted on the same axis;
+* **Margin threshold** — the operating point per window (the constant cut,
+  or the adaptive mean + N·std cut when an adaptive window is set), so the
+  margin crossing is visible when plotted on the same axis;
 * **Decision** — 0/1 per window (NEGATIVE/POSITIVE), drawn as a **red
   full-height area** wherever the margin is POSITIVE. The area rides along
   with the row, and the 0/1 values still export to CSV.
-
-The configuration pane also draws the **feature space** of the model's first
-two features: red (POSITIVE) and blue (NEGATIVE) regions, the threshold as a
-solid line, the fitted margin-0 boundary dotted (they differ when a threshold
-is set), and the **operating point** — a white circle with black outline that
-moves as live windows are classified. With 3-feature models the remaining
-feature is fixed at its latest live value, so the shown boundary is the true
-slice through the current operating point. No support points are drawn.
 
 Like the Tests device, the Classification panel contributes nothing to
 recordings (`recording count 0`); its outputs are computed, not captured, and
@@ -270,7 +294,8 @@ Both acquisition workers write and flush CSV independently of GUI updates:
 **Pause → Start** appends to the same recording. **Stop → Start**, Reset/New session,
 or the first recording in a new application session replaces `last_output.csv`.
 
-**Save CSV…** asks for one filename (defaulting to `sw/gui/outs/`, the shared
+**Save CSV…** asks for one filename (defaulting to the name of the CSV most
+recently loaded, if any, in `sw/gui/outs/`, the shared
 recordings folder, which is created if missing) and saves **all enabled devices
 and all
 signal rows together**, over the full history available to the workspace at the
@@ -534,7 +559,7 @@ for the complete protocol. The legacy four-integer format is still accepted.
 The GUI inverts the nominal VCO transfer curve to estimate voltages for plotting.
 Informative lines are separate from samples. `[i] Current set: <nA> nA` and
 `[i] Sampling set: <mHz> mHz` confirm settings even when no valid signal is present.
-The dLC enable, level width and time-bit controls use the same atomic JTAG/readback
+The dLC enable, level width, time-bit and hysteresis controls use the same atomic JTAG/readback
 path and wait for `A`/`B` metadata confirmation. The GUI waits for these firmware
 acknowledgments after JTAG writes. The demo still accepts
 `I=<nA>` commands on UART for use outside the GUI.
@@ -791,7 +816,7 @@ in SRAM1 yet. Timestamp/metadata overhead is excluded from this estimate.
 ## Optional dLC acquisition
 
 Build hardware or chip software mode to make dLC available; GUI mode unchecks
-and disables it. **Use dLC**, level width and time bits (1–6 of eight) can then
+and disables it. **Use dLC**, level width, time bits (1–6 of eight) and hysteresis can then
 be changed while recording. The GUI atomically writes all three volatile words,
 firmware drains any pending DMA transaction, reconfigures acquisition and emits
 fresh metadata. Startup values still come from Build. The guarded 34-byte DMA
@@ -810,10 +835,23 @@ does not repeatedly reenter startup.
 Neither mode performs dLC encoding or reconstruction in software on the chip.
 
 Python reconstructs the encoded frequency difference (62 phase counts per VCO
-cycle), then recovers N from the raw P supply reference. Both raw channels are
-still transmitted and retained as ground truth. Enable **Compare raw conductance
-dots with dLC output** to overlay both only on the tissue-conductance plot. An invalid raw channel or
+cycle), then recovers N from the P supply reference in dLC packets. Enable
+**Compare raw conductance dots with dLC output** to transmit full raw `R`
+packets and overlay raw conductance dots on the tissue-conductance plot.
+Unchecked, firmware sends no `R` packets in dLC mode; dLC initialization,
+events, heartbeats and loss notifications remain. The checkbox updates live
+over UART (`C=0`/`C=1`) and is also saved in the build defaults. Rebuild and
+reload `gsr/demo` once to use this control with previously built firmware.
+An invalid raw channel or
 reconstructed frequency excludes that row from decomposition and peaks.
+
+**Enable 1-level hysteresis** is checked by default (`GSR_DLC_HYSTERESIS=1`).
+It controls the hardware's direction-reversal suppression to reduce crossing
+chatter. Toggling it live waits for pending DMA and reseeds the dLC stream;
+confirmed `B` metadata starts a new processing segment. The checkbox is retained
+in device/workspace configurations and build defaults, and the applied flag is
+recorded in the UART sidecar. Older recordings without the flag use hysteresis
+off. Rebuild and reload `gsr/demo` once for the new control and enabled default.
 
 The **Reconstruction interpolation** option beside the dLC width/time controls
 switches between zero-order hold, linear, quadratic and natural cubic spline reconstruction.
@@ -821,11 +859,22 @@ Only stored amplitude crossings anchor the trajectory. Time-overflow packets
 advance the decoder clock and locate later crossings but do not become amplitude
 knots. In chip-software dLC mode, the UART cycle remains the event timestamp
 because DMA input-read ticks do not represent uniform ADC samples. Reference
-and heartbeat frames are not knots either. The selected
+and heartbeat frames are not knots either, except that the first decoded
+level seeds a segment before its first crossing. The last level is held
+through subsequent heartbeat/time-overflow timestamps. The selected
 trajectory is also the signal passed to decomposition, including while exploring
 a loaded recording.
 
-The conductance background uses thin quantizer level lines instead of a regular
+The workspace draws crossing/amplitude-overflow arrows and hollow time-overflow
+circles along the conductance plot's bottom axis. Arrows follow conductance
+direction (opposite the encoded P−N level change). Dense packets aggregate per
+pixel and direction. These markers follow the conductance row's visibility,
+color and time alignment. Raw comparison dots never enter reconstruction or
+decomposition. The dLC reconstruction selector controls the trajectory in the
+workspace, including tonic/phasic Features rows; row line/spline styles do not
+override it.
+
+The standalone device plot's conductance background uses thin quantizer level lines instead of a regular
 horizontal grid. Levels are converted from counter
 differences through the VCO transfer curve and conductance equation using the
 reference voltage at that time. They are therefore nonuniform and can curve as
@@ -881,7 +930,7 @@ UART protocol (all numeric fields are integers; event payload is hexadecimal):
 ```text
 A,mode,MCU_Hz,signal_rate_mHz,supply_rate_mHz,current_nA,idac_code,cycle_count,dlc_enabled
 R,sample_number,cycle_count,current_nA,idac_code,P_Hz,N_Hz,P_coarse,N_coarse,P_fine,N_fine,difference_phase_counts,difference_rate_Hz,valid
-B,MCU_Hz,signal_rate_mHz,log2_width,time_bits,discard_bits,initial_signed_level,P_Hz,current_nA,idac_code,cycle_count,mode,supply_rate_mHz,buffer_events
+B,MCU_Hz,signal_rate_mHz,log2_width,time_bits,discard_bits,initial_signed_level,P_Hz,current_nA,idac_code,cycle_count,mode,supply_rate_mHz,buffer_events,hysteresis_enabled
 D,packet_sequence,cycle_count,current_nA,idac_code,P_Hz,N_Hz,event_bytes_in_hex
 H,cycle_count,P_Hz,N_Hz,current_nA,idac_code
 X,cycle_count,buffer_events

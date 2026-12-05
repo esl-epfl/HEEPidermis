@@ -9,6 +9,7 @@ static uint8_t dlc_discard;
 static uint32_t dlc_sequence;
 static uint32_t dlc_log_width;
 static uint32_t dlc_time_bits;
+static uint32_t dlc_hysteresis;
 static bool dlc_pending, dlc_initialized;
 #if GSR_DIFFERENTIAL_MODE == 1
 static volatile int32_t dlc_input_count __attribute__((aligned(4)));
@@ -19,13 +20,13 @@ static void dlc_clear(void) {
     for (uint32_t i = 0; i <= DLC_EVENT_CAPACITY; ++i) dlc_events[i] = 0xffffU;
 }
 static dlc_config_t dlc_configuration(uint32_t signal_rate, uint32_t log_width,
-                                      uint32_t time_bits) {
+                                      uint32_t time_bits, uint32_t hysteresis) {
     uint64_t maximum = (uint64_t)VCO_MAX_FREQUENCY_HZ * 62U / signal_rate;
     dlc_discard = 0;
     while (maximum > 32767U && dlc_discard < 15U) { maximum >>= 1; dlc_discard++; }
     dlc_config_t config = {
         .log_level_width = log_width, .dlvl_format = 0,
-        .hysteresis_en = 0, .time_bits = time_bits,
+        .hysteresis_en = hysteresis, .time_bits = time_bits,
         .discard_bits = dlc_discard, .single_shot = true, .halfword_output = true,
     };
     return config;
@@ -36,15 +37,17 @@ static void dlc_metadata(uint32_t rate, uint32_t supply, uint32_t current,
     field(dlc_log_width); field(dlc_time_bits); field(dlc_discard);
     signed_field(level); field(p_hz); field(current); field(idac_current_code());
     field(timer_get_cycles());
-    field(GSR_DIFFERENTIAL_MODE); field(supply); field(DLC_EVENT_CAPACITY); _writestr("\n");
+    field(GSR_DIFFERENTIAL_MODE); field(supply); field(DLC_EVENT_CAPACITY);
+    field(dlc_hysteresis); _writestr("\n");
 }
 static int dlc_prepare(uint32_t rate, uint32_t supply, uint32_t current,
                        uint32_t p_hz, int32_t difference, uint32_t log_width,
-                       uint32_t time_bits) {
-    if (log_width > 15U || time_bits < 1U || time_bits > 6U) return 1;
+                        uint32_t time_bits, uint32_t hysteresis) {
+    if (log_width > 15U || time_bits < 1U || time_bits > 6U || hysteresis > 1U) return 1;
     dlc_log_width = log_width; dlc_time_bits = time_bits;
+    dlc_hysteresis = hysteresis;
     dlc_config_t config = dlc_configuration(rate < 1000U ? 1U : rate / 1000U,
-                                             log_width, time_bits);
+                                             log_width, time_bits, hysteresis);
     dlc_clear();
 #if GSR_DIFFERENTIAL_MODE == 0
     if (vco_dlc_initialize(VCO_CHANNEL_DIFFERENTIAL, rate < 1000U ? 1U : rate / 1000U,

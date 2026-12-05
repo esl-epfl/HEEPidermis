@@ -18,7 +18,7 @@
 #define SYS_FCLK_HZ 10000000
 #define VCO_FS_HZ 10
 #define VCO_SAMPLE_RATE_MILLIHZ 10000
-#define INJECTED_CURRENT_NA 400
+#define INJECTED_CURRENT_NA 1200
 
 #define IDAC_LSB_NA 40
 #define IDAC_MAX_CODE 255
@@ -26,13 +26,22 @@
 #define IDAC_DEFAULT_CAL 15
 #define VREF_DEFAULT_CAL 1023
 #ifndef GSR_DLC_ENABLED
-#define GSR_DLC_ENABLED 0
+#define GSR_DLC_ENABLED 1
 #endif
 #ifndef GSR_DLC_LOG_WIDTH
 #define GSR_DLC_LOG_WIDTH 7
 #endif
 #ifndef GSR_DLC_TIME_BITS
 #define GSR_DLC_TIME_BITS 6
+#endif
+#ifndef GSR_DLC_COMPARE_RAW
+#define GSR_DLC_COMPARE_RAW 0
+#endif
+#ifndef GSR_DLC_HYSTERESIS
+#define GSR_DLC_HYSTERESIS 1
+#endif
+#if GSR_DLC_HYSTERESIS != 0 && GSR_DLC_HYSTERESIS != 1
+#error "dLC hysteresis must be 0 or 1"
 #endif
 #ifndef GSR_DLC_BUFFER_EVENTS
 #define GSR_DLC_BUFFER_EVENTS 16
@@ -67,6 +76,8 @@ volatile uint32_t gsr_supply_rate_millihz = VCO_SUPPLY_RATE_MILLIHZ;
 volatile uint32_t gsr_dlc_enabled = GSR_DLC_ENABLED;
 volatile uint32_t gsr_dlc_log_width = GSR_DLC_LOG_WIDTH;
 volatile uint32_t gsr_dlc_time_bits = GSR_DLC_TIME_BITS;
+volatile uint32_t gsr_dlc_compare_raw = GSR_DLC_COMPARE_RAW;
+volatile uint32_t gsr_dlc_hysteresis = GSR_DLC_HYSTERESIS;
 
 #if VCO_FS_HZ < 1 || (SYS_FCLK_HZ / VCO_FS_HZ) < 100
 #error "Sampling period must be at least 100 MCU cycles"
@@ -119,16 +130,18 @@ static void print_setting(const char *name, uint32_t value, const char *unit) {
 typedef struct {
     uint32_t value_nA;
     uint8_t state;
+    uint8_t kind;
 } current_command_t;
 
-// Accept one short ASCII command: I=<current in nA>\n.
+// I=<current in nA>\n; C=0/1\n disables/enables raw comparison in dLC mode.
 static void poll_current_command(const uart_t *uart, current_command_t *command) {
     while (!(mmio_region_read32(uart->base_addr, UART_STATUS_REG_OFFSET) &
              (1U << UART_STATUS_RXEMPTY_BIT))) {
         uint8_t byte = (uint8_t)(mmio_region_read32(uart->base_addr, UART_RDATA_REG_OFFSET) &
                                  UART_RDATA_RDATA_MASK);
-        if (byte == 'I') {
+        if (byte == 'I' || byte == 'C') {
             command->state = 1U;
+            command->kind = byte;
             command->value_nA = 0U;
         } else if (command->state == 1U && byte == '=') {
             command->state = 2U;
@@ -136,7 +149,10 @@ static void poll_current_command(const uart_t *uart, current_command_t *command)
                    command->value_nA <= (IDAC_LSB_NA * IDAC_MAX_CODE) / 10U) {
             command->value_nA = command->value_nA * 10U + (uint32_t)(byte - '0');
         } else if (command->state == 2U && (byte == '\n' || byte == '\r')) {
-            if (command->value_nA >= IDAC_LSB_NA &&
+            if (command->kind == 'C' && command->value_nA <= 1U) {
+                gsr_dlc_compare_raw = command->value_nA;
+                print_setting("dLC raw comparison: ", gsr_dlc_compare_raw, "\n");
+            } else if (command->kind == 'I' && command->value_nA >= IDAC_LSB_NA &&
                 command->value_nA <= IDAC_LSB_NA * IDAC_MAX_CODE &&
                 command->value_nA % IDAC_LSB_NA == 0U) {
                 gsr_injected_current_nA = command->value_nA;

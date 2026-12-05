@@ -49,7 +49,7 @@ def _analysis_rate(times) -> float:
 
 
 def detect_peaks(times, values, segments=None, is_phasic=False,
-                 algorithm=ALGORITHMS[1], smoothing=1.0, prominence=0.01):
+                 algorithm=ALGORITHMS[1], smoothing=200.0, prominence=0.01, analysis=None):
     """Return (peak_times, peak_values) for a conductance or phasic series.
 
     A conductance source runs the full tonic/phasic decomposition first (the
@@ -75,7 +75,7 @@ def detect_peaks(times, values, segments=None, is_phasic=False,
         locations, _ = find_peaks(values, **geometry)
     else:
         _, phasic, peaks = analyze(times, values, segments, algorithm,
-                                   float(smoothing), float(prominence))
+                                   float(smoothing), float(prominence), **_analysis_options(analysis, finite))
         locations = np.flatnonzero(peaks)
         if not len(locations):
             return np.array([]), np.array([])
@@ -96,8 +96,16 @@ def detect_peaks(times, values, segments=None, is_phasic=False,
     return times[locations], values[locations]
 
 
+def _analysis_options(analysis, finite):
+    options = dict(analysis or {})
+    for key in ("sources", "sample_rates", "dlc_packets"):
+        if key in options:
+            options[key] = np.asarray(options[key])[finite]
+    return options
+
+
 def decompose(times, values, segments=None,
-              algorithm=ALGORITHMS[1], smoothing=1.0, prominence=0.01):
+              algorithm=ALGORITHMS[1], smoothing=200.0, prominence=0.01, analysis=None):
     """Full tonic/phasic decomposition of a conductance series.
 
     Runs the same smoothness-prior analysis as ``detect_peaks`` but returns
@@ -115,7 +123,8 @@ def decompose(times, values, segments=None,
     else:
         segments = np.zeros(int(finite.sum()), dtype=int)
     tonic, phasic, _peaks = analyze(times[finite], values[finite], segments,
-                                    algorithm, float(smoothing), float(prominence))
+                                    algorithm, float(smoothing), float(prominence),
+                                    **_analysis_options(analysis, finite))
     full_tonic = np.full(len(times), np.nan)
     full_phasic = np.full(len(times), np.nan)
     full_tonic[finite] = tonic

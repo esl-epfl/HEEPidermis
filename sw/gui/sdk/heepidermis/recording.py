@@ -155,10 +155,10 @@ def restore_dlc_metadata(samples, uart_lines):
         try:
             if fields[0] == "A":
                 decoder = None
-            elif fields[0] == "B" and len(fields) in (10, 11, 12, 13, 14):
+            elif fields[0] == "B" and len(fields) in (10, 11, 12, 13, 14, 15):
                 decoder = DLCDecoder(int(fields[6]), int(fields[3]), int(fields[4]),
                                      int(fields[5]), int(fields[2]) / 1000, int(fields[7]),
-                                     reference_p=len(fields) in (12, 13, 14))
+                                     reference_p=len(fields) in (12, 13, 14, 15))
             elif decoder is not None and fields[0] in ("R", "H"):
                 if fields[0] == "R":
                     if len(fields) not in (13, 14):

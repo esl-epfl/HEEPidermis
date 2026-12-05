@@ -9,8 +9,9 @@ import numpy as np
 
 from sw.classification.tools.timeseries import Timeseries
 from sw.classification.tools.ts_params import (
-    TSP_CLASSES, TSP_CHANNELS, TSP_DECISION, TSP_END_S, TSP_FEATURE, TSP_MAGNITUDE,
-    TSP_PROCESSING, TSP_SUBJECT, TSP_THRESHOLD, TSP_UNITS, TSP_VALID, TSP_WINDOW_S,
+    TSP_ADAPTIVE_SIGMAS, TSP_ADAPTIVE_THRESHOLD, TSP_ADAPTIVE_WINDOW_S, TSP_CLASSES, TSP_CHANNELS,
+    TSP_DECISION, TSP_END_S, TSP_FEATURE, TSP_MAGNITUDE, TSP_PROCESSING,
+    TSP_SUBJECT, TSP_THRESHOLD, TSP_UNITS, TSP_VALID, TSP_WINDOW_S,
 )
 from sw.classification.conversion.data_to_conductance_S import (
     data_to_conductance_S, normalized_conductance,
@@ -369,6 +370,101 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(prediction.params[TSP_CLASSES][int(prediction.data[-1])], "stress")
         rbf = train_svm(feature_sets, annotated, feature_names=names, kernel="rbf")
         self.assertEqual(classify_features(rbf, validation).params[TSP_CLASSES][int(prediction.data[-1])], "stress")
+
+
+class AdaptiveThresholdTests(unittest.TestCase):
+    """The adaptive cut: trailing mean + 1 std of the raw margins."""
+
+    @staticmethod
+    def stub_model(margins):
+        """A model whose decision_function returns the given raw margins in order."""
+        class StubPipeline:
+            classes_ = ["control", "stress"]
+
+            def decision_function(self, x):
+                return np.asarray(margins, dtype=float)[:len(x)]
+
+        return {"pipeline": StubPipeline(), "feature_names": ("amplitude",),
+                "feature_options": {"sample_rate_Hz": 4.},
+                "classes": {0: "control", 1: "stress"}, "decision_threshold": 0.}
+
+    @staticmethod
+    def features(subject, count, valid=None):
+        time = (np.arange(count) + 1) * 60.
+        params = {TSP_SUBJECT: subject, TSP_WINDOW_S: 60., TSP_PROCESSING: {"sample_rate_Hz": 4.}}
+        flags = np.ones(count) if valid is None else np.asarray(valid, dtype=float)
+        ts = series(subject, time, np.zeros(count), "feature", "1",
+                    {**params, TSP_FEATURE: "amplitude",
+                     TSP_VALID: series(subject, time, flags, "validity", "1")})
+        return {"amplitude": ts}
+
+    def test_trailing_mean_plus_one_std(self):
+        model = self.stub_model([0., 1., 2., 3.])
+        prediction = classify_features(model, self.features("d", 4), adaptive_window_s=120.)
+        # t=60/120: no earlier history -> fixed fallback 0; t=180: mean+std of
+        # [0, 1] = 1; t=240: mean+std of [1, 2] (the margins of the last two
+        # minutes) = 1.5 + 0.5.
+        np.testing.assert_allclose(prediction.params[TSP_ADAPTIVE_THRESHOLD].data,
+                                   [0., 0., 1., 2.], rtol=1e-12)
+        np.testing.assert_allclose(prediction.params[TSP_DECISION].data,
+                                   [0., 1., 1., 1.], rtol=1e-12)
+        np.testing.assert_allclose(prediction.data, [0., 1., 1., 1.])
+        self.assertEqual(prediction.params[TSP_ADAPTIVE_WINDOW_S], 120.)
+        self.assertEqual(prediction.params[TSP_ADAPTIVE_SIGMAS], 1.)
+
+    def test_sigma_count_scales_the_cut(self):
+        model = self.stub_model([0., 1., 2., 3.])
+        # 0 sigmas compares against the trailing mean alone.
+        mean = classify_features(model, self.features("d", 4), adaptive_window_s=120.,
+                                 adaptive_sigmas=0.)
+        np.testing.assert_allclose(mean.params[TSP_ADAPTIVE_THRESHOLD].data,
+                                   [0., 0., .5, 1.5], rtol=1e-12)
+        self.assertEqual(mean.params[TSP_ADAPTIVE_SIGMAS], 0.)
+        # 2 sigmas demand a stronger stand-out than the default 1.
+        two = classify_features(model, self.features("d", 4), adaptive_window_s=120.,
+                                adaptive_sigmas=2.)
+        np.testing.assert_allclose(two.params[TSP_ADAPTIVE_THRESHOLD].data,
+                                   [0., 0., 1.5, 2.5], rtol=1e-12)
+        with self.assertRaisesRegex(ValueError, "sigmas"):
+            classify_features(model, self.features("d", 4), adaptive_window_s=120.,
+                              adaptive_sigmas=-1.)
+
+    def test_window_below_its_own_adaptive_cut_is_not_stress(self):
+        model = self.stub_model([0., 1., .5])
+        adaptive = classify_features(model, self.features("d", 3), adaptive_window_s=120.)
+        # 0.5 stands above the fixed 0 cut but below the trailing mean+1std of [0, 1].
+        np.testing.assert_allclose(adaptive.data, [0., 1., 0.])
+        fixed = classify_features(model, self.features("d", 3))
+        np.testing.assert_allclose(fixed.data, [0., 1., 1.])
+
+    def test_invalid_windows_are_undecided_and_excluded_from_history(self):
+        model = self.stub_model([0., 1., 2.])
+        prediction = classify_features(model, self.features("d", 3, valid=[1, 0, 1]),
+                                       adaptive_window_s=120.)
+        self.assertTrue(np.isnan(prediction.data[1]))            # Undecided, not a class.
+        # The history at t=180 skips the invalid t=120 margin entirely.
+        np.testing.assert_allclose(prediction.params[TSP_ADAPTIVE_THRESHOLD].data, [0., 0., 0.])
+        np.testing.assert_allclose(prediction.data[2], 1.)
+
+    def test_start_falls_back_to_the_fixed_threshold(self):
+        model = self.stub_model([150., 1.])
+        model["decision_threshold"] = 100.
+        prediction = classify_features(model, self.features("d", 2), adaptive_window_s=120.)
+        # t=60 has no history: the fixed 100 cut decides; t=120 compares
+        # against the trailing mean+std of [150] = 150.
+        np.testing.assert_allclose(prediction.params[TSP_ADAPTIVE_THRESHOLD].data, [100., 150.])
+        np.testing.assert_allclose(prediction.data, [1., 0.])
+
+    def test_adaptive_window_must_be_positive(self):
+        model = self.stub_model([0., 1.])
+        features = self.features("d", 2)
+        for window in (0., -1., float("nan")):
+            with self.assertRaisesRegex(ValueError, "adaptive_window_s"):
+                classify_features(model, features, adaptive_window_s=window)
+        # Without the adaptive window none of the adaptive params appear.
+        plain = classify_features(model, features)
+        self.assertNotIn(TSP_ADAPTIVE_THRESHOLD, plain.params)
+        self.assertNotIn(TSP_ADAPTIVE_WINDOW_S, plain.params)
 
 
 class PlaneMarginTests(unittest.TestCase):

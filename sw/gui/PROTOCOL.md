@@ -11,10 +11,16 @@ P and N are the two VCO channels; the measured voltage drop is P minus N.
 | Transmission | What is sent | How the GUI obtains the signal |
 |---|---|---|
 | **Raw** (`dlc_enabled = 0`) | An `A` configuration packet, followed by `R` sample packets. | Decode each sample independently using its frequencies and, in modes 0/1, its differential count. |
-| **Digital level crossing (dLC)** (`dlc_enabled = 1`) | `A` configuration, `B` decoder initialization, then `D` event packets. `R` samples remain available as reference/diagnostic readings; `H` reports liveness and `X` reports buffer loss. | Start from the level in `B` and accumulate the signed level changes in `D`. This requires an uninterrupted event sequence. |
+| **Digital level crossing (dLC)** (`dlc_enabled = 1`) | `A` configuration, `B` decoder initialization, then `D` event packets. `R` samples are sent only when **Compare raw conductance** is checked; `H` reports liveness and `X` reports buffer loss. | Start from the level in `B` and accumulate the signed level changes in `D`. This requires an uninterrupted event sequence. |
 
 With dLC, a sample can produce no events, one event, or several events. One
 `D` packet contains a burst of event bytes; it is not necessarily one crossing.
+
+The GUI sends `C=0\n` / `C=1\n` over UART to disable/enable raw comparison
+without resetting the dLC decoder. Firmware acknowledges with
+`[i] dLC raw comparison: 0` / `1`. The build default is
+`GSR_DLC_COMPARE_RAW=0`; the GUI saves the checkbox into this define when
+building and reapplies it when acquisition starts. Raw mode always sends `R`.
 
 ### Where P−N is calculated
 
@@ -57,7 +63,7 @@ are present. Field positions start at 1, immediately after the type letter.
 |---|---|---|
 | `A` | Acquisition configuration | `mode, MCU_Hz, signal_rate_mHz, supply_rate_mHz, current_nA, idac_code, cycle_count, dlc_enabled` |
 | `R` | Raw/reference sample | `sample_number, cycle_count, current_nA, idac_code, P_Hz, N_Hz, P_coarse, N_coarse, P_fine, N_fine, difference_phase_counts, difference_rate_Hz, valid` |
-| `B` | Initialize/reseed dLC decoding | `MCU_Hz, signal_rate_mHz, log2_width, time_bits, discard_bits, initial_signed_level, P_Hz, current_nA, idac_code, cycle_count, mode, supply_rate_mHz, buffer_events` |
+| `B` | Initialize/reseed dLC decoding | `MCU_Hz, signal_rate_mHz, log2_width, time_bits, discard_bits, initial_signed_level, P_Hz, current_nA, idac_code, cycle_count, mode, supply_rate_mHz, buffer_events, hysteresis_enabled` |
 | `D` | dLC event burst | `packet_sequence, cycle_count, current_nA, idac_code, P_Hz, N_Hz, event_bytes_in_hex` |
 | `H` | dLC heartbeat/reference update | `cycle_count, P_Hz, N_Hz, current_nA, idac_code` |
 | `X` | dLC buffer-loss notification | `cycle_count, buffer_events` |
@@ -93,7 +99,7 @@ this packet updates the reference readings; it does not reset the dLC level.
 
 | Position | Entry | Meaning / units |
 |---|---|---|
-| 1 | `sample_number` | Sample index, incremented for each `R`. |
+| 1 | `sample_number` | Acquisition sample index; may skip while dLC raw comparison is disabled. |
 | 2 | `cycle_count` | MCU cycle timestamp for this sample. |
 | 3 | `current_nA` | Injected current, in nA. |
 | 4 | `idac_code` | Hardware current-register readback. |
@@ -131,6 +137,14 @@ resets the decoder's accumulated ticks and expected `D` sequence number to zero.
 | 11 | `mode` | `0` hardware or `1` chip software; `2` is not allowed. |
 | 12 | `supply_rate_mHz` | Effective P integration rate, in millihertz. |
 | 13 | `buffer_events` | Maximum event bytes buffered for one input, 1–1024. |
+| 14 | `hysteresis_enabled` | `1` enables the hardware's 1-level hysteresis; `0` disables it. Defaults to `1` in new firmware. |
+
+Older `B` packets without the final hysteresis field are still accepted and
+treated as hysteresis disabled, matching earlier GSR demo firmware. Changing
+hysteresis live waits for pending DMA to complete and reseeds acquisition with
+new `A`/`B` metadata, so the GUI starts a new processing segment. The flag is
+retained in the raw UART sidecar; the GUI checkbox is saved in configuration JSON
+as `dlc_hysteresis`.
 
 ### D — dLC event burst
 

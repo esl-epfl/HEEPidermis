@@ -91,8 +91,17 @@ of Setz et al. than to the cognitive-load tasks of the PhysioNet subset.
 
 CSV files exported by the HEEPidermis workspace GUI are converted by
 `raw_to_timeseries.py gui`. The recording name is the subject identifier (for
-example `Anna`), optionally with a session suffix. Labels are taken only from
-explicit MIST `control start/end` and `stress start/end` events embedded in the
-recording; the file name is never interpreted as a label. Recordings without
-these events are prepared without annotations and can still be used for
-inference.
+example `sub01`), optionally with a session suffix. GUI region annotations
+drive the labels: **Positive** regions become the `stress` class, unmarked
+time is the `not stress` baseline, and **Discard** regions are excluded from
+processing through `Discard intervals (s)`. When a recording carries no
+regions, explicit MIST `control start/end` and `stress start/end` events
+embedded in the recording are used instead; the file name is never
+interpreted as a label. Recordings with neither regions nor events are
+prepared without annotations and can still be used for inference.
+
+The current prepared sets were produced this way from workspace recordings
+`sub01`–`sub09`: `sub01`–`sub05` form the training set and `sub06`, `sub07`
+and `sub09` the test set (`sub08` was excluded); `validation/` is empty. The
+PhysioNet and CASE sections below describe the earlier public-data sets that
+these pickles replaced.

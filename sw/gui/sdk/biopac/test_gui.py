@@ -269,7 +269,7 @@ class GUITests(unittest.TestCase):
         # keeps default analysis settings and exposes no editing widgets.
         self.assertFalse(hasattr(self.gui, "processing_variables"))
         self.assertEqual(self.gui.processing.average, 1)
-        self.assertEqual(self.gui.processing.smoothing, 1.0)
+        self.assertEqual(self.gui.processing.smoothing, 200.0)
 
     def test_demo_mode_is_labelled_everywhere(self):
         self.assertIn("SIMULATED", self.root.title())
