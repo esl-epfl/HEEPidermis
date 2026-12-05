@@ -366,6 +366,9 @@ charts: build/performance-analysis/power.csv build/performance-analysis/throughp
 ## CHEEP applications
 .PHONY: app
 app: $(BUILD_DIR)/sw/app/
+ifeq ($(PROJECT),gsr/iot)
+	$(MAKE) -f sw/applications/gsr/iot/app.mk RISCV="$(RISCV)" ARCH="$(ARCH)" COMPILER_FLAGS="$(COMPILER_FLAGS)" CDEFS="$(CDEFS)"
+else
 ifneq ($(APP_MAKE),)
 	$(MAKE) -C $(dir $(APP_MAKE)) LINKER=$(LINKER)
 endif
@@ -376,6 +379,7 @@ ifeq ($(TOOLCHAIN), GCC)
 	find sw/build/ -maxdepth 1 -type f -name "main.*" -exec cp '{}' $(BUILD_DIR)/sw/app/ \;
 else
 	$(error ### ERROR: Unsupported toolchain: $(TOOLCHAIN))
+endif
 endif
 	@echo "Compiled for BOOT_MODE=$(BOOT_MODE)"
 
