@@ -47,6 +47,7 @@ from .common.widgets import Collapsible, ScrollPane, Tooltip
 from .sdk.heepidermis.panel import VCOGui
 from .sdk.biopac.panel import BiopacGUI
 from .sdk.shimmer.panel import ShimmerGUI
+from .sdk.arduino.panel import ArduinoGUI
 from .sdk.tests.panel import TestsPanel
 from .sdk.classification.panel import ClassificationPanel
 from .sdk.tests.recording import MARKER_COLORS  # Standard event-marker palette.
@@ -137,6 +138,10 @@ DEVICES = (
     {"key": "shimmer", "name": "Shimmer", "panel": ShimmerGUI, "category": "Devices",
      "description": "Shimmer3 GSR+ skin conductance over Bluetooth SPP or dock UART; "
                     "connection is automatic (pairing + serial bind handled in-app)."},
+    {"key": "arduino", "name": "Arduino", "panel": ArduinoGUI, "category": "Devices",
+     "description": "Arduino Nano 33 BLE forwarder (sw/arduino/forwarder): encrypted "
+                    "ChaCha20-Poly1305 BLE packets, decrypted into batch conductance; "
+                    "can program the board from this panel."},
     {"key": "empatica", "name": "Empatica", "panel": None, "category": "Devices",
      "description": "Not implemented yet; SDK slot reserved in sw/gui/sdk/empatica."},
     {"key": "classification", "name": "Classification", "panel": ClassificationPanel,
@@ -1167,6 +1172,19 @@ class Workspace:
                     continue
                 keys.append(f"{device['key']}:{signal}")
         return keys
+
+    def _is_marker_row(self, row: SignalRow) -> bool:
+        """Whether a signal row is an event/marker overlay (Tests events,
+        gui/iot batch markers, …) whose z-order layers the event lines."""
+        if row.device == "tests":
+            return True
+        panel = self.panels.get(row.device)
+        if panel is None:
+            return False
+        try:
+            return panel.signals().get(row.signal, {}).get("kind") in ("events", "markers")
+        except Exception:
+            return False
 
     def _validate_source(self, source, series_keys):
         """Validate a 'device:signal' source, tolerating disabled devices.
@@ -2424,7 +2442,7 @@ class Workspace:
         # snapshot, from the signal-table rows requested above; a row's
         # z-order layers every event line against the signal traces.
         marker_zorder = min((row.zorder for row in self.signal_rows
-                             if row.device == "tests"), default=0)
+                             if self._is_marker_row(row)), default=0)
         for panel in self.panels.values():
             method = getattr(panel, "get_markers", None)
             if method is None:

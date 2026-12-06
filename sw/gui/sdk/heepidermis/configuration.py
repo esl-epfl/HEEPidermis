@@ -21,6 +21,7 @@ def validate_configuration(values, choices, rate_count):
         "motion_correlation": (0.1, 1, False), "voltage_offset_mv": (-500, 500, False),
         "view_seconds": (0.1, 86400 * 365, False), "dlc_width": (1, 32768, True),
         "dlc_buffer_events": (1, 1024, True),
+        "iot_report_samples": (1, 2048, True),  # 16 KiB / two halves / four bytes
     }
     for name, value in values.items():
         if name == "version":

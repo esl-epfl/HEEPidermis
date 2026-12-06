@@ -4,13 +4,11 @@ Run: python3 -m unittest discover -s sw -p 'test_*.py'
 """
 
 import math
-from functools import partial
 from pathlib import Path
-import queue
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 
@@ -148,73 +146,6 @@ class DLCBufferTests(unittest.TestCase):
         self.assertEqual(gui.applied_dlc_buffer_events, 128)
 
 
-class DLCHysteresisTests(unittest.TestCase):
-    metadata = "B,10000000,10000,7,6,8,10,700000,1200,30,100,0,10000,128"
-
-    def test_hysteresis_only_change_writes_runtime_and_waits_for_matching_metadata(self):
-        from gui.sdk.heepidermis.panel import VCOGui
-
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
-                gui = SimpleNamespace(
-                    applied_mode=0, recording_state="running", firmware_is_demo=True,
-                    serial_port=object(), run_pending=False, pending_current_na=None,
-                    pending_sample_millihz=None, pending_supply_millihz=None, pending_dlc_config=None,
-                    applied_dlc=True, applied_dlc_log_width=7, applied_dlc_time_bits=6,
-                    applied_dlc_hysteresis=not enabled, dlc_request_id=0,
-                    dlc_width=Mock(get=lambda: "128"), dlc_time_bits=Mock(get=lambda: "6"),
-                    use_dlc=Mock(get=lambda: True), dlc_hysteresis=Mock(get=lambda: enabled),
-                    dlc_checkbox=Mock(), dlc_width_box=Mock(), dlc_time_spin=Mock(),
-                    dlc_hysteresis_checkbox=Mock(), dlc_status=Mock(), _log=Mock(),
-                    events=queue.Queue(), segment_id=0, loaded_recording=None,
-                    differential_mode=Mock(get=lambda: "Hardware P−N"),
-                    _current_code_valid=lambda *_: True, _elapsed=lambda *_: 0.,
-                    _update_uart_title=Mock())
-                gui._requested_dlc_config = partial(VCOGui._requested_dlc_config, gui)
-                gui._finish_dlc_request = partial(VCOGui._finish_dlc_request, gui)
-                with patch("gui.sdk.heepidermis.panel.write_runtime_words", return_value={}) as write, \
-                        patch("gui.sdk.heepidermis.panel.threading.Thread",
-                              side_effect=lambda target, daemon: SimpleNamespace(start=target)):
-                    VCOGui.apply_dlc_configuration(gui)
-                self.assertEqual(write.call_args[0][0]["gsr_dlc_hysteresis"], int(enabled))
-                self.assertEqual(gui.pending_dlc_config, (True, 7, 6, enabled))
-                gui.dlc_hysteresis_checkbox.configure.assert_called_with(state="disabled")
-                VCOGui._handle_dlc_line(gui, self.metadata + f",{int(not enabled)}", 1.)
-                self.assertIsNotNone(gui.pending_dlc_config)
-                VCOGui._handle_dlc_line(gui, self.metadata + f",{int(enabled)}", 2.)
-                self.assertIsNone(gui.pending_dlc_config)
-                self.assertEqual(gui.applied_dlc_hysteresis, enabled)
-                gui.dlc_hysteresis_checkbox.configure.assert_called_with(state="normal")
-                self.assertEqual(gui.segment_id, 2)
-
-    def test_legacy_metadata_means_off_and_invalid_hysteresis_is_rejected(self):
-        from gui.sdk.heepidermis.panel import VCOGui
-
-        gui = SimpleNamespace(recording_state="running", _current_code_valid=lambda *_: True,
-                              _elapsed=lambda *_: 0., _update_uart_title=Mock(), _log=Mock(),
-                              segment_id=0, pending_dlc_config=None)
-        VCOGui._handle_dlc_line(gui, self.metadata, 1.)
-        self.assertFalse(gui.applied_dlc_hysteresis)
-        self.assertIsNotNone(gui.dlc_decoder)
-        VCOGui._handle_dlc_line(gui, self.metadata + ",2", 2.)
-        self.assertIsNone(gui.dlc_decoder)
-        self.assertIn("Bad dLC hysteresis", gui._log.call_args[0][0])
-
-    def test_loaded_uart_restores_applied_setting_instead_of_requested_setting(self):
-        from gui.sdk.heepidermis.panel import VCOGui
-
-        for suffix, expected in (("", False), (",0", False), (",1", True)):
-            with self.subTest(suffix=suffix):
-                gui = Mock()
-                sample = Sample(0, 700000, 600000, source="dlc")
-                data = SimpleNamespace(samples=[sample], times=[0])
-                prepared = (data, {"dlc_hysteresis": not expected}, [self.metadata + suffix], False)
-                VCOGui.load_prepared_recording(gui, "example.csv", prepared)
-                gui.dlc_hysteresis.set.assert_called_with(expected)
-                self.assertEqual(gui.applied_dlc_hysteresis, expected)
-                self.assertEqual(gui.applied_dlc_buffer_events, 128)
-
-
 class DLCInterpolationTests(unittest.TestCase):
     def test_reconstruction_modes_and_duplicate_events(self):
         times = [0, 1, 1, 2]
@@ -247,11 +178,11 @@ class DLCInterpolationTests(unittest.TestCase):
 
         width, time_bits = Value("1"), Value("6")
         gui = SimpleNamespace(dlc_width=width, dlc_time_bits=time_bits,
-                              use_dlc=Value(True), dlc_hysteresis=Value(True))
-        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 0, 6, True))
+                              use_dlc=Value(True))
+        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 0, 6))
         self.assertEqual(time_bits.get(), "6")
         width.set("128")
-        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 7, 6, True))
+        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 7, 6))
         self.assertEqual(time_bits.get(), "6")
 
     def test_uart_legend_only_describes_selected_mode(self):
@@ -665,14 +596,13 @@ class FileTests(unittest.TestCase):
 
     def test_configuration_roundtrip_and_validation(self):
         values = {"current_code": 13, "motion_enabled": True, "compare_dlc": True,
-                  "dlc_hysteresis": True, "filter_window": 50, "voltage_offset_mv": 0}
+                  "filter_window": 50, "voltage_offset_mv": 0}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "configuration.json"
             write_configuration(path, values)
             self.assertEqual(validate_configuration(read_configuration(path), {}, 46), values)
             self.assertFalse(path.with_name(path.name + ".tmp").exists())
-        for invalid in ({"current_code": 0}, {"motion_window": "nan"}, {"motion_enabled": "false"},
-                        {"dlc_hysteresis": "false"}, {"dlc_hysteresis": 2}, {"dlc_width": 3}, {"version": 2}):
+        for invalid in ({"current_code": 0}, {"motion_window": "nan"}, {"motion_enabled": "false"}, {"dlc_width": 3}, {"version": 2}):
             with self.assertRaises(ValueError):
                 validate_configuration(invalid, {}, 46)
 

@@ -10,7 +10,7 @@ import unittest
 @unittest.skipUnless(shutil.which("gcc"), "Host GCC unavailable")
 class DLCFirmwareTests(unittest.TestCase):
     def test_hysteresis_reaches_hardware_configuration_and_metadata(self):
-        demo = Path(__file__).resolve().parents[3] / "applications" / "gsr" / "demo"
+        demo = Path(__file__).resolve().parents[3] / "applications" / "gui" / "demo"
         dlc = (demo / "dlc_demo.h").read_text().replace('#include "VCO_dlc_sdk.h"', "")
         harness = r'''
 #include <stdint.h>
@@ -72,7 +72,7 @@ int main(void) {
                     self.assertEqual([fields[11] for fields in packets], [str(mode)] * 2)
 
     def test_raw_transmission_control_in_all_difference_modes(self):
-        demo = Path(__file__).resolve().parents[3] / "applications" / "gsr" / "demo"
+        demo = Path(__file__).resolve().parents[3] / "applications" / "gui" / "demo"
         main = (demo / "main.c").read_text()
         acquisition = (demo / "acquisition_demo.h").read_text()
         commands = main[main.index("typedef struct {"):main.index('#include "acquisition_demo.h"')]

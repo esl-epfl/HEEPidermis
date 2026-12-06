@@ -45,7 +45,7 @@ Each UART packet is **one ASCII line**:
 TYPE,field_1,field_2,...,field_n\n
 ```
 
-- `TYPE` is one letter: `A`, `R`, `B`, `D`, `H`, or `X`.
+- `TYPE` is one letter: `A`, `R`, `B`, `D`, `H`, `X` (demo) or `C`, `S` (gui/iot batches).
 - Fields are comma-separated decimal integers, including a leading minus sign
   for signed values. The final field of `D` is the exception: hexadecimal bytes.
 - `\n` terminates the packet. There is no length prefix or packet checksum.
@@ -63,10 +63,12 @@ are present. Field positions start at 1, immediately after the type letter.
 |---|---|---|
 | `A` | Acquisition configuration | `mode, MCU_Hz, signal_rate_mHz, supply_rate_mHz, current_nA, idac_code, cycle_count, dlc_enabled` |
 | `R` | Raw/reference sample | `sample_number, cycle_count, current_nA, idac_code, P_Hz, N_Hz, P_coarse, N_coarse, P_fine, N_fine, difference_phase_counts, difference_rate_Hz, valid` |
-| `B` | Initialize/reseed dLC decoding | `MCU_Hz, signal_rate_mHz, log2_width, time_bits, discard_bits, initial_signed_level, P_Hz, current_nA, idac_code, cycle_count, mode, supply_rate_mHz, buffer_events, hysteresis_enabled` |
+| `B` | Initialize/reseed dLC decoding | `MCU_Hz, signal_rate_mHz, log2_width, time_bits, discard_bits, initial_signed_level, P_Hz, current_nA, idac_code, cycle_count, mode, supply_rate_mHz, buffer_events` |
 | `D` | dLC event burst | `packet_sequence, cycle_count, current_nA, idac_code, P_Hz, N_Hz, event_bytes_in_hex` |
 | `H` | dLC heartbeat/reference update | `cycle_count, P_Hz, N_Hz, current_nA, idac_code` |
 | `X` | dLC buffer-loss notification | `cycle_count, buffer_events` |
+| `C` | Batch metadata (gui/iot) | `mode, current_code, fs_hz, report_samples[, p_cycles, n_cycles, p_hz, n_hz]` |
+| `S` | Conductance batch (gui/iot) | `g0_nS, g1_nS, ..., g(report_samples−1)_nS` |
 
 ## 3. Packet fields
 
@@ -137,14 +139,6 @@ resets the decoder's accumulated ticks and expected `D` sequence number to zero.
 | 11 | `mode` | `0` hardware or `1` chip software; `2` is not allowed. |
 | 12 | `supply_rate_mHz` | Effective P integration rate, in millihertz. |
 | 13 | `buffer_events` | Maximum event bytes buffered for one input, 1–1024. |
-| 14 | `hysteresis_enabled` | `1` enables the hardware's 1-level hysteresis; `0` disables it. Defaults to `1` in new firmware. |
-
-Older `B` packets without the final hysteresis field are still accepted and
-treated as hysteresis disabled, matching earlier GSR demo firmware. Changing
-hysteresis live waits for pending DMA to complete and reseeds acquisition with
-new `A`/`B` metadata, so the GUI starts a new processing segment. The flag is
-retained in the raw UART sidecar; the GUI checkbox is saved in configuration JSON
-as `dlc_hysteresis`.
 
 ### D — dLC event burst
 
@@ -185,6 +179,44 @@ firmware reconfigures and sends a new initialization before decoding resumes.
 |---|---|---|
 | 1 | `cycle_count` | MCU timestamp associated with the overflow. |
 | 2 | `buffer_events` | Buffer capacity that was exceeded, **not** the number of lost events. |
+
+### C — Batch metadata (gui/iot)
+
+The minimal `gui/iot` application sends one `C` packet before every data
+batch. The GUI records the arrival of each batch (marked with the `S` packet
+that completes it) and offers these as the optional **Batch marker** signal
+of the heepidermis source. Note: a `C` *packet* starts with `C,`; it is
+unrelated to the `C=<0/1>` command the GUI sends *to* the device.
+
+| Position | Entry | Meaning / units |
+|---|---|---|
+| 1 | `mode` | Processing level of the firmware build: `0` acquisition only, `1` + decomposition/features, `2` + classification. |
+| 2 | `current_code` | iDAC code; current in nA is `code × 40`. |
+| 3 | `fs_hz` | Sampling frequency, integer Hz. |
+| 4 | `report_samples` | Samples per report buffer (one `S` batch). |
+| 5 | `p_cycles` | Chained coarse P counter delta across the batch (read at consecutive batch boundaries). Diagnostic. |
+| 6 | `n_cycles` | Chained coarse N counter delta across the batch. Diagnostic. |
+| 7 | `p_hz` | P reference frequency used by the conversion, measured with a double-tap: two latched reads straddling one refresh, so its integration time equals a single sample's. Diagnostic. |
+| 8 | `n_hz` | Frequency derived from `n_cycles` alone (no wrap disambiguation). Diagnostic. |
+
+Fields 5–8 instrument the batch-size-dependent conductance under
+investigation. The conversion uses the double-tap `p_hz`, whose integration
+is one refresh regardless of batch size, so a residual batch-size dependence
+in the conductance cannot come from the P reference; `p_cycles`/`n_cycles`
+report the chained batch-integrated view for comparison.
+
+### S — Conductance batch (gui/iot)
+
+One packet per report buffer, carrying the already-converted conductance of
+each acquired sample in nanosiemens (uint16_t, saturated at 65535 nS).
+The GUI advances sample timestamps by 1/fs across consecutive batches rather
+than re-anchoring every batch to UART arrival time. This prevents transmission
+latency from introducing artificial gaps. The `C` packet reports the active
+buffer size, including after a deferred runtime resize.
+
+| Position | Entry | Meaning / units |
+|---|---|---|
+| 1..`report_samples` | `g_nS` | Sample conductance in nS, oldest first. |
 
 ## 4. How a dLC event byte is formed
 
@@ -284,6 +316,6 @@ Early `B` formats use N as the reference instead of P. The GUI also accepts
 the legacy four-number line `sample_number,P_Hz,N_Hz,current_nA`. These are
 compatibility formats; the tables above specify what current firmware emits.
 
-- Firmware packet generation: [`acquisition_demo.h`](../applications/gsr/demo/acquisition_demo.h) and [`dlc_demo.h`](../applications/gsr/demo/dlc_demo.h).
-- GUI packet parsing: [`sdk/heepidermis/panel.py`](sdk/heepidermis/panel.py), `_handle_acquisition_line` and `_handle_dlc_line`.
+- Firmware packet generation: [`acquisition_demo.h`](../applications/gui/demo/acquisition_demo.h) and [`dlc_demo.h`](../applications/gui/demo/dlc_demo.h); the `C`/`S` batch packets come from [`transmit.c`](../applications/gui/iot/transmit.c).
+- GUI packet parsing: [`sdk/heepidermis/panel.py`](sdk/heepidermis/panel.py), `_handle_acquisition_line` and `_handle_dlc_line`. The Arduino source decrypts and parses the same `C`/`S` packets in [`sdk/arduino/panel.py`](sdk/arduino/panel.py).
 - Event-byte decoding: [`sdk/heepidermis/acquisition.py`](sdk/heepidermis/acquisition.py), `DLCDecoder`.

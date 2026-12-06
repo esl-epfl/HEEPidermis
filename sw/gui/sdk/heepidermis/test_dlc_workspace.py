@@ -112,7 +112,7 @@ class DLCWorkspaceTests(unittest.TestCase):
     def test_live_checkbox_sends_uart_control_and_saves_build_default(self):
         panel = self.panel(compare=False)
         panel.configuration_loading, panel.loaded_recording = False, None
-        panel.project = SimpleNamespace(get=lambda: "gsr/demo")
+        panel.project = SimpleNamespace(get=lambda: "gui/demo")
         panel.recording_state, panel.firmware_is_demo = "running", True
         panel.serial_port = SimpleNamespace(write=Mock())
         with patch("gui.sdk.heepidermis.panel.write_defines") as save:

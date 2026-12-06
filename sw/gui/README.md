@@ -36,6 +36,7 @@ own SDK package; the workspace only renders the panels and plots the signals:
 | BIOPAC MP160 (EDA100C / BioNomadix) | `sw/gui/sdk/biopac` | Full native Linux UDP acquisition |
 | Test events (Stroop, MIST, SSST) | `sw/gui/sdk/tests` | Passive local listener + test launcher |
 | Classification (live SVM) | `sw/gui/sdk/classification` | Live feature extraction + SVM inference over any device signal |
+| Arduino (BLE forwarder) | `sw/gui/sdk/arduino` | Encrypted BLE batch conductance + board programming |
 | Shimmer | `sw/gui/sdk/shimmer` | Placeholder (not implemented yet) |
 | Empatica (E4) | `sw/gui/sdk/empatica` | Placeholder (not implemented yet) |
 
@@ -49,6 +50,19 @@ The **SOURCES** pane groups these entries into **Devices**, **Processing**
 (Classification) and **Stimuli** (Tests). The Comparison and Features
 computed rows are not in the pane — they compute from other sources'
 signals and are only selectable in the signal table's **Source** column.
+
+### Arduino device (BLE forwarder)
+
+The Arduino Nano 33 BLE in `sw/arduino/forwarder` receives HEEPidermis UART
+packets, encrypts every line with ChaCha20-Poly1305 and forwards it over BLE.
+The Arduino source connects to the board (advertised as `EncryptedUART`),
+reassembles and decrypts the frames with the forwarder's shared
+`protocol.py`, and exposes the decrypted `C`/`S` batch packets exactly like
+the heepidermis source: a conductance signal plus the optional
+**Batch marker** overlay. The panel needs `bleak` and `cryptography`
+(in `sw/gui/requirements.txt`). **Program Arduino** runs the forwarder's
+`setup.sh` (first time only) and `flash.sh <serial port>`; disconnect the
+source first, because flashing uses the USB bootloader port.
 
 ### Tests device (Stroop, MIST, SSST)
 
@@ -428,7 +442,9 @@ make gui           # full multi-device workspace
 
 Tk from Python's standard library, `pyserial` for the HEEPidermis UART, and
 NumPy/pandas/SciPy for the plots and analysis; `hjson` for the test
-settings files. On Ubuntu, install `python3-tk`, then the GUI dependencies:
+settings files. The Arduino BLE source additionally needs `bleak` and
+`cryptography` (both in `sw/gui/requirements.txt`). On Ubuntu, install
+`python3-tk`, then the GUI dependencies:
 
 ```sh
 python3 -m pip install -r sw/gui/requirements.txt
@@ -449,8 +465,50 @@ Use the same Python environment when launching `make gui`.
 
 ## HEEPidermis device panel
 
-The default application is `gsr/demo` (`sw/applications/gsr/demo/main.c`).
+The application combobox lists the GSR firmware applications under
+`sw/applications/gui/`: `gui/demo`, the full-featured monitor application, and
+`gui/iot`, a minimal always-sleeping node whose parameters live in
+`sw/applications/gui/iot/iot_config.h` (sampling frequency, report buffer
+size, injected current and processing level are build-time defines; the GUI
+mirrors the MCU frequency, sampling rate and current into it on Build). The
+default application is `gui/demo` (`sw/applications/gui/demo/main.c`).
 It is also the Makefile's default `PROJECT` for application builds.
+
+When `gui/iot` runs, the device sends a `C` metadata packet and an `S`
+conductance batch (see `PROTOCOL.md`) once per report buffer. The GUI plots
+the batch conductance directly (the device has already applied the VCO LUT)
+and records one **Batch marker** event per batch; the signal table offers it
+as an optional heepidermis signal, overlaid like the Tests panel's event
+markers.
+
+### Per-application controls (gui.json)
+
+Each application under `sw/applications/gui/` declares the control groups it
+uses in an optional `gui.json` next to its sources; the panel hides the rest
+when that application is selected:
+
+```json
+{
+  "description": "Minimal always-sleeping GSR node: batch acquisition with build-time settings.",
+  "controls": ["sampling", "current", "visualization", "decomposition", "serial"]
+}
+```
+
+The IoT `batch_buffer` group accepts 1–2048 samples per DMA half (raw 32-bit
+counts compacted on-chip to 16-bit conductance).
+Build saves the startup size and current; **Apply batch size** writes a live
+request over JTAG, and moving the current slider while recording writes the
+`iot_requested_current_na` request the same way. Firmware finishes the current
+circular transfer before reconfiguring; allow up to two batches before the new
+values appear in `C` metadata.
+
+The group names are fixed: `sampling`, `current`, `batch_buffer`, `difference_mode`, `supply`,
+`dlc`, `visualization`, `decomposition`, `artifacts` and `serial`. The
+CONTROL section (application, MCU clock, build and record) and the FILES and
+STATUS sections are common to every application and always visible. An
+application without a `gui.json` keeps every control visible, so the file is
+opt-in per application.
+
 Select an application and press **Build** to invoke `make jtag_build`. The green
 **▶ RECORD** button opens OpenOCD and the serial port, then runs GDB inside the
 app. GDB loads and starts the target, then disconnects so JTAG can update the
@@ -491,7 +549,7 @@ faster refresh. If the firmware cannot reconfigure (for example a failed VCO
 restart after a rate change), it now reinitializes itself after a short pause
 instead of going silent until a hardware reset; stopping and starting the
 recording still gives the cleanest restart.
-For rates below 1 Hz, `gsr/demo` refreshes the VCO at 1 Hz and emits samples
+For rates below 1 Hz, `gui/demo` refreshes the VCO at 1 Hz and emits samples
 at the chosen average rate. `test_VCO_counter` requires at least 1 Hz.
 The current slider also sits below **Record**. It selects iDAC codes 1–255,
 corresponding exactly to 40–10200 nA in 40 nA steps. During recording, releasing
@@ -548,7 +606,7 @@ decomposition or peak detection. With P serving as supply/reference and N as
 the tissue signal, the nominal front-end relation is `N = P − current/conductance`.
 Settings remain manual; firmware does not change them automatically.
 
-While recording `gsr/demo`, move either runtime slider and release it. The GUI
+While recording `gui/demo`, move either runtime slider and release it. The GUI
 writes its firmware volatile word through OpenOCD/JTAG, then reads it back. The
 firmware picks up the new value; it reconfigures the VCO refresh rate for a
 sampling change. It applies current directly to the iDAC, checks its register, and reseeds
@@ -559,7 +617,7 @@ for the complete protocol. The legacy four-integer format is still accepted.
 The GUI inverts the nominal VCO transfer curve to estimate voltages for plotting.
 Informative lines are separate from samples. `[i] Current set: <nA> nA` and
 `[i] Sampling set: <mHz> mHz` confirm settings even when no valid signal is present.
-The dLC enable, level width, time-bit and hysteresis controls use the same atomic JTAG/readback
+The dLC enable, level width and time-bit controls use the same atomic JTAG/readback
 path and wait for `A`/`B` metadata confirmation. The GUI waits for these firmware
 acknowledgments after JTAG writes. The demo still accepts
 `I=<nA>` commands on UART for use outside the GUI.
@@ -671,6 +729,25 @@ uses each channel's integration rate; with an independent P rate the heatmap
 uses that fixed P rate along its N-rate axis.
 The resolution map extends to 10 kHz to follow the slider; estimates outside the
 measured timing range extend the model assumptions.
+
+In gui/iot mode, the transfer plot gains a vertical current colorbar to its
+right (the curve keeps its width). The bar always spans the full device
+current range (40–10200 nA, labelled "40" and "10k" at its ends) using the
+same blue→red scale as the maps. The `C` packet's
+double-tap `p_hz` fixes the P operating point through the nominal curve; the N
+operating point follows from the batch conductance by ohm's law,
+V_n = V_p − I/g — the same estimate the plotted N marker uses, so the
+acceptable-current band always agrees with the marker. The band is the set of
+currents whose N operating point stays within the target ± margin (shown as
+the horizontal pair of lines); the band and the scale centering move with the
+conductance as it varies. A dashed vertical line marks the target voltage on
+the transfer curve itself. The black marker is the current being injected: a
+circle between the band lines, a triangle pointing up below the band (current
+must increase) or down above it (current must decrease). The device P/N
+operating point and the ideal current in iDAC codes (the band's target
+current) are shown as text next to the "Target Vop (mV)" (default 600) and
+"Margin (%)" (default 10) spinboxes that control the band; typed values apply
+on Enter or focus-out as well as on the arrows.
 
 The header uses `docs/img/cheep_logo.png` and `docs/img/HEEPidermis_QR.png`.
 
@@ -816,7 +893,7 @@ in SRAM1 yet. Timestamp/metadata overhead is excluded from this estimate.
 ## Optional dLC acquisition
 
 Build hardware or chip software mode to make dLC available; GUI mode unchecks
-and disables it. **Use dLC**, level width, time bits (1–6 of eight) and hysteresis can then
+and disables it. **Use dLC**, level width and time bits (1–6 of eight) can then
 be changed while recording. The GUI atomically writes all three volatile words,
 firmware drains any pending DMA transaction, reconfigures acquisition and emits
 fresh metadata. Startup values still come from Build. The guarded 34-byte DMA
@@ -841,17 +918,9 @@ packets and overlay raw conductance dots on the tissue-conductance plot.
 Unchecked, firmware sends no `R` packets in dLC mode; dLC initialization,
 events, heartbeats and loss notifications remain. The checkbox updates live
 over UART (`C=0`/`C=1`) and is also saved in the build defaults. Rebuild and
-reload `gsr/demo` once to use this control with previously built firmware.
+reload `gui/demo` once to use this control with previously built firmware.
 An invalid raw channel or
 reconstructed frequency excludes that row from decomposition and peaks.
-
-**Enable 1-level hysteresis** is checked by default (`GSR_DLC_HYSTERESIS=1`).
-It controls the hardware's direction-reversal suppression to reduce crossing
-chatter. Toggling it live waits for pending DMA and reseeds the dLC stream;
-confirmed `B` metadata starts a new processing segment. The checkbox is retained
-in device/workspace configurations and build defaults, and the applied flag is
-recorded in the UART sidecar. Older recordings without the flag use hysteresis
-off. Rebuild and reload `gsr/demo` once for the new control and enabled default.
 
 The **Reconstruction interpolation** option beside the dLC width/time controls
 switches between zero-order hold, linear, quadratic and natural cubic spline reconstruction.
@@ -930,7 +999,7 @@ UART protocol (all numeric fields are integers; event payload is hexadecimal):
 ```text
 A,mode,MCU_Hz,signal_rate_mHz,supply_rate_mHz,current_nA,idac_code,cycle_count,dlc_enabled
 R,sample_number,cycle_count,current_nA,idac_code,P_Hz,N_Hz,P_coarse,N_coarse,P_fine,N_fine,difference_phase_counts,difference_rate_Hz,valid
-B,MCU_Hz,signal_rate_mHz,log2_width,time_bits,discard_bits,initial_signed_level,P_Hz,current_nA,idac_code,cycle_count,mode,supply_rate_mHz,buffer_events,hysteresis_enabled
+B,MCU_Hz,signal_rate_mHz,log2_width,time_bits,discard_bits,initial_signed_level,P_Hz,current_nA,idac_code,cycle_count,mode,supply_rate_mHz,buffer_events
 D,packet_sequence,cycle_count,current_nA,idac_code,P_Hz,N_Hz,event_bytes_in_hex
 H,cycle_count,P_Hz,N_Hz,current_nA,idac_code
 X,cycle_count,buffer_events

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 from functools import partial
+import json
 from types import SimpleNamespace
 from ...common.background import submit
 from ...common.recording import rename_recording
@@ -54,7 +55,8 @@ except ImportError as exc:
 
 ROOT = Path(__file__).resolve().parents[4]
 APPLICATIONS = ROOT / "sw" / "applications"
-DEMO_SOURCE = APPLICATIONS / "gsr" / "demo" / "main.c"
+DEMO_SOURCE = APPLICATIONS / "gui" / "demo" / "main.c"
+IOT_SOURCE = APPLICATIONS / "gui" / "iot" / "iot_config.h"
 TEST_SOURCE = APPLICATIONS / "test_VCO_counter" / "main.c"
 OUT_DIR = ROOT / "sw" / "gui" / "outs"
 TRANSFER_CSV = ROOT / "hw" / "vendor" / "analog-library" / "VCO" / "VCO_characteristics" / "data" / "VCO variability - transfer.csv"
@@ -65,6 +67,7 @@ QR_PNG = ROOT / "docs" / "img" / "HEEPidermis_QR.png"
 DEFAULT_PORT = "/dev/serial/by-id/usb-FTDI_Quad_RS232-HS-if02-port0"
 LAST_CONFIGURATION = ROOT / "sw" / "gui" / "configs" / "heepidermis" / "last.json"
 CONFIGURATION_DIR = ROOT / "sw" / "gui" / "configs" / "heepidermis"
+SECTION_STATE = CONFIGURATION_DIR / "sections.json"
 SIGNAL_LEFT, SIGNAL_RIGHT = 78, 65
 VIEW_SECONDS = 60.0
 TERMINAL_LINES = 1000
@@ -91,8 +94,17 @@ SAMPLING_ACK = re.compile(r"^Sampling set: (\d+(?:\.\d+)?) (mHz|Hz)$")
 SUPPLY_ACK = re.compile(r"^Supply sampling set: (\d+) mHz$")
 SAMPLE_CURRENT = re.compile(r"\bI=(\d+)\s*nA\b")
 MEMORY_BANK = re.compile(r"^(?:Cont|IntL)\s+\d+\s+[Cdi-]+\s+\d+(?:\.\d+)?%$")
+# Runtime-tunable firmware symbols. The linker map prints them either as
+# "0x<address> <name>" or, with LTO, as a ".sdata.<name>" section line followed
+# by the address on the next line; both layouts must parse.
+RUNTIME_SYMBOL_NAMES = (
+    "gsr_injected_current_nA", "gsr_sample_rate_millihz", "gsr_supply_rate_millihz",
+    "gsr_dlc_enabled", "gsr_dlc_log_width", "gsr_dlc_time_bits",
+    "iot_requested_samples", "iot_requested_current_na",
+)
 RUNTIME_SYMBOL = re.compile(
-    r"^\s*(0x[0-9a-fA-F]+)\s+(gsr_(?:injected_current_nA|sample_rate_millihz|supply_rate_millihz|dlc_enabled|dlc_log_width|dlc_time_bits))\s*$",
+    r"^\s*(0x[0-9a-fA-F]+)\s+(" + "|".join(RUNTIME_SYMBOL_NAMES) + r")\s*$"
+    r"|^\s*(?:[\w.]+\.)*(" + "|".join(RUNTIME_SYMBOL_NAMES) + r")\s*$\n\s*(0x[0-9a-fA-F]+)",
     re.MULTILINE)
 
 
@@ -145,6 +157,75 @@ def nominal_voltage_uv(curve: list[tuple[float, float]], frequency_hz: int) -> i
     return round((v0 + (target_khz - f0) * (v1 - v0) / (f1 - f0)) * 1000)
 
 
+def scale_color(fraction: float) -> str:
+    """Shared blue→teal→yellow→red color scale used by every heatmap-style plot."""
+    stops = ((28, 67, 102), (51, 176, 167), (244, 213, 108), (228, 100, 77))
+    scaled = max(0.0, min(1.0, fraction)) * (len(stops) - 1)
+    index = min(int(scaled), len(stops) - 2)
+    blend = scaled - index
+    rgb = [round(stops[index][channel] * (1 - blend) + stops[index + 1][channel] * blend) for channel in range(3)]
+    return "#" + "".join(f"{part:02x}" for part in rgb)
+
+
+def load_section_state(path: Path = SECTION_STATE) -> dict[str, bool]:
+    """Foldable-section open/closed states saved by the previous session."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return {str(title): bool(opened) for title, opened in json.load(stream).items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_section_state(state: dict[str, bool], path: Path = SECTION_STATE) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as stream:
+            json.dump(state, stream)
+    except OSError:
+        pass  # Fold state is a convenience; never block the GUI on saving it.
+
+
+def operating_current_band(current_na: float, n_mv: float, delta_mv: float,
+                           target_mv: float, margin: float):
+    """Currents whose N operating point stays within target*(1 ± margin).
+
+    The N VCO input is supply - I*R with the cell resistance R = delta/I (the
+    P channel drops only ~R/1010, treated as current-independent), so
+    V_n(I) is linear: V_n(I) = V_n0 - (I - I_0) * delta/I_0. Returns
+    (i_target, i_low, i_high) in nA — the target current and the band edges
+    where V_n reaches target*(1+margin) and target*(1-margin) — or None when
+    the estimate is impossible (nonpositive current or voltage drop).
+    """
+    if current_na <= 0 or delta_mv <= 0:
+        return None
+    mv_per_na = delta_mv / current_na
+    i_target = current_na + (n_mv - target_mv) / mv_per_na
+    i_low = current_na + (n_mv - target_mv * (1 + margin)) / mv_per_na
+    i_high = current_na + (n_mv - target_mv * (1 - margin)) / mv_per_na
+    return (i_target, i_low, i_high)
+
+
+def band_marker_shape(current_na: float, i_low: float, i_high: float) -> str:
+    """Marker shape on the current colorbar: 'up' below the band (current must
+    increase), 'down' above it (current must decrease), 'circle' inside."""
+    if current_na < i_low:
+        return "up"
+    if current_na > i_high:
+        return "down"
+    return "circle"
+
+
+def bar_color_fraction(current_na: float, i_min: float, i_max: float, i_center: float) -> float:
+    """Map a current to the colorbar fraction (0 bottom .. 1 top) on the
+    colorbar's linear current axis, with the center color (0.5) at i_center
+    and the scale ends pinned to the full current range."""
+    current_na = min(max(current_na, i_min), i_max)
+    i_center = min(max(i_center, i_min + 1e-9), i_max - 1e-9)
+    if current_na <= i_center:
+        return 0.5 * (current_na - i_min) / (i_center - i_min)
+    return 0.5 + 0.5 * (current_na - i_center) / (i_max - i_center)
+
+
 def read_define(name: str, source: Path = DEMO_SOURCE) -> int:
     match = re.search(rf"^#define\s+{re.escape(name)}\s+(\d+)\s*$", source.read_text(), re.MULTILINE)
     if match is None:
@@ -164,10 +245,17 @@ def write_defines(changes: dict[str, int], path: Path = DEMO_SOURCE) -> None:
 
 def write_runtime_words(values: dict[str, int]) -> dict[str, int]:
     """Atomically write volatile GSR runtime settings through OpenOCD's Tcl port."""
-    matches = {name: int(address, 16) for address, name in RUNTIME_SYMBOL.findall(ELF_MAP.read_text())}
+    matches = {}
+    for address, name, alt_name, alt_address in RUNTIME_SYMBOL.findall(ELF_MAP.read_text()):
+        if name:
+            matches[name] = int(address, 16)
+        elif alt_name:
+            matches[alt_name] = int(alt_address, 16)
     missing = values.keys() - matches.keys()
     if missing:
-        raise RuntimeError(f"The built firmware has no {', '.join(sorted(missing))} symbol. Build gsr/demo first.")
+        raise RuntimeError(
+            f"The built firmware has no {', '.join(sorted(missing))} symbol. "
+            "Rebuild the application (make jtag_build PROJECT=<app>) and flash it first.")
     with socket.create_connection(("127.0.0.1", 6666), timeout=4) as connection:
         connection.settimeout(4)
 
@@ -646,11 +734,19 @@ class SignalPlot(tk.Canvas):
 class TransferPlot(tk.Canvas):
     """Nominal VCO transfer curve with averaged measured operating points."""
 
+    # Current range of the device colorbar: one iDAC step to the maximum code.
+    CURRENT_MIN_NA = IDAC_STEP_NA
+    CURRENT_MAX_NA = IDAC_STEP_NA * IDAC_MAX_CODE
+
     def __init__(self, master: tk.Misc, curve: list[tuple[float, float]], **kwargs):
         super().__init__(master, background=UI_PLOT, highlightthickness=1,
                          highlightbackground=UI_BORDER, **kwargs)
         self.curve = curve
         self.latest: OperatingPoint | None = None
+        self.band = None            # (i_target, i_low, i_high) in nA, or None
+        self.current_na = None      # injected current reported by the device
+        self.target_mv = 600.0      # target VCO N operating point
+        self.margin = 0.10          # acceptable operating-point band, relative
         self.bind("<Configure>", lambda _event: self.redraw())
 
     def set_point(self, point: OperatingPoint) -> None:
@@ -661,9 +757,74 @@ class TransferPlot(tk.Canvas):
         self.latest = None
         self.redraw()
 
+    def set_target(self, target_mv: float, margin: float) -> None:
+        self.target_mv = target_mv
+        self.margin = margin
+        self.redraw()
+
+    def set_device_point(self, p_mv: float, n_mv: float, current_na: float) -> None:
+        """Device-reported operating point (from the C packet): recompute the
+        acceptable current band; its position moves as the conductance varies."""
+        self.current_na = current_na
+        self.band = operating_current_band(current_na, n_mv, p_mv - n_mv,
+                                           self.target_mv, self.margin)
+        self.redraw()
+
+    def _bar_geometry(self, width: int, height: int) -> tuple[int, int, int, int]:
+        """Colorbar strip inside the right margin, so the plot keeps its width."""
+        top, bottom = 26, height - 48
+        return width - 16, top, width - 4, bottom
+
+    def _bar_y(self, current_na: float, left: int, top: int, right: int, bottom: int) -> float:
+        span = self.CURRENT_MAX_NA - self.CURRENT_MIN_NA
+        fraction = (max(self.CURRENT_MIN_NA, min(self.CURRENT_MAX_NA, current_na))
+                    - self.CURRENT_MIN_NA) / span
+        return bottom - fraction * (bottom - top)
+
+    def _draw_colorbar(self) -> None:
+        width, height = self.winfo_width(), self.winfo_height()
+        left, top, right, bottom = self._bar_geometry(width, height)
+        if right - left < 4 or bottom - top < 4:
+            return
+        span = self.CURRENT_MAX_NA - self.CURRENT_MIN_NA
+        for y in range(top, bottom, 2):
+            current = self.CURRENT_MAX_NA - span * (y - top) / (bottom - top)
+            fraction = bar_color_fraction(current, self.CURRENT_MIN_NA,
+                                          self.CURRENT_MAX_NA,
+                                          self.band[0] if self.band else
+                                          (self.CURRENT_MIN_NA + self.CURRENT_MAX_NA) / 2)
+            self.create_rectangle(left, y, right, min(y + 2, bottom), outline="", fill=scale_color(fraction))
+        self.create_rectangle(left, top, right, bottom, outline=UI_BORDER)
+        # End-of-scale labels: full device current range, in nA.
+        self.create_text(left - 2, top + 4, text="10k", fill="#8fa3b0", anchor="e",
+                         font=("TkDefaultFont", 7))
+        self.create_text(left - 2, bottom - 2, text="40", fill="#8fa3b0", anchor="e",
+                         font=("TkDefaultFont", 7))
+        if self.band is None or self.current_na is None:
+            return
+        i_target, i_low, i_high = self.band
+        # Acceptable-current band edges; clamped so a band beyond the device
+        # range still shows its edge at the end of the scale.
+        for current in (i_low, i_high):
+            y = min(max(self._bar_y(current, left, top, right, bottom), top), bottom)
+            self.create_line(left - 1, y, right + 1, y, fill="#ffffff", width=3)
+            self.create_line(left - 1, y, right + 1, y, fill="#000000", width=1)
+        # Marker for the injected current: black circle inside the band,
+        # triangle up (below) / down (above) when the current must change.
+        y = min(max(self._bar_y(self.current_na, left, top, right, bottom), top), bottom)
+        center = (left + right) / 2
+        shape = band_marker_shape(self.current_na, i_low, i_high)
+        if shape == "circle":
+            self.create_oval(center - 4, y - 4, center + 4, y + 4, fill="#000000", outline="#000000")
+        elif shape == "up":
+            self.create_polygon(center, y - 6, center - 5, y + 4, center + 5, y + 4, fill="#000000", outline="#000000")
+        else:
+            self.create_polygon(center, y + 6, center - 5, y - 4, center + 5, y - 4, fill="#000000", outline="#000000")
+
     def redraw(self) -> None:
         self.delete("all")
         if not self.curve:
+            self._draw_colorbar()
             self.create_text(15, 20, text="Transfer curve unavailable", fill="#d8e2e9", anchor="w")
             return
         width, height = self.winfo_width(), self.winfo_height()
@@ -714,6 +875,14 @@ class TransferPlot(tk.Canvas):
             self.create_text(x + 10 if right_side else x - 10, y - 11 if label == "P" else y + 12,
                              text=caption, fill=color, anchor="w" if right_side else "e",
                              font=("TkDefaultFont", 8 if compact else 9, "bold"))
+        # Target N operating point: dashed vertical line where the N marker
+        # should sit. Moves immediately when the Target Vop spinbox changes.
+        if x_min <= self.target_mv <= x_max:
+            tx = xy(self.target_mv, 0)[0]
+            self.create_line(tx, top, tx, top + plot_h, fill="#e8eef2", width=1, dash=(4, 3))
+            self.create_text(tx + 4, top + 8, text="target", fill="#e8eef2", anchor="w",
+                             font=("TkDefaultFont", 7))
+        self._draw_colorbar()
 
 
 class TradeoffPlot(tk.Canvas):
@@ -735,12 +904,7 @@ class TradeoffPlot(tk.Canvas):
 
     @staticmethod
     def _color(fraction: float) -> str:
-        stops = ((28, 67, 102), (51, 176, 167), (244, 213, 108), (228, 100, 77))
-        scaled = max(0.0, min(1.0, fraction)) * (len(stops) - 1)
-        index = min(int(scaled), len(stops) - 2)
-        blend = scaled - index
-        rgb = [round(stops[index][channel] * (1 - blend) + stops[index + 1][channel] * blend) for channel in range(3)]
-        return "#" + "".join(f"{part:02x}" for part in rgb)
+        return scale_color(fraction)
 
     def set_operating(self, g_us: float | None, p_mv: float, n_mv: float, current_ua: float, sample_hz: float, supply_hz=None) -> None:
         supply_rate = supply_hz if supply_hz is not None and abs(supply_hz-sample_hz) > 1e-9 else None
@@ -967,6 +1131,7 @@ class VCOGui:
         self.prefix_p_hz_count: list[int] = [0]
         self.prefix_n_hz_count: list[int] = [0]
         self.first_sample_clock: float | None = None
+        self.batch_markers: list[float] = []  # arrival time of each batch info packet
         self.history_start_clock = 0.0
         self.view_start = 0.0
         self.follow_latest = True
@@ -1034,7 +1199,7 @@ class VCOGui:
 
     def _initialize_configuration(self):
         names = ("project", "mcu_freq", "port", "baud", "sampling_index", "current_code", "differential_mode",
-                 "supply_follow", "supply_index", "use_dlc", "dlc_width", "dlc_time_bits", "dlc_hysteresis", "dlc_buffer_events", "compare_dlc", "dlc_interpolation", "memory_color",
+                 "supply_follow", "supply_index", "use_dlc", "dlc_width", "dlc_time_bits", "dlc_hysteresis", "dlc_buffer_events", "iot_report_samples", "compare_dlc", "dlc_interpolation", "memory_color",
                  "filter_window", "rate_window", "algorithm", "smoothing", "peak_prominence", "motion_enabled",
                  "motion_window", "motion_threshold_mv", "motion_correlation", "voltage_offset_mv")
         self.configuration_variables = {name: getattr(self, name) for name in names}
@@ -1237,25 +1402,17 @@ class VCOGui:
             self._apply_configuration(recording_configuration)
             if "dlc_buffer_events" in recording_configuration:
                 self.applied_dlc_buffer_events = int(recording_configuration["dlc_buffer_events"])
-        self.applied_dlc_hysteresis = bool((recording_configuration or {}).get("dlc_hysteresis", False))
         for line in reversed(recording_uart):
             fields = line.split(",")
-            if fields[0] == "B" and len(fields) in (10, 11, 12, 13, 14, 15):
+            if fields[0] == "B" and len(fields) == 14:
                 try:
-                    hysteresis = int(fields[14]) if len(fields) == 15 else 0
-                    if hysteresis not in (0, 1):
-                        continue
-                    if len(fields) >= 14:
-                        capacity = int(fields[13])
-                        if not 1 <= capacity <= 1024:
-                            continue
-                        self.applied_dlc_buffer_events = capacity
+                    capacity = int(fields[13])
                 except ValueError:
                     continue
-                self.applied_dlc_hysteresis = bool(hysteresis)
-                break
+                if 1 <= capacity <= 1024:
+                    self.applied_dlc_buffer_events = capacity
+                    break
         self.loaded_recording = Path(filename)
-        self.dlc_hysteresis.set(self.applied_dlc_hysteresis)
         self.uart_lines = recording_uart
         self._replace_uart_output(recording_uart)
         self.__dict__.update(vars(data))
@@ -1318,13 +1475,25 @@ class VCOGui:
         controls = side.body if isinstance(side, ScrollPane) else side
         controls.columnconfigure(0, weight=1)
         self.tooltips: list[Tooltip] = []
+        # Collapsible frames by title, so whole sections can be hidden for
+        # applications that do not use them (see _apply_control_groups).
+        self.section_frames: dict[str, ttk.Frame] = {}
+        # Open/closed states saved by the previous session (sections.json).
+        section_state = load_section_state()
 
         def tip(widget, text):
             self.tooltips.append(Tooltip(widget, text))
             return widget
 
+        def section_toggled(frame, title):
+            frame.toggle()
+            section_state[title] = frame.opened
+            save_section_state(section_state)
+
         def section(title, row, opened=True):
-            frame = Collapsible(controls, title, opened=opened)
+            frame = Collapsible(controls, title, opened=section_state.get(title, opened))
+            self.section_frames[title] = frame
+            frame.button.configure(command=lambda frame=frame, title=title: section_toggled(frame, title))
             # Indented like the other panels' nested sections (common.widgets).
             frame.grid(row=row, column=0, sticky="ew", padx=(SUBMENU_INDENT, 0), pady=(0, 8))
             frame.body.columnconfigure(0, weight=1, uniform="fields")
@@ -1341,13 +1510,16 @@ class VCOGui:
         serial_section = section("SERIAL COMMUNICATION", 6)
         self.run_configuration_roots = (control_section, parameter_section, dlc_section, serial_section)
 
-        projects = sorted(path.parent.relative_to(APPLICATIONS).as_posix() for path in APPLICATIONS.rglob("main.c"))
-        self.project = tk.StringVar(value="gsr/demo" if "gsr/demo" in projects else (projects[0] if projects else ""))
+        # Only the GUI-driven GSR firmware applications appear here; other
+        # applications (tests, calibration) are driven from their own panels.
+        projects = sorted(path.parent.relative_to(APPLICATIONS).as_posix() for path in APPLICATIONS.rglob("main.c")
+                          if path.relative_to(APPLICATIONS).parts[0] == "gui")
+        self.project = tk.StringVar(value="gui/demo" if "gui/demo" in projects else (projects[0] if projects else ""))
         self.mcu_freq = tk.StringVar(value=str(self.configured_freq))
         ttk.Label(control_section, text="Application").grid(row=0, column=1, sticky="w", padx=(8, 0))
         ttk.Label(control_section, text="MCU frequency (Hz)").grid(row=0, column=0, sticky="w")
         project_box = tip(ttk.Combobox(control_section, textvariable=self.project, values=projects, state="readonly", width=16),
-                          "Selects the firmware application to compile. The GSR demo exposes the live acquisition, dLC, current, and sampling controls used by this interface.")
+                          "Selects the firmware application to compile. Each application declares the controls it uses in a gui.json file next to its sources; irrelevant sections are hidden automatically.")
         project_box.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(3, 8))
         mcu_entry = tip(ttk.Entry(control_section, textvariable=self.mcu_freq, width=16),
                         "Configures the board PLL and the next firmware build. It also sets UART baud and timer conversion. If OpenOCD cannot halt the MCU after a clock change, restore a known-working clock, reset hardware, and rebuild.")
@@ -1376,7 +1548,8 @@ class VCOGui:
         self.reset_button = ttk.Button(recording_buttons, text="RESET", command=self.reset_history)
         self.reset_button.grid(row=0, column=1, sticky="ew")
         tip(self.reset_button, "Clears the current plots, analysis, UART view, and in-memory history. Any recording already written to disk is kept.")
-        ttk.Label(parameter_section, text="N signal sampling · 0.1–10,000 Hz").grid(row=0, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        sampling_title = ttk.Label(parameter_section, text="N signal sampling · 0.1–10,000 Hz")
+        sampling_title.grid(row=0, column=0, columnspan=2, sticky="w", pady=(10, 0))
         initial_rate_index = min(range(len(SAMPLING_RATES_HZ)), key=lambda index: abs(math.log(SAMPLING_RATES_HZ[index] / self.applied_sampling_hz)))
         self.sampling_index = tk.IntVar(value=initial_rate_index)
         self.sampling_selection = tk.StringVar(value="")
@@ -1387,9 +1560,12 @@ class VCOGui:
         self.sampling_scale.bind("<ButtonRelease-1>", self._sampling_slider_released)
         self.sampling_scale.bind("<KeyRelease>", self._sampling_slider_released)
         self._sampling_slider_changed(str(initial_rate_index))
-        ttk.Label(parameter_section, textvariable=self.sampling_selection).grid(row=2, column=0, columnspan=2, sticky="w")
-        ttk.Label(parameter_section, textvariable=self.sampling_status, wraplength=450, font=("TkDefaultFont", 8)).grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 6))
-        ttk.Label(parameter_section, text="Injected current · 40 nA steps").grid(row=4, column=0, columnspan=2, sticky="w")
+        sampling_selection_label = ttk.Label(parameter_section, textvariable=self.sampling_selection)
+        sampling_selection_label.grid(row=2, column=0, columnspan=2, sticky="w")
+        sampling_status_label = ttk.Label(parameter_section, textvariable=self.sampling_status, wraplength=450, font=("TkDefaultFont", 8))
+        sampling_status_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        current_title = ttk.Label(parameter_section, text="Injected current · 40 nA steps")
+        current_title.grid(row=4, column=0, columnspan=2, sticky="w")
         initial_code = max(1, min(IDAC_MAX_CODE, round(self.applied_current_ua * 1000 / IDAC_STEP_NA)))
         self.current_code = tk.IntVar(value=initial_code)
         self.current_selection = tk.StringVar(value="")
@@ -1400,14 +1576,17 @@ class VCOGui:
         self.current_scale.bind("<ButtonRelease-1>", self._slider_released)
         self.current_scale.bind("<KeyRelease>", self._slider_released)
         self._current_slider_changed(str(initial_code))
-        ttk.Label(parameter_section, textvariable=self.current_selection).grid(row=6, column=0, columnspan=2, sticky="w")
-        ttk.Label(parameter_section, textvariable=self.current_status, wraplength=450, font=("TkDefaultFont", 8)).grid(row=7, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        current_selection_label = ttk.Label(parameter_section, textvariable=self.current_selection)
+        current_selection_label.grid(row=6, column=0, columnspan=2, sticky="w")
+        current_status_label = ttk.Label(parameter_section, textvariable=self.current_status, wraplength=450, font=("TkDefaultFont", 8))
+        current_status_label.grid(row=7, column=0, columnspan=2, sticky="w", pady=(0, 8))
         self.use_dlc = tk.BooleanVar(value=bool(read_define("GSR_DLC_ENABLED")))
         acquisition_options = ttk.Frame(parameter_section)
         acquisition_options.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(3, 4))
         acquisition_options.columnconfigure(1, weight=1)
         self.differential_mode = tk.StringVar(value=DIFFERENTIAL_MODES[self.applied_mode])
-        ttk.Label(acquisition_options, text="Difference mode").grid(row=0, column=0, sticky="w")
+        mode_label = ttk.Label(acquisition_options, text="Difference mode")
+        mode_label.grid(row=0, column=0, sticky="w")
         mode_box = ttk.Combobox(acquisition_options, textvariable=self.differential_mode, values=DIFFERENTIAL_MODES, state="readonly", width=19)
         mode_box.grid(row=0, column=1, sticky="ew", padx=8)
         tip(mode_box, "Chooses where the P−N voltage difference is calculated: dedicated hardware, chip software, or from both raw channels in the GUI.")
@@ -1558,6 +1737,35 @@ class VCOGui:
         ttk.Label(artifact_section, text="Offset defaults to zero; set only from a known-load calibration.", wraplength=515, font=("TkDefaultFont", 8)).grid(row=5, column=0, columnspan=2, sticky="w", pady=(3, 5))
         for variable in (self.motion_enabled, self.motion_window, self.motion_threshold_mv, self.motion_correlation, self.voltage_offset_mv):
             variable.trace_add("write", self._screening_changed)
+
+        # Control groups an application can declare (or omit) in an optional
+        # gui.json next to its sources; see _apply_control_groups. The CONTROL
+        # section and the FILES/STATUS sections below are common to all apps.
+        batch_options = ttk.Frame(parameter_section)
+        batch_options.grid(row=9, column=0, columnspan=2, sticky="ew")
+        self.iot_report_samples = tk.StringVar(value=str(read_define("IOT_REPORT_SAMPLES", IOT_SOURCE)))
+        batch_limit = read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4)
+        ttk.Label(batch_options, text=f"Batch buffer (samples, 1–{batch_limit})").grid(row=0, column=0, sticky="w")
+        ttk.Spinbox(batch_options, from_=1, to=batch_limit, textvariable=self.iot_report_samples,
+                    width=10).grid(row=0, column=1, padx=8)
+        ttk.Button(batch_options, text="Apply batch size", command=self.apply_batch_size).grid(row=0, column=2)
+        ttk.Label(batch_options, text="Per 32-bit DMA half, converted to 16-bit conductance. Live changes take effect after the current transfer.").grid(row=1, column=0, columnspan=3)
+        self.control_groups = {
+            "batch_buffer": (batch_options,),
+            "sampling": (sampling_title, self.sampling_scale, sampling_selection_label, sampling_status_label),
+            "current": (current_title, self.current_scale, current_selection_label, current_status_label),
+            "difference_mode": (mode_label, mode_box),
+            "supply": (self.supply_options,),
+            "dlc": (self.section_frames["DLC MODE"],),
+            "visualization": (self.section_frames["VISUALIZATION"],),
+            # Standalone only: embedded decomposition lives in the workspace.
+            "decomposition": () if self.embedded else (self.section_frames["DECOMPOSITION"],),
+            "artifacts": (self.section_frames["ARTIFACT REJECTION"],),
+            "serial": (self.section_frames["SERIAL COMMUNICATION"],),
+        }
+        self.project.trace_add("write", lambda *_args: self._apply_control_groups())
+        self._apply_control_groups()
+
         files = ttk.Frame(controls) if self.embedded else section("FILES", 7, opened=False)
         files.columnconfigure((0, 1), weight=1)
         save_csv_button = tip(ttk.Button(files, text="Save CSV…", command=self.save_csv),
@@ -1578,30 +1786,53 @@ class VCOGui:
                   style="PlotTitle.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
         self.transfer_plot = TransferPlot(status, self.transfer_curve, height=190)
         self.transfer_plot.grid(row=1, column=0, sticky="ew")
-        ttk.Label(status, text="Solid: averaged P/N · ring: nominal curve",
-                  style="WorkspaceMuted.TLabel").grid(row=2, column=0, sticky="w", pady=(4, 7))
+        target_frame = ttk.Frame(status, style="Workspace.TFrame")
+        target_frame.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        ttk.Label(target_frame, text="Target Vop (mV)", style="WorkspaceMuted.TLabel").grid(row=0, column=0, sticky="w")
+        self.target_vop_mv = tk.StringVar(value="600")
+        target_spin = ttk.Spinbox(target_frame, from_=100, to=1000, increment=10, width=6,
+                                  textvariable=self.target_vop_mv, command=self._apply_operating_target)
+        target_spin.grid(row=0, column=1, sticky="w", padx=(4, 12))
+        ttk.Label(target_frame, text="Margin (%)", style="WorkspaceMuted.TLabel").grid(row=0, column=2, sticky="e")
+        self.op_margin_pct = tk.StringVar(value="10")
+        margin_spin = ttk.Spinbox(target_frame, from_=1, to=100, increment=1, width=4,
+                                  textvariable=self.op_margin_pct, command=self._apply_operating_target)
+        margin_spin.grid(row=0, column=3, sticky="e", padx=(4, 0))
+        # Spinbox command fires only on the arrow buttons; Enter and focus-out
+        # also apply typed values.
+        for spin in (target_spin, margin_spin):
+            spin.bind("<Return>", lambda _event: self._apply_operating_target())
+            spin.bind("<FocusOut>", lambda _event: self._apply_operating_target())
+        self.ideal_current_text = tk.StringVar(value="Ideal current · waiting for device")
+        ttk.Label(target_frame, textvariable=self.ideal_current_text,
+                  style="WorkspaceMuted.TLabel").grid(row=0, column=4, sticky="w", padx=(10, 0))
+        self.iot_operating_text = tk.StringVar(value="Device VCO operating point · waiting for device")
+        ttk.Label(status, textvariable=self.iot_operating_text,
+                  style="WorkspaceMuted.TLabel").grid(row=3, column=0, sticky="w", pady=(2, 0))
+        ttk.Label(status, text="Solid: averaged P/N · ring: nominal curve · bar: device current vs acceptable band",
+                  style="WorkspaceMuted.TLabel").grid(row=4, column=0, sticky="w", pady=(4, 7))
         ttk.Label(status, text="Estimated resolution · bits",
-                  style="PlotTitle.TLabel").grid(row=3, column=0, sticky="w", pady=(2, 5))
+                  style="PlotTitle.TLabel").grid(row=5, column=0, sticky="w", pady=(2, 5))
         self.resolution_plot = TradeoffPlot(status, self.tradeoff_model, "resolution", height=190)
-        self.resolution_plot.grid(row=4, column=0, sticky="ew")
+        self.resolution_plot.grid(row=6, column=0, sticky="ew")
         ttk.Label(status, text="Estimated sensing power · µW",
-                  style="PlotTitle.TLabel").grid(row=5, column=0, sticky="w", pady=(6, 5))
+                  style="PlotTitle.TLabel").grid(row=7, column=0, sticky="w", pady=(6, 5))
         self.power_plot = TradeoffPlot(status, self.tradeoff_model, "power", height=190)
-        self.power_plot.grid(row=6, column=0, sticky="ew")
+        self.power_plot.grid(row=8, column=0, sticky="ew")
         self.resolution_plot.set_operating(None, 0.0, 0.0, self.applied_current_ua, self.applied_sampling_hz)
         self.rate_estimate_text = tk.StringVar(value="Average stored rate: waiting for 2 events")
         rate_label = ttk.Label(status, textvariable=self.rate_estimate_text,
                                style="WorkspaceMuted.TLabel", width=1)
-        rate_label.grid(row=7, column=0, sticky="ew", pady=(8, 0))
+        rate_label.grid(row=9, column=0, sticky="ew", pady=(8, 0))
         self.capacity_legend = tk.StringVar(value="Red: fixed rate · green: dLC")
         capacity_legend_label = ttk.Label(status, textvariable=self.capacity_legend,
                                           style="WorkspaceMuted.TLabel", width=1)
-        capacity_legend_label.grid(row=8, column=0, sticky="ew", pady=(2, 3))
+        capacity_legend_label.grid(row=10, column=0, sticky="ew", pady=(2, 3))
         for label in (rate_label, capacity_legend_label):
             label.bind("<Configure>", lambda event: event.widget.configure(wraplength=max(1, event.width - 4)))
         self.capacity_bar = tk.Canvas(status, height=16, background=UI_PLOT,
                                       highlightthickness=1, highlightbackground=UI_BORDER)
-        self.capacity_bar.grid(row=9, column=0, sticky="ew")
+        self.capacity_bar.grid(row=11, column=0, sticky="ew")
         self.capacity_bar.bind("<Configure>", lambda _event: self._draw_capacity_bar())
         self._draw_capacity_bar()
 
@@ -1933,6 +2164,7 @@ class VCOGui:
         self.last_current_mismatch = None
         self.current_settle_until = -math.inf
         self.times = []
+        self.batch_markers = []
         self.prefix_p = [0]
         self.prefix_n = [0]
         self.prefix_current = [0.0]
@@ -2067,8 +2299,18 @@ class VCOGui:
         data.count = len(self.times)
         data.interpolation_mode = self.dlc_interpolation.get() if hasattr(self, "dlc_interpolation") else "ZOH"
         data.show_raw_comparison = bool(self.compare_dlc.get()) if hasattr(self, "compare_dlc") else False
+        # The optional "batch marker" signal row overlays one event line per
+        # gui/iot batch; hidden rows request nothing and get no markers.
+        markers = tuple(self.batch_markers) if "batch_marker" in set(requested) else ()
+
+        def get_markers(low, high):
+            first = bisect.bisect_left(markers, low)
+            last = bisect.bisect_right(markers, high)
+            return [(time, "batch", "blue") for time in markers[first:last]]
+
         return SimpleNamespace(get_series=partial(VCOGui.get_series, data),
                                invalid_spans=partial(VCOGui.invalid_spans, data),
+                               get_markers=get_markers,
                                signals=lambda: VCOGui.signals(None),
                                revision=(data.count, self.analysis_generation, self.filter_size, self.offset_uv,
                                          data.interpolation_mode, data.show_raw_comparison),
@@ -2160,6 +2402,9 @@ class VCOGui:
             "p_mv": {"label": "VCO P voltage", "unit": "mV"},
             "n_mv": {"label": "VCO N voltage", "unit": "mV"},
             "conductance_uS": {"label": "Tissue conductance", "unit": "µS", "primary": True},
+            # gui/iot batches announce themselves with a metadata packet; the
+            # arrival time is offered as an optional event-marker overlay.
+            "batch_marker": {"label": "Batch marker", "unit": "", "kind": "markers", "group": "batch"},
         }
 
     def _visible_seconds(self) -> float:
@@ -2190,6 +2435,36 @@ class VCOGui:
                           self.view_start, self.filter_size, visible_seconds, self.cursor_time,
                           self.prefix_delta, missing_intervals)
         self._draw_timeline()
+
+    def _apply_operating_target(self) -> None:
+        """Push the Target Vop / margin spinboxes into the transfer plot."""
+        try:
+            target = float(self.target_vop_mv.get())
+            margin = float(self.op_margin_pct.get()) / 100.0
+        except (TypeError, ValueError):
+            return
+        if target <= 0 or not 0.0 < margin < 1.0:
+            return
+        self.transfer_plot.set_target(target, margin)
+        # Re-derive the band from the last device report with the new target.
+        point = getattr(self, "iot_operating_point", None)
+        if point is not None:
+            self.transfer_plot.set_device_point(point[0], point[1],
+                                                self.transfer_plot.current_na or 0.0)
+        self._update_ideal_current_text()
+
+    def _update_ideal_current_text(self) -> None:
+        """Readout next to the target/margin spinboxes: the current the band
+        model predicts will place V_n at the target, in iDAC codes."""
+        text = getattr(self, "ideal_current_text", None)
+        if text is None:
+            return
+        band = getattr(self.transfer_plot, "band", None)
+        if band is None:
+            text.set("Ideal current · waiting for device")
+            return
+        code = max(1, min(IDAC_MAX_CODE, round(band[0] / IDAC_STEP_NA)))
+        text.set(f"Ideal current: code {code} ({band[0]:.0f} nA)")
 
     def _update_operating_point(self) -> None:
         if not self.samples:
@@ -2280,7 +2555,7 @@ class VCOGui:
             self.diff_plot.redraw()
         if apply and not self.configuration_loading and self.loaded_recording is None:
             try:
-                if self.project.get() == "gsr/demo":
+                if self.project.get() == "gui/demo":
                     write_defines({"GSR_DLC_COMPARE_RAW": int(self.compare_dlc.get())}, DEMO_SOURCE)
                 self._send_dlc_comparison()
             except (OSError, ValueError) as error:
@@ -2313,7 +2588,7 @@ class VCOGui:
             return
         try:
             enabled, log_width, time_bits, hysteresis = self._requested_dlc_config()
-            if self.project.get() == "gsr/demo":
+            if self.project.get() == "gui/demo":
                 write_defines({"GSR_DLC_ENABLED": int(enabled), "GSR_DLC_LOG_WIDTH": log_width,
                                "GSR_DLC_TIME_BITS": time_bits, "GSR_DLC_HYSTERESIS": int(hysteresis)}, DEMO_SOURCE)
         except (OSError, ValueError) as error:
@@ -2409,7 +2684,7 @@ class VCOGui:
         elapsed = self._elapsed(now)
         if self.recording_state == "running" and self.last_data_clock is not None:
             # Time-only dLC heartbeats are data, even when there is no crossing.
-            tolerance = max(3.0, 2.5/max(0.1, self.applied_sampling_hz))
+            tolerance = max(3.0, 2.5 * getattr(self, "applied_report_samples", 1) / max(0.1, self.applied_sampling_hz))
             if now-self.last_data_clock > tolerance and self.history.status == "recording":
                 self.history.change(self._elapsed(self.last_data_clock)+tolerance, "missing")
                 self.segment_id += 1
@@ -2495,11 +2770,95 @@ class VCOGui:
         return True
 
     def _handle_acquisition_line(self, line, received_at):
-        if not line.startswith(("A,", "R,")): return False
+        if not line.startswith(("A,", "R,", "C,", "S,")): return False
         if self.recording_state != "running": return True
         try:
             fields = line.split(",")
+            if fields[0] == "C":
+                # gui/iot batch metadata: mode, current code, fs in Hz, samples
+                # per batch, optionally followed by the coarse-counter
+                # diagnostics (P/N raw deltas and derived P/N frequencies).
+                if len(fields) not in (5, 9):
+                    raise ValueError("Bad batch metadata")
+                mode, current_code, fs_hz, report_samples = map(int, fields[1:5])
+                if mode not in range(3) or not 0 <= current_code <= 255 or fs_hz <= 0 or report_samples <= 0:
+                    raise ValueError("Invalid batch metadata")
+                self.applied_mode, self.applied_dlc = mode, False
+                self.applied_report_samples = report_samples
+                self.applied_sampling_hz = self.applied_supply_hz = float(fs_hz)
+                self.applied_current_ua = current_code * IDAC_STEP_NA / 1000
+                self._stream_current_status(current_code * IDAC_STEP_NA, current_code)
+                note = ""
+                if len(fields) == 9:
+                    p_cycles, n_cycles, p_hz, n_hz = map(int, fields[5:9])
+                    self.iot_diag = (p_cycles, n_cycles, p_hz, n_hz)
+                    note = f" · p {p_hz} Hz (Δ {p_cycles} cyc) · n {n_hz} Hz (Δ {n_cycles} cyc)"
+                    curve = getattr(self, "transfer_curve", None)
+                    if curve:
+                        # P reference for the batch samples that follow: the
+                        # double-tap p_hz measured just before this batch. The
+                        # N operating point is derived from the batch conductance
+                        # when the S packet arrives (V_n = V_p − I/g); the chained
+                        # n_hz above is diagnostic only and is not used for the
+                        # operating point or the current band.
+                        self.iot_p_uv = nominal_voltage_uv(curve, p_hz)
+                self._log(f"Device: batch · mode {mode} · {fs_hz} Hz · {report_samples} samples/batch · current code {current_code}" + note)
+                return True
+            if fields[0] == "S":
+                # gui/iot conductance batch in nS, one value per acquired sample.
+                values = [int(value) for value in fields[1:]]
+                if not values or any(value < 0 for value in values):
+                    raise ValueError("Bad conductance batch")
+                rate = max(1.0, self.applied_sampling_hz)
+                if self.first_sample_clock is None:
+                    # Anchor the clock at the start of this first reporting window.
+                    self.first_sample_clock = received_at - len(values) / rate
+                # UART arrival includes transmission/host scheduling jitter.
+                # DMA samples are periodic: continue the sample clock, not the arrival clock.
+                previous = getattr(self, "samples", ())
+                end = previous[-1].time_s + len(values) / rate if previous else len(values) / rate
+                self.batch_markers.append(end)  # one marker per completed batch
+                current_nA = int(round(self.applied_current_ua * 1000))
+                # P operating point of this batch: the double-tap p_hz from the
+                # preceding C packet, in µV. Zero until the first C arrives
+                # (markers stay at the origin for at most one batch).
+                p_uv = int(getattr(self, "iot_p_uv", 0) or 0)
+                for index, conductance_ns in enumerate(values):
+                    # Samples span the reporting window that just ended; the
+                    # device already converted to conductance, so store the
+                    # implied voltage drop for the shared plotting maths.
+                    elapsed = max(0.0, end - (len(values) - 1 - index) / rate)
+                    delta_uv = current_nA / 1000 * 1e9 / conductance_ns if conductance_ns else 0.0
+                    # N operating point from ohm's law: V_n = V_p − I/g (µV).
+                    # Clamped at 0: a drop beyond V_p means the P reference is
+                    # not yet known or out of the curve range.
+                    n_uv = max(0, p_uv - int(round(delta_uv))) if p_uv else 0
+                    self._record_sample(p_uv, n_uv, None, None, received_at, current_nA,
+                                        source="batch", stored_bytes=0, elapsed_s=elapsed,
+                                        measured_delta_uv=delta_uv, differential_mode=0, supply_hz=rate)
+                # Operating point for the STATUS text and the colorbar band:
+                # P from the double-tap p_hz (C packet), N from ohm's law on
+                # this batch's own conductance — the same N the transfer-plot
+                # markers show, so the band always agrees with the marker.
+                samples = getattr(self, "samples", ())
+                if p_uv and samples:
+                    drop_mv = samples[-1].delta_uv / 1000.0
+                    if drop_mv > 0:
+                        p_mv = p_uv / 1000.0
+                        n_mv = p_mv - drop_mv
+                        self.iot_operating_point = (p_mv, n_mv)
+                        text = getattr(self, "iot_operating_text", None)
+                        if text is not None:
+                            text.set(f"Device VCO operating point: P {p_mv:.0f} mV · N {n_mv:.0f} mV")
+                        plot = getattr(self, "transfer_plot", None)
+                        if plot is not None:
+                            plot.set_device_point(p_mv, n_mv, current_nA)
+                    update_ideal = getattr(self, "_update_ideal_current_text", None)
+                    if update_ideal is not None:
+                        update_ideal()
+                return True
             if fields[0] == "A":
+                self.applied_report_samples = 1
                 if len(fields) == 9:
                     mode, clock, rate, supply, current, current_code, cycle, dlc = map(int, fields[1:])
                 elif len(fields) == 8:
@@ -2714,11 +3073,16 @@ class VCOGui:
         if self.times:
             elapsed = max(elapsed, self.times[-1])
         current_ua = current_nA / 1000 if current_nA is not None else self.applied_current_ua
-        if self.samples and self.samples[-1].current_ua != current_ua:
+        # gui/iot batches need no GUI-side settling window: the firmware applies
+        # current changes only between batches (iDAC programmed and given 10 ms
+        # before the next DMA transfer), so the batch is already settled. The
+        # 1 s window exists for the raw modes, where the change lands mid-stream.
+        if source != "batch" and self.samples and self.samples[-1].current_ua != current_ua:
             self.current_settle_until = elapsed + 1.0
         current_settling = elapsed < self.current_settle_until
-        if self.last_data_clock is not None and clock-self.last_data_clock > max(3.0, 2.5/max(0.1, self.applied_sampling_hz)) and self.history.status == "recording":
-            self.history.change(self._elapsed(self.last_data_clock)+max(3.0, 2.5/max(0.1, self.applied_sampling_hz)), "missing")
+        tolerance = max(3.0, 2.5 * getattr(self, "applied_report_samples", 1) / max(0.1, self.applied_sampling_hz))
+        if self.last_data_clock is not None and clock-self.last_data_clock > tolerance and self.history.status == "recording":
+            self.history.change(self._elapsed(self.last_data_clock)+tolerance, "missing")
         valid = bool(valid and all(hz is None or 24000 <= hz <= 1051710 for hz in (p_hz, n_hz)))
         if self.history.status != "recording" or (self.samples and
                 (self.samples[-1].valid != valid or self.samples[-1].current_ua != current_ua or
@@ -2744,7 +3108,7 @@ class VCOGui:
         self.samples.append(sample)
         self.times.append(elapsed)
         self._append_prefixes(sample)
-        self.firmware_is_demo = True
+        self.firmware_is_demo = source != "batch"
         self._update_capacity()
         if self.cursor_follows_live:
             self.cursor_time = sample.time_s
@@ -3068,7 +3432,8 @@ class VCOGui:
             self._log(self.sampling_status.get())
 
     def _slider_released(self, _event: tk.Event) -> None:
-        if self.project.get() == "gsr/demo" and self.loaded_recording is None:
+        project = self.project.get()
+        if project == "gui/demo" and self.loaded_recording is None:
             try:
                 current_na = self._requested_current_na()
                 if read_define("INJECTED_CURRENT_NA") != current_na:
@@ -3078,6 +3443,12 @@ class VCOGui:
                     self._log(f"Startup current saved: {current_na / 1000:.2f} µA. Build to apply it to the firmware image.")
             except (OSError, ValueError) as error:
                 self._log(f"Could not save the selected startup current: {error}")
+        if project == "gui/iot":
+            # gui/iot takes the current at run time through its JTAG symbol;
+            # Build only saves the startup value (see the Build path).
+            if self.recording_state == "running" and self.loaded_recording is None:
+                self.apply_iot_current()
+            return
         if self.recording_state == "running" and self.firmware_is_demo:
             if self.run_pending:
                 self.startup_current_pending = True
@@ -3085,6 +3456,28 @@ class VCOGui:
                 self._log(self.current_status.get())
             else:
                 self.apply_current()
+
+    def apply_iot_current(self) -> None:
+        """Write the iot injected-current request; the firmware applies it
+        between batches, exactly like the batch-size request."""
+        try:
+            current_na = self._requested_current_na()
+        except ValueError as error:
+            self._log(f"Current change failed: {error}")
+            return
+        if current_na == round(self.applied_current_ua * 1000):
+            self.current_status.set(f"Firmware current: {current_na / 1000:.2f} µA")
+            return
+
+        def worker() -> None:
+            try:
+                write_runtime_word("iot_requested_current_na", current_na)
+                message = f"Requested {current_na / 1000:.2f} µA; awaiting a batch boundary (up to two batches)."
+            except (OSError, ValueError, RuntimeError) as error:
+                message = f"Current update failed: {error}"
+            self.events.put(("output", message))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _requested_current_na(self) -> int:
         code = self.current_code.get()
@@ -3175,6 +3568,28 @@ class VCOGui:
         if request_id == self.supply_request_id and self.pending_supply_millihz is not None:
             self._finish_supply_request("No P sampling confirmation; check Messages.")
 
+    def apply_batch_size(self):
+        try:
+            samples = self._positive_int(self.iot_report_samples.get(), "Batch buffer")
+            limit = read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4)
+            if samples > limit:
+                raise ValueError(f"Batch buffer must be 1–{limit} samples.")
+            if self.project.get() != "gui/iot" or self.recording_state != "running":
+                self._log("Build applies the startup batch size; start gui/iot to change it live.")
+                return
+        except (ValueError, OSError) as error:
+            self._log(str(error))
+            return
+
+        def worker():
+            try:
+                write_runtime_word("iot_requested_samples", samples)
+                message = f"Requested {samples} samples per batch; awaiting the DMA boundary (up to two batches)."
+            except (OSError, ValueError, RuntimeError) as error:
+                message = f"Batch size update failed: {error}"
+            self.events.put(("output", message))
+        threading.Thread(target=worker, daemon=True).start()
+
     def apply_supply_rate(self):
         if self.applied_mode == 0 or DIFFERENTIAL_MODES.index(self.differential_mode.get()) != self.applied_mode:
             self._log("Build the selected SW or GUI mode before changing P supply sampling."); return
@@ -3213,7 +3628,7 @@ class VCOGui:
 
     def apply_sampling_rate(self) -> None:
         if self.recording_state != "running" or not self.firmware_is_demo or self.serial_port is None:
-            self._log("Record with gsr/demo and wait for its startup message before applying sample rate.")
+            self._log("Record with gui/demo and wait for its startup message before applying sample rate.")
             return
         if self.run_pending or self.pending_current_na is not None or self.pending_sample_millihz is not None or self.pending_supply_millihz is not None or self.pending_dlc_config is not None:
             self._log("Wait for the runtime setting operation to finish.")
@@ -3251,7 +3666,7 @@ class VCOGui:
 
     def apply_current(self) -> None:
         if self.recording_state != "running" or not self.firmware_is_demo or self.serial_port is None:
-            self._log("Record with gsr/demo and wait for its startup message before applying current.")
+            self._log("Record with gui/demo and wait for its startup message before applying current.")
             return
         if self.run_pending or self.pending_current_na is not None or self.pending_sample_millihz is not None or self.pending_supply_millihz is not None or self.pending_dlc_config is not None:
             self._log("Wait for the runtime setting operation to finish.")
@@ -3354,7 +3769,7 @@ class VCOGui:
             self.board_reset_notice.set("MCU frequency configured. Please reset the hardware before starting a recording.")
             self._log(self.board_reset_notice.get())
             try:
-                for source in (DEMO_SOURCE, TEST_SOURCE):
+                for source in (DEMO_SOURCE, TEST_SOURCE, IOT_SOURCE):
                     write_defines({"SYS_FCLK_HZ": frequency}, source)
                 self._log(f"Board set to {frequency} Hz; rebuild the application to apply its timer setting.")
             except (OSError, ValueError) as error:
@@ -3364,6 +3779,26 @@ class VCOGui:
                 self._open_serial()
 
         self._run_make("board", "board_freq", f"PLL_FREQ={frequency}", on_success=configured)
+
+    def _apply_control_groups(self) -> None:
+        """Show only the control groups the selected application declares.
+
+        Applications report their GUI needs in an optional gui.json next to
+        their sources: {"controls": ["sampling", "current", ...]} (the group
+        names are the keys of self.control_groups). Applications without a
+        declaration keep every control visible, and the CONTROL, FILES and
+        STATUS sections are always shown.
+        """
+        declared = None
+        try:
+            path = APPLICATIONS / self.project.get() / "gui.json"
+            declared = set(json.loads(path.read_text()).get("controls", ()))
+        except (OSError, ValueError):
+            pass  # no (valid) gui.json: every group stays visible
+        for group, widgets in self.control_groups.items():
+            visible = declared is None or group in declared
+            for widget in widgets:
+                (widget.grid if visible else widget.grid_remove)()
 
     def build(self) -> None:
         if self.recording_state != "stopped":
@@ -3377,18 +3812,29 @@ class VCOGui:
             self._log("Select a valid application before building.")
             return
         applied_current = None
-        if project in ("gsr/demo", "test_VCO_counter"):
+        if project in ("gui/demo", "test_VCO_counter", "gui/iot"):
             try:
                 sampling = SAMPLING_RATES_HZ[self.sampling_index.get()]
-                if project == "test_VCO_counter" and sampling < 1:
-                    raise ValueError("Fractional rates require gsr/demo; select at least 1 Hz for test_VCO_counter.")
+                if project != "gui/demo" and sampling < 1:
+                    raise ValueError(f"Fractional rates require gui/demo; select at least 1 Hz for {project}.")
                 hardware_rate = max(1, int(sampling))
                 if hardware_rate > self.configured_freq // 100:
                     raise ValueError("Sampling period must be at least 100 MCU cycles.")
                 if sampling < 1 and self.configured_freq * 1000 // round(sampling * 1000) > 0xFFFFFFFF:
                     raise ValueError("The sub-Hz period exceeds the firmware's 32-bit cycle timer.")
                 changes = {"VCO_FS_HZ": hardware_rate, "SYS_FCLK_HZ": self.configured_freq}
-                if project == "gsr/demo":
+                if project == "gui/iot":
+                    # iot_config.h owns the iot application's defines; only the
+                    # shared acquisition parameters are mirrored from this panel.
+                    changes = {"SYS_FCLK_HZ": self.configured_freq, "IOT_FS_HZ": hardware_rate,
+                               "INJECTED_CURRENT_NA": self._requested_current_na()}
+                    applied_current = changes["INJECTED_CURRENT_NA"] / 1000
+                    batch_samples = self._positive_int(self.iot_report_samples.get(), "Batch buffer")
+                    batch_limit = read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4)
+                    if batch_samples > batch_limit:
+                        raise ValueError(f"Batch buffer must be 1–{batch_limit} samples per half.")
+                    changes["IOT_REPORT_SAMPLES"] = batch_samples
+                if project == "gui/demo":
                     changes["VCO_SAMPLE_RATE_MILLIHZ"] = round(sampling * 1000)
                     changes["INJECTED_CURRENT_NA"] = self._requested_current_na()
                     applied_current = changes["INJECTED_CURRENT_NA"] / 1000
@@ -3410,8 +3856,9 @@ class VCOGui:
                                    GSR_DLC_COMPARE_RAW=int(self.compare_dlc.get()),
                                    GSR_DLC_HYSTERESIS=int(self.dlc_hysteresis.get()),
                                    GSR_DLC_BUFFER_EVENTS=buffer_events, GSR_DIFFERENTIAL_MODE=mode, VCO_SUPPLY_RATE_MILLIHZ=supply)
-                write_defines(changes, DEMO_SOURCE if project == "gsr/demo" else TEST_SOURCE)
-                if project == "gsr/demo" and sampling < 1:
+                write_defines(changes, IOT_SOURCE if project == "gui/iot" else
+                              DEMO_SOURCE if project == "gui/demo" else TEST_SOURCE)
+                if project == "gui/demo" and sampling < 1:
                     self._log(f"Sub-Hz output: VCO refreshes at 1 Hz; UART emits about {sampling:g} samples/s.")
                 if sampling > max(self.configured_freq // 20, 1) / 900:
                     self._log("Selected rate may exceed UART throughput; measurements can be skipped.")
@@ -3420,9 +3867,9 @@ class VCOGui:
                 return
 
         def built() -> None:
-            if project in ("gsr/demo", "test_VCO_counter"):
+            if project in ("gui/demo", "test_VCO_counter", "gui/iot"):
                 self.applied_sampling_hz = sampling
-            if project == "gsr/demo":
+            if project == "gui/demo":
                 self.applied_dlc_buffer_events = buffer_events
             if applied_current is not None:
                 self.applied_current_ua = applied_current
@@ -3577,7 +4024,7 @@ class VCOGui:
         self.dlc_decoder = None
         self.run_pending = True
         self.gdb_opened = False
-        self.startup_current_pending = self.project.get() == "gsr/demo"
+        self.startup_current_pending = self.project.get() == "gui/demo"
         self._run_make("run", "jtag_run", "GUI_MODE=1")
         self._set_recording_state("running")
 
@@ -3904,6 +4351,7 @@ class SerialCapture(VCOGui):
         self.events = panel.events
         self.transfer_curve = panel.transfer_curve
         self.first_sample_clock = panel.first_sample_clock
+        self.batch_markers = []
         self.offset_uv = panel.offset_uv
         self.samples = []
         self.segment_id = 0
@@ -3977,7 +4425,9 @@ class SerialCapture(VCOGui):
         if self.samples:
             elapsed = max(elapsed, self.samples[-1].time_s)
         current = current_nA / 1000 if current_nA is not None else self.applied_current_ua
-        if self.samples and self.samples[-1].current_ua != current:
+        # No GUI-side settling for gui/iot batches: the device settles between
+        # batches (see the live panel's _record_sample).
+        if source != "batch" and self.samples and self.samples[-1].current_ua != current:
             self.current_settle_until = elapsed + 1
         sample = Sample(elapsed, p_uv, n_uv, p_hz, n_hz, current, source, self.segment_id,
                         self.applied_sampling_hz, dlc_byte, stored_bytes)

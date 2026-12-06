@@ -1,0 +1,4 @@
+{
+  "description": "Minimal always-sleeping GSR node: batch acquisition with build-time settings. Hardware P-N mode only, no dLC, no P/N voltage stream.",
+  "controls": ["sampling", "current", "batch_buffer", "visualization", "decomposition", "serial"]
+}

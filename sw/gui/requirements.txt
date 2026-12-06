@@ -7,3 +7,6 @@ pyshimmer>=1.0.0
 matplotlib>=3.7
 scikit-learn>=1.3
 joblib>=1.3
+# Arduino BLE forwarder source (sw/gui/sdk/arduino); bleak 3.x needs Python 3.10.
+bleak>=0.22
+cryptography>=3.4
