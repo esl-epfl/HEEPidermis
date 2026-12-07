@@ -1,0 +1,184 @@
+(footprint "libs:Battery_Varta_V15H_ZF"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "F.Cu")
+	(descr "Varta V15H NiMH button cell (1.2 V, 15 mAh, dia 11.5 x 3.1 mm) with flat Z solder tags (Z-F), cell lies flat on the board, tags trimmed to ~2 mm and soldered to the pads. Tag geometry not published by Varta: pads sized generously, verify with the real cell.")
+	(tags "Varta V15H NiMH button cell rechargeable solder tag Z")
+	(property "Reference" "REF**"
+		(at 0 0 0)
+		(unlocked yes)
+		(layer "F.SilkS")
+		(uuid "3e1ec4c3-dac0-4268-b66b-1998f820d1d8")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Value" "Varta V15H Z-F"
+		(at 0 7 0)
+		(unlocked yes)
+		(layer "F.Fab")
+		(uuid "598ab729-1707-405d-992a-d147f19ddc25")
+		(effects
+			(font
+				(size 0.7 0.7)
+				(thickness 0.1)
+			)
+		)
+	)
+	(property "Datasheet" "https://www.varta-ag.com/"
+		(at 0 0 0)
+		(unlocked yes)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "9a34700d-c2c8-4f26-9267-f7df87282324")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Description" "Single-cell battery"
+		(at 0 0 0)
+		(unlocked yes)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "bd0b54ec-d697-4a04-a718-0f4827d65798")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(attr smd)
+	(duplicate_pad_numbers_are_jumpers no)
+	(fp_arc
+		(start -5.65 -1.7)
+		(mid 0 -5.9)
+		(end 5.65 -1.7)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "9219ebc6-f68d-4589-8295-2085c8a21ce6")
+	)
+	(fp_arc
+		(start 5.65 1.7)
+		(mid 0 5.9)
+		(end -5.65 1.7)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "5bf62675-70c5-4834-b4b8-f0369a165072")
+	)
+	(fp_line
+		(start -7.35 -2.4)
+		(end -6.55 -2.4)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "cd5a4b3f-a591-4049-8be7-f2effe0792b2")
+	)
+	(fp_line
+		(start -6.95 -2.8)
+		(end -6.95 -2)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "3b63d541-09c1-431b-b254-d663ef981050")
+	)
+	(fp_circle
+		(center 0 0)
+		(end 5.75 0)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "84080090-6d56-45b2-a217-91b1f14073fc")
+	)
+	(fp_rect
+		(start -7.95 -1.5)
+		(end -5.45 1.5)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "f795a972-05ae-4cb4-9820-48fd4164632c")
+	)
+	(fp_rect
+		(start 5.45 -1.5)
+		(end 7.95 1.5)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "755527f4-3125-4be8-a81f-b5c9199021f8")
+	)
+	(fp_circle
+		(center 0 0)
+		(end 6 0)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "c65988a8-c541-4ea5-8ded-4d8c2ce79556")
+	)
+	(fp_rect
+		(start -8.2 -1.75)
+		(end 8.2 1.75)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "3e7f7e07-b38a-4f93-80bd-2ca398f093f6")
+	)
+	(fp_text user "${REFERENCE}"
+		(at 0 -2.5 0)
+		(unlocked yes)
+		(layer "F.Fab")
+		(uuid "361e3c14-9608-49b4-bd9d-f7febc2fc94f")
+		(effects
+			(font
+				(size 0.7 0.7)
+				(thickness 0.1)
+			)
+		)
+	)
+	(pad "1" smd roundrect
+		(at -6.95 0)
+		(size 2 3)
+		(layers "F.Cu" "F.Mask")
+		(roundrect_rratio 0.1)
+		(uuid "4b5928ee-8056-4146-91e3-f533a9316963")
+	)
+	(pad "2" smd roundrect
+		(at 6.95 0)
+		(size 2 3)
+		(layers "F.Cu" "F.Mask")
+		(roundrect_rratio 0.1)
+		(uuid "d9020ff1-2cdf-4c58-ade8-ba98530d1c8b")
+	)
+	(embedded_fonts no)
+)

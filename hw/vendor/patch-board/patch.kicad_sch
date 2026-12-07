@@ -15817,7 +15817,7 @@
 				)
 			)
 		)
-		(property "Value" "LED"
+		(property "Value" "LED red 0603 (debug)"
 			(at 119.6975 185.42 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -16043,7 +16043,7 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
 		(dnp no)
@@ -16946,7 +16946,7 @@
 				)
 			)
 		)
-		(property "Value" "LED"
+		(property "Value" "LED red 0603 (debug)"
 			(at 205.4225 21.59 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -17010,7 +17010,7 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
 		(dnp no)
@@ -17919,7 +17919,7 @@
 				(justify left)
 			)
 		)
-		(property "Value" "LED red (VBAT clamp)"
+		(property "Value" "LED red 0603 (VBAT clamp)"
 			(at 228.854 104.394 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -18180,7 +18180,7 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
 		(dnp no)
@@ -18434,7 +18434,7 @@
 				)
 			)
 		)
-		(property "Value" "Conn_Coaxial_Small"
+		(property "Value" "4 mm snap socket"
 			(at 269.24 155.6904 0)
 			(hide yes)
 			(show_name no)
@@ -18661,7 +18661,7 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
 		(dnp no)
@@ -19095,7 +19095,7 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
 		(dnp no)
@@ -19268,7 +19268,7 @@
 				)
 			)
 		)
-		(property "Value" "LED"
+		(property "Value" "LED red 0603 (debug)"
 			(at 119.6975 175.26 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -20019,7 +20019,7 @@
 				)
 			)
 		)
-		(property "Footprint" "DQA0010A"
+		(property "Footprint" "libs:DQA0010A"
 			(at 241.3 149.86 0)
 			(hide yes)
 			(show_name no)
@@ -20892,7 +20892,7 @@
 				)
 			)
 		)
-		(property "Value" "Conn_Coaxial_Small"
+		(property "Value" "4 mm snap socket"
 			(at 44.45 69.0996 0)
 			(hide yes)
 			(show_name no)
@@ -20973,7 +20973,7 @@
 				(justify right)
 			)
 		)
-		(property "Value" "Battery_Cell"
+		(property "Value" "Varta V15H Z-F"
 			(at 179.578 143.764 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -20984,7 +20984,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" "Battery:BatteryHolder_Seiko_MS621F"
+		(property "Footprint" "libs:Battery_Varta_V15H_ZF"
 			(at 184.15 138.684 90)
 			(hide yes)
 			(show_name no)
@@ -21006,7 +21006,29 @@
 				)
 			)
 		)
-		(property "Description" "Single-cell battery"
+		(property "Description" "NiMH button cell 1.2 V 15 mAh, dia 11.5 x 3.1 mm, flat Z solder tags; trim tags to ~2 mm"
+			(at 184.15 137.16 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Manufacturer" "VARTA"
+			(at 184.15 137.16 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "MPN" "V15H Z-F (solder tag Z-form)"
 			(at 184.15 137.16 0)
 			(hide yes)
 			(show_name no)
@@ -21621,7 +21643,7 @@
 				(justify right)
 			)
 		)
-		(property "Value" "Conn_Coaxial_Small"
+		(property "Value" "u.FL Molex 73412-0110"
 			(at 27.94 70.3694 90)
 			(hide yes)
 			(show_name no)
@@ -21702,7 +21724,7 @@
 				)
 			)
 		)
-		(property "Value" "Conn_Coaxial_Small"
+		(property "Value" "4 mm snap socket"
 			(at 265.43 155.6904 0)
 			(hide yes)
 			(show_name no)
@@ -21863,7 +21885,7 @@
 				)
 			)
 		)
-		(property "Value" "D_Schottky"
+		(property "Value" "RB751VM-40"
 			(at 240.9825 85.09 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -21873,7 +21895,7 @@
 				)
 			)
 		)
-		(property "Footprint" "Diode_SMD:D_0603_1608Metric"
+		(property "Footprint" "Diode_SMD:D_SOD-323F"
 			(at 241.3 88.9 0)
 			(hide yes)
 			(show_name no)
@@ -21884,7 +21906,7 @@
 				)
 			)
 		)
-		(property "Datasheet" ""
+		(property "Datasheet" "https://www.rohm.com/products/diodes/schottky-barrier-diodes/ultra-low-vf/rb751vm-40-product"
 			(at 241.3 88.9 0)
 			(hide yes)
 			(show_name no)
@@ -21895,7 +21917,29 @@
 				)
 			)
 		)
-		(property "Description" "Schottky diode"
+		(property "Description" "Schottky diode 30 V 30 mA, Vf 0.37 V @ 1 mA, Ir 0.5 uA, 2 pF, SOD-323FL (alt: BAT54WS)"
+			(at 241.3 88.9 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Manufacturer" "ROHM"
+			(at 241.3 88.9 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "MPN" "RB751VM-40"
 			(at 241.3 88.9 0)
 			(hide yes)
 			(show_name no)
