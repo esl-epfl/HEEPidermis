@@ -1,5 +1,5 @@
 # KiCad local/backup files
-patch-backups/
+*-backups/
 *.kicad_prl
 fp-info-cache
 ~*.lck
