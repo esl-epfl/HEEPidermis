@@ -8,7 +8,7 @@
 #include "iot_config.h"
 
 // Placeholder for classification over the extracted features.
-#if IOT_PROCESSING_LEVEL >= 2
+#if IOT_PROCESSING_LEVEL >= 3
 void iot_classify(void);
 #endif
 

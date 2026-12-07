@@ -4,6 +4,70 @@ This document describes the packets sent by HEEPidermis firmware to the GUI:
 the transmission modes, packet fields, and rules for reconstructing the signal.
 P and N are the two VCO channels; the measured voltage drop is P minus N.
 
+## Authoritative gui/iot contract (revision 2)
+
+This section supersedes older gui/iot descriptions below; demo packets retain
+their layouts. All packets are newline-terminated ASCII decimal fields.
+
+| Processing level | Normal payload | Debug payloads, in order |
+|---|---|---|
+| 0 acquisition | S | S |
+| 1 acquisition + decomposition | D | S, D |
+| 2 acquisition + decomposition + features | F | D, F |
+| 3 distance to inference boundary | Reserved: build rejected | Reserved |
+| 4 inference | Reserved: build rejected | Reserved |
+
+C metadata is emitted per batch in both modes. Settings are announced at
+startup and after an applied change, before payload selection, as
+`X,@1,level,lambda` (level 1) or `X,@1,level,lambda,th1,th2` (level 2).
+Lambda is dimensionless, th1 is in 0.01 standard deviations, th2 in nS;
+all are uint32. Demo `X,cycle_count,buffer_events` has no version marker.
+Demo D has a numeric second field, never `@1`.
+
+```
+S,@1,batch_id,end_ms,fs_hz,current_code,value_count,g0,...
+D,@1,batch_id,end_ms,fs_hz,current_code,value_count,t0,p0,...
+F,@2,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,rate,amplitude,slope]
+```
+
+- S/D layouts are unchanged. S values and D tonic are uint16 nS; D phasic
+  is int32 nS (conductance minus saturated tonic). S value_count equals
+  acquisition samples; D value_count is twice the processed sample count.
+  An invalid/skipped S or D has value_count 0 and no values: it is not an
+  empty successful batch. C supplies its acquisition count.
+- F is explicitly **@2**, replacing unversioned three-value F. sample_count
+  is the acquisition length, not the number of feature values. All header
+  numbers except end_ms are uint32; end_ms is uint64 milliseconds since
+  device timer startup, truncated from capture cycles at DMA completion ISR
+  (interrupt latency applies), never processing/transmission/arrival time.
+- batch_id increments per observed DMA completion, wraps modulo 2^32, resets
+  on boot and continues across settings changes. Missing IDs are gaps, not
+  zero results. Receivers start a new timing segment after restart. Debug
+  pairs carry identical batch_id/end_ms/fs_hz/current_code. Sample i's time
+  is end_ms/1000 - (sample_count-1-i)/fs_hz; inter-device clocks are not synced.
+- fs_hz is integer Hz; current_code is the iDAC setting (40 nA per step).
+- F status: **0 valid**, **1 too short** (<4 samples), **2 over capacity**,
+  **3 invalid processing/input** (including conversion failure), **4 capture
+  overwritten**. Nonzero status requires value_count=0 and no feature values.
+  Status 0 requires value_count=3: uint32 peak rate (mHz), int32 mean phasic
+  peak height (nS), int32 mean tonic slope (0.01 nS/s). A valid no-peak batch
+  has rate/amplitude zero; its slope can still be nonzero.
+- Exactly one F result is emitted for each batch handled at level 2, even
+  when processing is skipped. DMA completions lost before the CPU handles
+  them are represented by ID gaps; firmware cannot reconstruct their data.
+  Invalid acquisitions must not be plotted as valid S/D samples.
+- One-sample reports use a two-word hardware DMA window and retain its last
+  sample (zero disables the window interrupt). Their cadence is at most fs/2;
+  timestamp gaps are intentional. For N >= 2, the terminal count is N-1.
+- Receivers must validate version, exact payload count, status and signed
+  ranges. Unknown versions/statuses are not valid feature results. Legacy
+  unversioned F may be accepted only as legacy data without capture identity.
+
+Feature rate uses N/fs seconds; slope uses (N-1)/fs seconds between endpoints.
+The integer detector uses carried derivative signs, a local mean/std filter,
+and nearest raw minima prominence; it is not a classifier. See the firmware
+README for fixed-point approximation and hardware diagnostic procedures.
+
 ## 1. Transmission modes
 
 ### Raw samples or dLC events
@@ -45,9 +109,10 @@ Each UART packet is **one ASCII line**:
 TYPE,field_1,field_2,...,field_n\n
 ```
 
-- `TYPE` is one letter: `A`, `R`, `B`, `D`, `H`, `X` (demo) or `C`, `S` (gui/iot batches).
-- Fields are comma-separated decimal integers, including a leading minus sign
-  for signed values. The final field of `D` is the exception: hexadecimal bytes.
+- `TYPE` is one letter: `A`, `R`, `B`, `D`, `H`, `X` (demo) or `C`, `S`, `D`, `F`, `X` (gui/iot). IoT D/X carry `@1`; demo D/X have numeric second fields. IoT F carries `@2`.
+- Fields are comma-separated decimal integers or explicit version markers,
+  including a leading minus sign for signed values. The final field of demo
+  `D` is the exception: hexadecimal bytes.
 - `\n` terminates the packet. There is no length prefix or packet checksum.
 - Numbers are text, so there is no multi-byte integer endianness to decode.
 - In a `D` payload, each pair of hex characters represents one event byte,
@@ -68,7 +133,10 @@ are present. Field positions start at 1, immediately after the type letter.
 | `H` | dLC heartbeat/reference update | `cycle_count, P_Hz, N_Hz, current_nA, idac_code` |
 | `X` | dLC buffer-loss notification | `cycle_count, buffer_events` |
 | `C` | Batch metadata (gui/iot) | `mode, current_code, fs_hz, report_samples[, p_cycles, n_cycles, p_hz, n_hz]` |
-| `S` | Conductance batch (gui/iot) | `g0_nS, g1_nS, ..., g(report_samples−1)_nS` |
+| `S` | Conductance batch (gui/iot) | `@1,batch_id,end_ms,fs_hz,current_code,count,g0_nS,...` (legacy value-only lines also accepted) |
+| `D` | Decomposition batch (gui/iot, level 1) | `@1,batch_id,end_ms,fs_hz,current_code,count,t0_nS,p0_nS,...` — interleaved tonic/phasic, count = 2× samples |
+| `F` | Batch features (gui/iot, level 2) | `@2,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,rate,amplitude,slope]` |
+| `X` | Processing settings identifier (gui/iot) | `@1,level,lambda[,th1,th2]` — startup/change announcement |
 
 ## 3. Packet fields
 
@@ -182,15 +250,14 @@ firmware reconfigures and sends a new initialization before decoding resumes.
 
 ### C — Batch metadata (gui/iot)
 
-The minimal `gui/iot` application sends one `C` packet before every data
-batch. The GUI records the arrival of each batch (marked with the `S` packet
-that completes it) and offers these as the optional **Batch marker** signal
-of the heepidermis source. Note: a `C` *packet* starts with `C,`; it is
+The `gui/iot` application sends one `C` packet before every data batch,
+independently of debug selection. S, D or F capture headers identify the batch;
+receivers must not require S for batch markers. A `C` *packet* starts with `C,`; it is
 unrelated to the `C=<0/1>` command the GUI sends *to* the device.
 
 | Position | Entry | Meaning / units |
 |---|---|---|
-| 1 | `mode` | Processing level of the firmware build: `0` acquisition only, `1` + decomposition/features, `2` + classification. |
+| 1 | `mode` | Processing level: `0` acquisition, `1` + decomposition, `2` + features. Levels 3 (distance to inference boundary) and 4 (inference) are reserved. |
 | 2 | `current_code` | iDAC code; current in nA is `code × 40`. |
 | 3 | `fs_hz` | Sampling frequency, integer Hz. |
 | 4 | `report_samples` | Samples per report buffer (one `S` batch). |
@@ -209,14 +276,92 @@ report the chained batch-integrated view for comparison.
 
 One packet per report buffer, carrying the already-converted conductance of
 each acquired sample in nanosiemens (uint16_t, saturated at 65535 nS).
-The GUI advances sample timestamps by 1/fs across consecutive batches rather
-than re-anchoring every batch to UART arrival time. This prevents transmission
-latency from introducing artificial gaps. The `C` packet reports the active
-buffer size, including after a deferred runtime resize.
+Current firmware sends a self-contained timing header:
+
+```text
+S,@1,batch_id,end_ms,fs_hz,current_code,count,g0_nS,...\n
+```
+
+`@1` identifies this format. `batch_id` is a uint32 DMA-completion sequence
+(wraps modulo 2^32, resets on boot, continues across batch-size changes).
+`end_ms` is the 64-bit hardware timer captured by the DMA window interrupt,
+converted to milliseconds since timer startup. It precedes conversion and
+transmission; interrupt latency sets its timing accuracy. `fs_hz`, current
+code (40 nA/step), and count are repeated so losing `C` cannot misinterpret `S`.
+The received sample count must match `count` exactly.
+
+Each GUI source independently anchors its first batch to its own receipt
+time, then uses device capture-time differences and 1/fs sample spacing.
+Missing batches leave gaps; batch-size changes do not compress time. Arduino
+never reads HEEPidermis panel data. Absolute cross-transport alignment still
+has an initial latency offset (BLE buffering is not clock synchronization);
+batch IDs identify matching acquisitions without assuming identical arrival
+times. Firmware restarts start a new plot segment.
+
+Legacy `S,g0,...` is still accepted. Without capture metadata the Arduino
+source uses arrival timing to retain visible gaps, but cannot reconstruct
+exact acquisition times from queued legacy packets.
 
 | Position | Entry | Meaning / units |
 |---|---|---|
-| 1..`report_samples` | `g_nS` | Sample conductance in nS, oldest first. |
+| 1 | `@1` | Timing format marker. |
+| 2 | `batch_id` | DMA completion sequence. |
+| 3 | `end_ms` | Capture end, device milliseconds. |
+| 4..6 | `fs_hz,current_code,count` | Sampling rate, current, batch length. |
+| 7.. | `g_nS` | Sample conductance in nS, oldest first. |
+
+### D — Decomposition batch (gui/iot, processing level 1)
+
+One packet per decomposed batch. In debug transmit mode it follows the `S`
+packet of the same batch; in payload-only mode the `D` header is the only
+timing source. The header is the same `@1` format as `S`, but `count` is the
+number of component values that follow — **twice** the decomposed sample
+count, because tonic and phasic are interleaved (oldest sample first, each
+pair `tonic_nS,phasic_nS`):
+
+```text
+D,@1,batch_id,end_ms,fs_hz,current_code,count,t0_nS,p0_nS,t1_nS,p1_nS,...\n
+```
+
+Tonic is the (I + λ²·D2ᵀD2) smoothness-prior estimate in nS, saturated to the
+same 0–65535 range as `S`; phasic = conductance − tonic is signed decimal
+(e.g. `-42`). Skipped/invalid decomposition has count 0 and no components.
+The GUI stamps each valid pair like an
+`S` sample of the same batch and offers the components as the **Device tonic
+component** / **Device phasic component** signals.
+
+BLE line length: a worst-case D line is approximately 64 + 13·N characters.
+The existing Arduino forwarder limits each line to 2048 bytes, so a 256-sample
+D can be dropped in either normal or debug mode. Debug does not combine lines.
+F is short, even at N=256. Forwarder/parser owners must handle this separately;
+the direct UART serialization is streamed and has no fixed line buffer.
+
+### F — Batch features (gui/iot, processing level 2)
+
+Use the authoritative `F,@2` header/status/count contract above. Exactly one
+result per handled batch, valid or invalid, follows D in debug mode; normal
+mode emits F alone after metadata. Both modes use capture end, never receipt
+time. Only status 0 has the following three payload values:
+
+| Position | Entry | Meaning / units |
+|---|---|---|
+| 1 | `peak_rate_millihz` | Detected phasic peaks per batch, scaled to the batch duration: millihertz. |
+| 2 | `peak_amplitude_ns` | Mean phasic-component height at the detected peaks, in nS (the same definition as `phasic_peak_amplitude_S` in `sw/classification/features/gui_eda_to_features.py`). Signed: it can be negative when the phasic signal sits below zero. |
+| 3 | `slope_cns` | Average tonic slope: mean of the sample-to-sample tonic differences divided by the sampling period, in 0.01 nS/s. Signed. |
+
+### X — Processing settings identifier (gui/iot, processing level ≥ 1)
+
+One-shot packet sent at startup and before the first data packet computed with
+new processing settings after a live (JTAG) parameter change, so the GUI can
+attribute the following values to the right settings. Unrelated to the demo's
+dLC buffer-loss `X` packet. The values mirror the applied configuration:
+λ smoothing weight always; from level 2 on also the `th1` statistical
+threshold (0.01 σ) and the `th2` prominence threshold (nS):
+
+```text
+X,@1,1,<lambda>             (level 1: decomposition weight only)
+X,@1,2,<lambda>,<th1>,<th2> (level 2)
+```
 
 ## 4. How a dLC event byte is formed
 

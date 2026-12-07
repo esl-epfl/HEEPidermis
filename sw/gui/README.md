@@ -64,6 +64,17 @@ the heepidermis source: a conductance signal plus the optional
 `setup.sh` (first time only) and `flash.sh <serial port>`; disconnect the
 source first, because flashing uses the USB bootloader port.
 
+The bottom Arduino tab shows encrypted frames and decrypted packets in separate
+terminals. With the timed `S,@1,...` format (rebuild/reload `gui/iot`), each
+Arduino batch uses its transmitted capture time and batch ID, independently of
+the HEEPidermis source. Lost batches leave gaps rather than shifting subsequent
+samples earlier; the line breaks across those gaps. Sampling rate and sample
+count are inside each `S` packet, so loss of its `C` packet is harmless. Legacy
+firmware still works, using arrival-time estimates. Absolute alignment of the
+two transports retains the initial delivery-latency offset; batch IDs in the
+decrypted monitor identify matching captures. Missing encrypted fragments
+discard the affected UART line through its newline before parsing resumes.
+
 ### Tests device (Stroop, MIST, SSST)
 
 The tests in `sw/gui/tests/` publish their phases and outcomes as colored
@@ -481,6 +492,18 @@ and records one **Batch marker** event per batch; the signal table offers it
 as an optional heepidermis signal, overlaid like the Tests panel's event
 markers.
 
+With `IOT_PROCESSING_LEVEL >= 1` the firmware also decomposes every batch and
+ends it with an `F` feature packet — `F,<peak_rate_millihz>,<peak_amplitude_ns>,<slope_cns>`
+(peak rate in mHz, mean phasic height at the detected peaks in nS, average
+tonic slope in 0.01 nS/s; amplitude and slope signed). The signal table offers
+**Phasic peak rate** (Hz), **Phasic peak amplitude** (nS) and **Tonic slope**
+(nS/s), one point per batch, stamped at the batch end. After a live
+feature-parameter change the one-shot identifier `X,<lambda>,<th1>,<th2>`
+precedes the next `F` packet and is logged in the console. With
+`IOT_FEATURES_DEBUG 0` the device sends only `F` (and `X`) packets: the raw
+conductance, `C`/`S` packets and batch markers disappear, and the feature
+stamps fall back to the arrival clock.
+
 ### Per-application controls (gui.json)
 
 Each application under `sw/applications/gui/` declares the control groups it
@@ -495,15 +518,34 @@ when that application is selected:
 ```
 
 The IoT `batch_buffer` group accepts 1–2048 samples per DMA half (raw 32-bit
-counts compacted on-chip to 16-bit conductance).
+counts compacted on-chip to 16-bit conductance) with acquisition-only
+firmware; when the firmware is built with features the buffer shares SRAM1
+with the processing arrays and the range drops to 1–256 (the decomposition
+capacity).
 Build saves the startup size and current; **Apply batch size** writes a live
 request over JTAG, and moving the current slider while recording writes the
 `iot_requested_current_na` request the same way. Firmware finishes the current
 circular transfer before reconfiguring; allow up to two batches before the new
 values appear in `C` metadata.
 
+The IoT **FEATURE EXTRACTION** section (iot only) first selects the processing
+mode: **Acquisition only** builds `IOT_PROCESSING_LEVEL 0` firmware that sends
+only the `C` and `S` packets (feature controls are disabled) and reserves the
+whole SRAM1 bank for samples, while **Acquisition + features** builds level 1
+firmware that also decomposes every batch and sends `F` packets. With
+features enabled it selects the smoothing λ (default 200, capped at 1000; 0
+passes the signal
+through as tonic), the phasic peak detector thresholds (th1 in hundredths of a
+standard deviation, th2 prominence in nS) and the transmit mode (debug batches
++ features vs features only). Build writes them into `iot_config.h` as the
+startup values; **Apply feature settings** writes the
+`iot_requested_lambda` / `iot_requested_peak_th1` / `iot_requested_peak_th2`
+requests over JTAG, which the firmware commits at the next DMA boundary and
+announces with the `X` packet. See `sw/applications/gui/iot/README.md` for
+the algorithm, packet details and the SRAM0/SRAM1 memory split.
+
 The group names are fixed: `sampling`, `current`, `batch_buffer`, `difference_mode`, `supply`,
-`dlc`, `visualization`, `decomposition`, `artifacts` and `serial`. The
+`dlc`, `visualization`, `decomposition`, `feature_extraction`, `artifacts` and `serial`. The
 CONTROL section (application, MCU clock, build and record) and the FILES and
 STATUS sections are common to every application and always visible. An
 application without a `gui.json` keeps every control visible, so the file is
@@ -626,10 +668,13 @@ The upper right plot shows P and N in mV, auto-scaled
 to the visible samples with about 5% headroom so the data uses roughly 90% of
 the plot height. The second right plot shows tissue conductance in µS using
 the current reported with each sample. These two plots show raw samples as faint points and filtered
-values as lines. With dLC the conductance line is stepped and the moving average
-is bypassed for plots, operating points and decomposition. The default moving average window is 10 samples. The
-conductance line is calculated from the moving average of P − N. Set the
-averaging window to 1 to see the unfiltered signal. The x axes show seconds
+values as lines. With dLC the conductance line is stepped. Moving mean is now
+configured per signal using **MA**, before **Range** in the signal table;
+every row defaults to **1** (off). The duplicate HEEPidermis visualization
+control has been removed, and old device averaging settings are ignored to
+avoid double smoothing. **ARTIFACT REJECTION** is available for `gui/iot` as
+well as `gui/demo`, including motion thresholds and the calibrated offset.
+The x axes show seconds
 since recording started, including pauses and missing data. Use the **Time zoom −/+** buttons to adjust the visible
 time range in fine steps (0.8×/1.25× per press); zooming keeps the inspect
 cursor at its place in the view, and in LIVE mode keeps the newest samples at

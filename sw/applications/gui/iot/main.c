@@ -25,10 +25,14 @@
 #include "acquisition.h"
 #include "decompose.h"
 #include "features.h"
-#include "classify.h"
 #include "transmit.h"
 
 #define GPIO_TRANSMIT 0
+
+// JTAG progress: 1 waiting, 2 conversion, 3 decomposition, 4 features,
+// 5 transmission, 6 settings. Timer deltas include ISR time, exclude WFI.
+volatile uint32_t iot_progress;
+volatile uint32_t iot_processing_cycles, iot_transmit_cycles;
 
 int main(void) {
     soc_ctrl_t soc_ctrl;
@@ -75,24 +79,31 @@ int main(void) {
         // packed 16-bit conductance; everything downstream reads uint16_t.
         // NULL means a settings change drained the DMA: apply it and sleep
         // again (no batch to report for that interval).
+        iot_progress = 1;
         uint32_t *raw = iot_acquire(&p_hz);
         if (raw == NULL) {
             iot_update_settings();
             continue;
         }
+        iot_progress = 2;
+        uint32_t started = timer_get_cycles();
         uint16_t *batch = iot_convert(raw, p_hz);
 #if IOT_PROCESSING_LEVEL >= 1
-        iot_decompose(batch, iot_batch_samples);
-        iot_extract_features(batch, iot_batch_samples);
+        iot_progress = 3;
+        iot_decompose(batch, iot_batch_status == IOT_STATUS_VALID ? iot_batch_samples : 0);
 #endif
 #if IOT_PROCESSING_LEVEL >= 2
-        iot_classify();
+        iot_progress = 4;
+        iot_extract_features(batch, iot_batch_samples);
+        if (iot_batch_status != IOT_STATUS_VALID) iot_features.status = iot_batch_status;
 #endif
-        // Every batch announces its parameters (mode, current code, fs,
-        // buffer size) before the conductance samples.
-        iot_transmit_info();
-        iot_transmit_batch(batch);
+        iot_processing_cycles = timer_get_cycles() - started;
+        iot_progress = 5;
+        started = timer_get_cycles();
+        iot_transmit_selected(batch);
+        iot_transmit_cycles = timer_get_cycles() - started;
         // Apply a JTAG-requested batch size / current between batches.
+        iot_progress = 6;
         iot_update_settings();
     }
 }

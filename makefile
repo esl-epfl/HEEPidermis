@@ -12,7 +12,7 @@
 # Global configuration
 ROOT_DIR			:= $(realpath .)
 BUILD_DIR 			:= build
-PROJECT             ?= gsr/demo
+PROJECT             ?= gui/demo
 
 # FUSESOC and Python values (default)
 ifndef CONDA_DEFAULT_ENV
@@ -119,7 +119,7 @@ TEST_FLAGS=
 PARAMS = $(PROJECT)
 
 # Must match SYS_FCLK_HZ in the flashed application
-# (sw/applications/gsr/demo/main.c) and the GUI's MCU frequency setting:
+# (sw/applications/gui/demo/main.c) and the GUI's MCU frequency setting:
 # the UART baud is derived as PLL_FREQ / 20 on both sides. The previous
 # default of 1 MHz opened serial terminals at 50000 baud against a 500000
 # baud device, printing garbage.
@@ -366,9 +366,6 @@ charts: build/performance-analysis/power.csv build/performance-analysis/throughp
 ## CHEEP applications
 .PHONY: app
 app: $(BUILD_DIR)/sw/app/
-ifeq ($(PROJECT),gsr/iot)
-	$(MAKE) -f sw/applications/gsr/iot/app.mk RISCV="$(RISCV)" ARCH="$(ARCH)" COMPILER_FLAGS="$(COMPILER_FLAGS)" CDEFS="$(CDEFS)"
-else
 ifneq ($(APP_MAKE),)
 	$(MAKE) -C $(dir $(APP_MAKE)) LINKER=$(LINKER)
 endif
@@ -379,7 +376,6 @@ ifeq ($(TOOLCHAIN), GCC)
 	find sw/build/ -maxdepth 1 -type f -name "main.*" -exec cp '{}' $(BUILD_DIR)/sw/app/ \;
 else
 	$(error ### ERROR: Unsupported toolchain: $(TOOLCHAIN))
-endif
 endif
 	@echo "Compiled for BOOT_MODE=$(BOOT_MODE)"
 
@@ -490,7 +486,7 @@ jtag_build:
 .PHONY: gsr-linker-gen
 gsr-linker-gen:
 	mkdir -p $(GSR_LINK_FOLDER)
-	$(PYTHON) sw/applications/gsr/demo/prepare_linker_config.py $(CHEEP_CFG) $(GSR_LINK_CONFIG)
+	$(PYTHON) sw/applications/gui/demo/prepare_linker_config.py $(CHEEP_CFG) $(GSR_LINK_CONFIG)
 	$(PYTHON) $(XHEEP_DIR)/util/mcu_gen.py \
 		--config $(GSR_LINK_CONFIG) \
 		--cfg_peripherals $(GSR_LINK_CONFIG) \
@@ -499,10 +495,18 @@ gsr-linker-gen:
 		--outdir $(GSR_LINK_FOLDER) \
 		--linker_script $(GSR_LINK_TEMPLATE)
 
-ifeq ($(PROJECT),gsr/demo)
+ifneq (,$(filter gui/%,$(PROJECT)))
 jtag_build: gsr-linker-gen
 jtag_build: LINK_FOLDER=$(GSR_LINK_FOLDER)
-jtag_build: COMPILER_FLAGS += -Os
+# -Os keeps the app inside SRAM0 (code + small data only; the sample buffer
+# and the gui/iot processing arrays live in SRAM1 via .gsr_dlc_buffer).
+# -fno-section-anchors: at IOT_PROCESSING_LEVEL 1 GCC clusters the gui/iot
+# SRAM1 arrays into section anchors, and the linker's gp-relaxation then
+# folds those anchor accesses into gp-relative references that overflow the
+# gp window (R_RISCV_GPREL_I truncation) because the arrays sit far from
+# __global_pointer$. Disabling anchors on the app keeps the accesses
+# PC-relative and costs ~200 B instead of the ~1.3 KB of -Wl,--no-relax.
+jtag_build: COMPILER_FLAGS += -Os -fno-section-anchors
 endif
 #COMPILER_FLAGS="-DUART_BAUDRATE=$(UART_BAUD) -DREFERENCE_CLOCK_Hz=$(PLL_FREQ)"
 

@@ -745,5 +745,25 @@ class RenderFrameTests(unittest.TestCase):
         self.assertEqual([(3.0, 1.0)], spline_points([(3.0, 1.0)]))  # Too short.
 
 
+class MovingMeanTests(unittest.TestCase):
+    """The signal-table MA column smooths display values only."""
+
+    def test_window_one_returns_values_unchanged(self):
+        values = [1.0, 2.0, 3.0]
+        self.assertIs(app.moving_mean_values(values, 1), values)
+
+    def test_trailing_window_averages_available_samples(self):
+        # Partial windows at the start average what exists so far.
+        self.assertEqual(app.moving_mean_values([1.0, 2.0, 3.0, 4.0], 2),
+                         [1.0, 1.5, 2.5, 3.5])
+        self.assertEqual(app.moving_mean_values([4.0, 4.0, 4.0], 3), [4.0, 4.0, 4.0])
+
+    def test_does_not_cross_segment_boundaries(self):
+        # A new segment restarts the window (recording gaps stay gaps).
+        segments = [0, 0, 0, 1, 1]
+        self.assertEqual(app.moving_mean_values([1.0, 2.0, 3.0, 100.0, 200.0], 3, segments),
+                         [1.0, 1.5, 2.0, 100.0, 150.0])
+
+
 if __name__ == "__main__":
     unittest.main()

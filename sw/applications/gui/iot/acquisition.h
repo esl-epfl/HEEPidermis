@@ -33,6 +33,9 @@ extern volatile uint32_t iot_requested_samples; // GUI writes via JTAG.
 extern volatile uint32_t iot_requested_current_na; // GUI writes via JTAG.
 extern uint32_t iot_batch_samples; // Active size; changes only at a DMA boundary.
 extern uint32_t iot_current_na; // Active injected current in nA; constant within a batch.
+extern uint32_t iot_batch_id; // DMA-completion sequence, persists across size changes.
+extern uint64_t iot_batch_end_cycles; // Timer at completion, before conversion/UART.
+extern uint32_t iot_batch_status; // IOT_STATUS_*; invalid batches have no payload values.
 void iot_update_settings(void); // Call after transmitting each batch.
 
 // Diagnostics for the batch-size-dependent conductance investigation, updated

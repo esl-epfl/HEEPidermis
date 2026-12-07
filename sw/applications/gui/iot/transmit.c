@@ -8,6 +8,9 @@
 #include "iot_config.h"
 #include "transmit.h"
 #include "acquisition.h"
+#include "decompose.h"
+#include "features.h"
+#include "div64.h"
 
 #include <stdint.h>
 
@@ -49,6 +52,19 @@ static void field(uint32_t value) {
     number(value);
 }
 
+static void timestamp_ms(uint64_t cycles) {
+    uint64_t ms = udiv64_32(cycles, SYS_FCLK_HZ / 1000U, 0);
+    char digits[21];
+    char *out = digits + sizeof(digits) - 1;
+    *out = '\0';
+    do {
+        uint32_t digit;
+        ms = udiv64_32(ms, 10U, &digit);
+        *--out = (char)('0' + digit);
+    } while (ms != 0U);
+    _writestr(out);
+}
+
 void iot_transmit_info(void) {
     gpio_write(GPIO_TRANSMIT, true);
     _writestr("C,");
@@ -72,8 +88,17 @@ void iot_transmit_info(void) {
 
 void iot_transmit_batch(const uint16_t *conductance_nS) {
     gpio_write(GPIO_TRANSMIT, true);
-    _writestr("S");
-    for (uint32_t i = 0; i < iot_batch_samples; ++i) {
+    // Explicit version marker distinguishes timing headers from legacy
+    // S,<conductance...>. Every S is self-contained even if its C is lost.
+    _writestr("S,@1");
+    field(iot_batch_id);
+    _writestr(",");
+    timestamp_ms(iot_batch_end_cycles);
+    field(IOT_FS_HZ);
+    field(iot_current_na / IDAC_LSB_NA);
+    uint32_t n = iot_batch_status == IOT_STATUS_VALID ? iot_batch_samples : 0;
+    field(n);
+    for (uint32_t i = 0; i < n; ++i) {
         field(conductance_nS[i]);
     }
     _writestr("\n");
@@ -83,4 +108,107 @@ void iot_transmit_batch(const uint16_t *conductance_nS) {
                                 UART_STATUS_REG_OFFSET) & UART_STATUS_TXEMPTY)) {
     }
     gpio_write(GPIO_TRANSMIT, false);
+}
+
+#if IOT_PROCESSING_LEVEL >= 1
+
+void iot_transmit_feature_info(void) {
+    gpio_write(GPIO_TRANSMIT, true);
+    _writestr("X,@1");
+    field(IOT_PROCESSING_LEVEL);
+    field(iot_decompose_lambda()); // decomposition weight lambda
+#if IOT_PROCESSING_LEVEL >= 2
+    field(iot_feature_th1());       // statistical threshold, hundredths of sigma
+    field(iot_feature_th2());       // prominence threshold, nS
+#endif
+    _writestr("\n");
+    while (!(mmio_region_read32(mmio_region_from_addr((uintptr_t)UART_START_ADDRESS),
+                                UART_STATUS_REG_OFFSET) & UART_STATUS_TXEMPTY)) {
+    }
+    gpio_write(GPIO_TRANSMIT, false);
+}
+
+// Signed decimal without printf: emit the sign before the magnitude.
+static void signed_field(int32_t value) {
+    if (value < 0) {
+        _writestr(",-");
+        number(0U - (uint32_t)value); // also handles INT32_MIN
+    } else {
+        field((uint32_t)value);
+    }
+}
+
+void iot_transmit_decomposition(void) {
+    gpio_write(GPIO_TRANSMIT, true);
+    // Same self-contained @1 header as the S batch packet; count is the
+    // number of component values that follow, twice the decomposed sample
+    // count because tonic and phasic are interleaved.
+    _writestr("D,@1");
+    field(iot_batch_id);
+    _writestr(",");
+    timestamp_ms(iot_batch_end_cycles);
+    field(IOT_FS_HZ);
+    field(iot_current_na / IDAC_LSB_NA);
+    uint32_t n = iot_decomposition_samples();
+    field(2 * n);
+    const uint16_t *tonic = iot_decomposition_tonic();
+    const int32_t *phasic = iot_decomposition_phasic();
+    for (uint32_t i = 0; i < n; ++i) {
+        field(tonic[i]);        // nS, fits the S packet's 0..65535 range
+        signed_field(phasic[i]); // nS, signed (conductance - tonic)
+    }
+    _writestr("\n");
+    while (!(mmio_region_read32(mmio_region_from_addr((uintptr_t)UART_START_ADDRESS),
+                                UART_STATUS_REG_OFFSET) & UART_STATUS_TXEMPTY)) {
+    }
+    gpio_write(GPIO_TRANSMIT, false);
+}
+
+#endif // IOT_PROCESSING_LEVEL >= 1
+
+#if IOT_PROCESSING_LEVEL >= 2
+
+void iot_transmit_features(void) {
+    gpio_write(GPIO_TRANSMIT, true);
+    _writestr("F,@2");
+    field(iot_batch_id);
+    _writestr(",");
+    timestamp_ms(iot_batch_end_cycles);
+    field(IOT_FS_HZ);
+    field(iot_current_na / IDAC_LSB_NA);
+    field(iot_batch_samples);
+    field(iot_features.status);
+    field(iot_features.status == IOT_STATUS_VALID ? 3 : 0);
+    if (iot_features.status == IOT_STATUS_VALID) {
+    field(iot_features.peak_rate_millihz);
+    // The amplitude (mean phasic height at the detected peaks) and the slope
+    // (mean tonic delta per second) are signed and there is no printf here:
+    // emit the sign before the magnitude. Amplitude in nS, slope in 0.01 nS/s.
+    signed_field(iot_features.peak_amplitude_ns);
+    signed_field(iot_features.tonic_slope_cns);
+    }
+    _writestr("\n");
+    while (!(mmio_region_read32(mmio_region_from_addr((uintptr_t)UART_START_ADDRESS),
+                                UART_STATUS_REG_OFFSET) & UART_STATUS_TXEMPTY)) {
+    }
+    gpio_write(GPIO_TRANSMIT, false);
+}
+
+#endif // IOT_PROCESSING_LEVEL >= 2
+
+void iot_transmit_selected(const uint16_t *conductance_nS) {
+    (void)conductance_nS;
+    iot_transmit_info();
+#if IOT_PROCESSING_LEVEL >= 1
+    if (iot_feature_config_take()) iot_transmit_feature_info();
+#endif
+#if IOT_PROCESSING_LEVEL == 0 || (IOT_PROCESSING_LEVEL == 1 && IOT_FEATURES_DEBUG)
+    iot_transmit_batch(conductance_nS);
+#endif
+#if IOT_PROCESSING_LEVEL == 1 || (IOT_PROCESSING_LEVEL == 2 && IOT_FEATURES_DEBUG)
+    iot_transmit_decomposition();
+#endif
+#if IOT_PROCESSING_LEVEL == 2
+    iot_transmit_features();
+#endif
 }

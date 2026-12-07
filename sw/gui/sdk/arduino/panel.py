@@ -25,10 +25,16 @@ import tkinter as tk
 from tkinter import ttk
 
 from ...common.theme import UI_PLOT, UI_MUTED, configure_style
+from ...common.batch import BatchClock, parse_batch
 
 ROOT = Path(__file__).resolve().parents[3]
 FORWARDER = ROOT / "arduino" / "forwarder"
 DEFAULT_PORT = "/dev/ttyACM0"
+# MAX_LINE in firmware/ble_forwarder/ble_forwarder.ino: the board buffers
+# UART lines up to this many bytes (longer ones are dropped) and splits them
+# over multiple encrypted frames, so this no longer limits the frame size.
+# An S line of N samples needs up to 2 + 6·N bytes ("S," + uint16 values).
+FORWARDER_MAX_LINE = 2048
 
 
 def load_protocol():
@@ -59,9 +65,16 @@ class _BleWorker(threading.Thread):
 
     async def _main(self):
         self.loop = asyncio.get_running_loop()
-        protocol = load_protocol()
-        key = bytes.fromhex((FORWARDER / "shared_key.hex").read_text().strip())
-        from bleak import BleakClient, BleakScanner  # needs bleak + cryptography
+        try:
+            protocol = load_protocol()
+            key = bytes.fromhex((FORWARDER / "shared_key.hex").read_text().strip())
+            from bleak import BleakClient, BleakScanner  # needs bleak + cryptography
+        except Exception as error:
+            # Without this, a broken environment kills the thread silently.
+            self.panel._log(f"Cannot start the BLE worker: {error}")
+            self.panel._set_state("disconnected")
+            return
+        scan_failures = 0
         while not self.stop_requested.is_set() and not self.panel.closing:
             try:
                 self.panel._set_state("connecting")
@@ -70,32 +83,70 @@ class _BleWorker(threading.Thread):
                     lambda _device, ad: protocol.SERVICE_UUID in
                     [uuid.lower() for uuid in ad.service_uuids], timeout=10.0)
                 if device is None:
+                    scan_failures += 1
+                    if scan_failures == 3:
+                        # A client that died without disconnecting (crash, kill)
+                        # leaves the link up: the board then stops advertising
+                        # and every scan times out until the link is cleared.
+                        self.panel._log("Still not found. If a program that used "
+                                        "the board crashed, its BLE link is stuck: "
+                                        "run `bluetoothctl disconnect` on the board "
+                                        "or press the board's reset button once, "
+                                        "then Connect again.")
                     self.panel._log("Board not found; retrying in 2 s.")
                     await asyncio.sleep(2.0)
                     continue
+                scan_failures = 0
                 async with BleakClient(device, timeout=10.0) as client:
                     self.panel._log(f"Connected to {device.name or 'EncryptedUART'} ({device.address}).")
                     self.panel._set_state("connected")
                     fragments = protocol.Reassembler()
-                    buffer = bytearray()
+                    stream = protocol.LineStream()
+                    last_rx = time.monotonic()
+                    last_idle_log = 0.0
 
                     def notification(_characteristic, data):
+                        nonlocal last_rx
+                        last_rx = time.monotonic()
                         try:
                             frame = fragments.feed(bytes(data))
                             if frame is not None:
+                                # One reassembled frame = one encrypted piece of
+                                # a UART line (version | nonce | ct | Poly1305 tag).
+                                hexed = frame.hex()
+                                if len(hexed) > 64:
+                                    hexed = hexed[:64] + "…"
+                                self.panel._log(f"ENC {len(frame):3d} B  {hexed}")
                                 plaintext = protocol.decrypt_frame(key, frame)
-                                buffer.extend(plaintext)
-                                while b"\n" in buffer:
-                                    line, _, rest = buffer.partition(b"\n")
-                                    buffer[:] = rest
-                                    self.panel._handle_line(line.decode("utf-8", "replace"))
+                                # The forwarder splits long UART lines across
+                                # frames and re-adds the line's newline to the
+                                # last piece, so the decrypted bytes concatenate
+                                # back into newline-delimited lines.
+                                nonce = int.from_bytes(frame[1:13], "big")
+                                for line in stream.feed(plaintext, nonce):
+                                    text = line.decode("utf-8", "replace").rstrip("\r")
+                                    shown = text if len(text) <= 120 else text[:120] + "…"
+                                    self.panel._log(f"DEC {shown}", "dec")
+                                    self.panel._handle_line(text)
                         except Exception as error:
+                            stream.lost()
                             self.panel._log(f"Rejected frame: {error}")
 
                     await client.write_gatt_char(protocol.MODE_UUID, bytes([protocol.MODE_ENCRYPTED]), response=True)
                     await client.start_notify(protocol.DATA_UUID, notification)
                     while client.is_connected and not self.stop_requested.is_set() and not self.panel.closing:
                         await asyncio.sleep(0.2)  # polled so Stop always responds
+                        # Idle heartbeat: as long as these keep appearing, the
+                        # worker loop and the BLE link are alive and the board
+                        # simply forwards no complete UART lines. If they stop,
+                        # the link or the worker really is stuck.
+                        idle = time.monotonic() - last_rx
+                        if idle > 3.0 and time.monotonic() - last_idle_log > 10.0:
+                            last_idle_log = time.monotonic()
+                            self.panel._log(f"No data for {int(idle)} s — connected and "
+                                            "subscribed; the board is sending no complete "
+                                            "UART lines (lines over 2048 bytes are dropped "
+                                            "as oversized).")
             except Exception as error:
                 if self.stop_requested.is_set() or self.panel.closing:
                     break
@@ -123,6 +174,7 @@ class ArduinoGUI:
         self.first_sample_clock = None
         self.times = []
         self.conductance = []  # µS
+        self.segments = []
         self.batch_markers = []
         self.fs_hz = 0.0
         self.worker = None
@@ -148,12 +200,22 @@ class ArduinoGUI:
         self.notice = tk.StringVar(value="Disconnected")
         ttk.Label(frame, textvariable=self.notice, wraplength=520).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         log_host = reports if reports is not None else parent
-        self.log = tk.Text(log_host, height=6, background=UI_PLOT, foreground=UI_MUTED,
+        panes = ttk.Frame(log_host)
+        panes.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        panes.columnconfigure(0, weight=1)
+        panes.columnconfigure(1, weight=1)
+        panes.rowconfigure(1, weight=1)
+        ttk.Label(panes, text="Encrypted (Arduino → BLE)").grid(row=0, column=0, sticky="w")
+        ttk.Label(panes, text="Decrypted packets").grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.log = tk.Text(panes, height=6, background=UI_PLOT, foreground=UI_MUTED,
                            state="disabled", wrap="word")
-        self.log.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        self.log.grid(row=1, column=0, sticky="nsew")
+        self.dec_log = tk.Text(panes, height=6, background=UI_PLOT, foreground=UI_MUTED,
+                               state="disabled", wrap="word")
+        self.dec_log.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
 
-    def _log(self, message):
-        self.events.put(("log", f"[{time.strftime('%H:%M:%S')}] {message}"))
+    def _log(self, message, stream="enc"):
+        self.events.put(("log", (stream, f"[{time.strftime('%H:%M:%S')}] {message}")))
 
     def _set_state(self, state):
         self.state = state
@@ -166,10 +228,17 @@ class ArduinoGUI:
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "log":
-                    self.log.configure(state="normal")
-                    self.log.insert("end", payload + "\n")
-                    self.log.see("end")
-                    self.log.configure(state="disabled")
+                    stream, text = payload
+                    widget = self.dec_log if stream == "dec" else self.log
+                    widget.configure(state="normal")
+                    widget.insert("end", text + "\n")
+                    # Bound each monitor: keep roughly the last 1000 lines so a
+                    # continuous packet stream cannot grow the widget forever.
+                    line_count = int(float(widget.index("end-1c")))
+                    if line_count > 1000:
+                        widget.delete("1.0", f"{line_count - 800}.0")
+                    widget.see("end")
+                    widget.configure(state="disabled")
                 elif kind == "state":
                     self.state = payload
                     self.notice.set(self.connection()[1])
@@ -201,6 +270,7 @@ class ArduinoGUI:
                 self.recording_state = "running"
                 self.times = []
                 self.conductance = []
+                self.segments = []
                 self.batch_markers = []
                 self.first_sample_clock = None
         elif action == "pause":
@@ -210,6 +280,7 @@ class ArduinoGUI:
             with self.lock:
                 self.times = []
                 self.conductance = []
+                self.segments = []
                 self.batch_markers = []
                 self.first_sample_clock = None
 
@@ -227,33 +298,56 @@ class ArduinoGUI:
         fields = line.split(",")
         now = time.monotonic()
         try:
-            if fields[0] == "C" and len(fields) == 5:
-                mode, current_code, fs_hz, report_samples = map(int, fields[1:])
+            if fields[0] == "C" and len(fields) in (5, 9):
+                mode, current_code, fs_hz, report_samples = map(int, fields[1:5])
                 if fs_hz <= 0 or report_samples <= 0 or not 0 <= current_code <= 255:
                     raise ValueError("invalid batch metadata")
                 with self.lock:
                     self.fs_hz = float(fs_hz)
-                self._log(f"Batch: mode {mode} · {fs_hz} Hz · {report_samples} samples/batch · code {current_code}")
+                self._log(f"Batch: mode {mode} · {fs_hz} Hz · {report_samples} samples/batch · code {current_code}", "dec")
+                if len(fields) == 9:
+                    # Optional gui/iot diagnostics: chained coarse deltas and
+                    # the P/N curve rates they imply (PROTOCOL.md).
+                    p_cycles, n_cycles, p_hz, n_hz = map(int, fields[5:9])
+                    self._log(f"diagnostics: P {p_hz} Hz · N {n_hz} Hz "
+                              f"(chains {p_cycles}/{n_cycles})", "dec")
+                needed = 64 + 6 * report_samples  # Timing header + uint16 values
+                if needed > FORWARDER_MAX_LINE:
+                    self._log(f"WARNING: {report_samples} samples per batch makes an S line "
+                              f"up to {needed} bytes; the board buffers lines up to "
+                              f"{FORWARDER_MAX_LINE} B and drops longer ones, so these "
+                              f"batches may be dropped. Use ~{(FORWARDER_MAX_LINE - 64) // 6} "
+                              "samples or fewer.", "dec")
             elif fields[0] == "S" and len(fields) > 1:
-                values = [int(value) for value in fields[1:]]
-                if any(value < 0 for value in values):
-                    raise ValueError("negative conductance")
+                batch = parse_batch(line, self.fs_hz or 10.0)
+                values, rate = batch.values, batch.rate
                 with self.lock:
-                    rate = max(1.0, self.fs_hz or 10.0)
                     if self.first_sample_clock is None:
-                        # Anchor the clock at the start of this first window.
-                        self.first_sample_clock = now - len(values) / rate
-                    end = (self.times[-1] if self.times else 0.0) + len(values) / rate
+                        self.batch_clock = BatchClock()
+                    placement = self.batch_clock.place(batch, now)
+                    if placement is None:
+                        return
+                    end, gap = placement
+                    self.first_sample_clock = self.batch_clock.origin
+                    self.fs_hz = rate  # Timed S works even when C was lost.
+                    segment = (self.segments[-1] if self.segments else 0) + int(gap)
+                    if gap:
+                        self._log(f"Capture gap before batch {batch.batch_id}; preserving device timing.", "dec")
                     self.batch_markers.append(end)  # one marker per completed batch
                     # Samples span the reporting window that just ended.
                     for index, conductance_ns in enumerate(values):
                         elapsed = max(0.0, end - (len(values) - 1 - index) / rate)
                         self.times.append(elapsed)
                         self.conductance.append(conductance_ns / 1000.0)
+                        self.segments.append(segment)
+            elif fields[0].startswith("[i]"):
+                # Informational firmware message, e.g. the forwarder's
+                # "[i] EncryptedUART FW x.y" version line sent once per session.
+                self._log(f"Info: {line}", "dec")
             else:
-                self._log(f"Ignored packet: {line[:60]}")
+                self._log(f"Ignored packet: {line[:60]}", "dec")
         except ValueError as error:
-            self._log(f"Invalid packet: {error}")
+            self._log(f"Invalid packet: {error}", "dec")
 
     # ---------------------------------------------------- workspace hooks
 
@@ -266,15 +360,18 @@ class ArduinoGUI:
     def get_series(self, low=None, high=None):
         with self.lock:
             times, values = list(self.times), list(self.conductance)
-        return self._series(times, values, low, high)
+            segments = list(self.segments)
+        return self._series(times, values, low, high, segments)
 
     @staticmethod
-    def _series(times, values, low, high):
+    def _series(times, values, low, high, segments=None):
+        segments = [0] * len(times) if segments is None else segments
         if low is not None:
             first = max(0, bisect_left(times, low))
             last = len(times) if high is None else max(first, bisect_left(times, high))
             times, values = times[first:last], values[first:last]
-        return {"conductance_uS": {"times": times, "values": values, "segments": [0] * len(times)}}
+            segments = segments[first:last]
+        return {"conductance_uS": {"times": times, "values": values, "segments": segments}}
 
     def invalid_spans(self, low=None, high=None):
         return []
@@ -282,6 +379,7 @@ class ArduinoGUI:
     def plot_snapshot(self, requested=()):
         with self.lock:
             times, values = list(self.times), list(self.conductance)
+            segments = list(self.segments)
             # The optional "batch marker" signal row overlays one event line
             # per C packet; hidden rows request nothing and get no markers.
             markers = tuple(self.batch_markers) if "batch_marker" in set(requested) else ()
@@ -292,7 +390,7 @@ class ArduinoGUI:
                     for stamp in markers[bisect_left(markers, low):bisect_right(markers, high)]]
 
         def get_series(low=None, high=None):
-            return ArduinoGUI._series(times, values, low, high)
+            return ArduinoGUI._series(times, values, low, high, segments)
 
         return SimpleNamespace(get_series=get_series, get_markers=get_markers,
                                invalid_spans=lambda *_args: [],
@@ -329,7 +427,7 @@ class ArduinoGUI:
                         command, cwd=FORWARDER, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True, bufsize=1)
                     for line in self.flash_process.stdout:
-                        self.events.put(("log", line.rstrip()))
+                        self._log(line.rstrip())
                     if self.flash_process.wait() != 0:
                         self._log("Programming failed.")
                         return

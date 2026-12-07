@@ -27,6 +27,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
+from ...common.batch import Batch, BatchClock, parse_batch, parse_feature_batch, FEATURE_STATUS_NAMES
 from ...common.theme import (UI_BACKGROUND, UI_SURFACE, UI_SURFACE_RAISED, UI_PLOT,
                               UI_BORDER, UI_BORDER_ACTIVE, UI_TEXT, UI_MUTED,
                               UI_ACCENT, UI_ACCENT_DARK, UI_WARNING,
@@ -74,6 +75,11 @@ TERMINAL_LINES = 1000
 MESSAGE_LINES = 100
 IDAC_STEP_NA = 40
 IDAC_MAX_CODE = 255
+# gui/iot processing ladder (IOT_PROCESSING_LEVEL). Levels 3 (distance to
+# inference boundary) and 4 (inference) are reserved and not implemented:
+# the GUI neither offers nor builds them until the firmware does.
+IOT_PROCESSING_LABELS = {0: "Acquisition only", 1: "Acquisition + decomposition",
+                         2: "Acquisition + features"}
 SAMPLE_BANK_BYTES = 16_384
 DLC_BUFFER_CHOICES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 SAMPLING_RATES_HZ = tuple(float(f"{mantissa * 10 ** decade:g}")
@@ -101,6 +107,7 @@ RUNTIME_SYMBOL_NAMES = (
     "gsr_injected_current_nA", "gsr_sample_rate_millihz", "gsr_supply_rate_millihz",
     "gsr_dlc_enabled", "gsr_dlc_log_width", "gsr_dlc_time_bits",
     "iot_requested_samples", "iot_requested_current_na",
+    "iot_requested_lambda", "iot_requested_peak_th1", "iot_requested_peak_th2",
 )
 RUNTIME_SYMBOL = re.compile(
     r"^\s*(0x[0-9a-fA-F]+)\s+(" + "|".join(RUNTIME_SYMBOL_NAMES) + r")\s*$"
@@ -1132,13 +1139,30 @@ class VCOGui:
         self.prefix_n_hz_count: list[int] = [0]
         self.first_sample_clock: float | None = None
         self.batch_markers: list[float] = []  # arrival time of each batch info packet
+        # gui/iot feature packets: one F triple per decomposed batch, plus
+        # the last configuration the device announced with an X packet.
+        self.feature_times: list[float] = []
+        self.feature_rate_hz: list[float] = []
+        self.feature_amplitude_ns: list[float] = []
+        self.feature_slope_ns_s: list[float] = []
+        # gui/iot decomposition packets (level 1): one tonic/phasic pair per
+        # acquired sample, timestamped like the S samples of the same batch.
+        self.decomp_times: list[float] = []
+        self.decomp_tonic_ns: list[float] = []
+        self.decomp_phasic_ns: list[float] = []
+        self.applied_feature_config: tuple[int, int | None, int | None] | None = None
+        # Debug-pair alignment: batch_id -> placed batch-end time, filled by
+        # the S and D handlers of each batch; the F,@2 handler reuses the
+        # stamp of its shared batch identity, however late it arrives.
+        self.iot_debug_stamps: dict[int, float] = {}
+        self.iot_feature_last_id: int | None = None  # duplicate-F suppression
         self.history_start_clock = 0.0
         self.view_start = 0.0
         self.follow_latest = True
         self.cursor_time: float | None = None
         self.cursor_follows_live = True
         self.operating_time_text = tk.StringVar(value="VCO operating points · waiting for samples")
-        self.filter_size = 10
+        self.filter_size = 1
         self.view_seconds = VIEW_SECONDS
         self.zoom_text = tk.StringVar(value=f"TIME ZOOM · {VIEW_SECONDS:g} s")
         self.applied_current_ua = read_define("INJECTED_CURRENT_NA") / 1000
@@ -1248,7 +1272,7 @@ class VCOGui:
                 if name == "view_seconds":
                     self.view_seconds = value
                 else:
-                    self.configuration_variables[name].set(value)
+                    self.configuration_variables[name].set(1 if name == "filter_window" else value)
             self._current_slider_changed("")
             self._sampling_slider_changed("")
             self._differential_mode_changed(log=False)
@@ -1508,6 +1532,7 @@ class VCOGui:
         processing_section = (ttk.Frame(controls) if self.embedded else section("DECOMPOSITION", 4))
         artifact_section = section("ARTIFACT REJECTION", 5)
         serial_section = section("SERIAL COMMUNICATION", 6)
+        feature_section = section("FEATURE EXTRACTION", 7)
         self.run_configuration_roots = (control_section, parameter_section, dlc_section, serial_section)
 
         # Only the GUI-driven GSR firmware applications appear here; other
@@ -1683,16 +1708,14 @@ class VCOGui:
                                "Chooses whether the memory history is colored by raw/dLC acquisition type or by the average rate at which bytes are being stored.")
         memory_color_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 8))
         self.memory_color.trace_add("write", lambda *_args: self._draw_capacity_bar())
-        ttk.Label(visualization_section, text="Moving average (samples)").grid(row=2, column=0, sticky="w")
-        ttk.Label(visualization_section, text="Rate estimate (samples)").grid(row=2, column=1, sticky="w", padx=8)
-        self.filter_window = tk.StringVar(value="10")
+        ttk.Label(visualization_section, text="Rate estimate (samples)").grid(row=2, column=0, sticky="w")
+        # Kept for legacy configuration/processing code; smoothing now belongs
+        # to each workspace signal, so old device settings must not smooth twice.
+        self.filter_window = tk.StringVar(value="1")
         self.rate_window = tk.StringVar(value="100")
-        filter_spin = tip(ttk.Spinbox(visualization_section, from_=1, to=100000, textvariable=self.filter_window, width=10),
-                          "Sets the number of valid samples averaged for the displayed P, N, and conductance lines. A larger window reduces noise but reacts more slowly.")
-        filter_spin.grid(row=3, column=0, sticky="ew", pady=(3, 8))
         rate_spin = tip(ttk.Spinbox(visualization_section, from_=2, to=100000, textvariable=self.rate_window, width=10),
                         "Sets how many recent stored entries are used to estimate the average storage rate and the remaining recording capacity.")
-        rate_spin.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(3, 8))
+        rate_spin.grid(row=3, column=0, sticky="ew", pady=(3, 8))
         self.filter_window.trace_add("write", self._filter_changed)
         self.rate_window.trace_add("write", self._rate_window_changed)
         self.recording_path_text = tk.StringVar(value="Recording starts with the first sample.")
@@ -1744,12 +1767,74 @@ class VCOGui:
         batch_options = ttk.Frame(parameter_section)
         batch_options.grid(row=9, column=0, columnspan=2, sticky="ew")
         self.iot_report_samples = tk.StringVar(value=str(read_define("IOT_REPORT_SAMPLES", IOT_SOURCE)))
-        batch_limit = read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4)
+        batch_limit = self._iot_batch_limit()
         ttk.Label(batch_options, text=f"Batch buffer (samples, 1–{batch_limit})").grid(row=0, column=0, sticky="w")
         ttk.Spinbox(batch_options, from_=1, to=batch_limit, textvariable=self.iot_report_samples,
                     width=10).grid(row=0, column=1, padx=8)
         ttk.Button(batch_options, text="Apply batch size", command=self.apply_batch_size).grid(row=0, column=2)
         ttk.Label(batch_options, text="Per 32-bit DMA half, converted to 16-bit conductance. Live changes take effect after the current transfer.").grid(row=1, column=0, columnspan=3)
+        # Feature extraction (gui/iot): the Processing selector chooses the
+        # processing ladder compiled into the firmware — acquisition only
+        # (IOT_PROCESSING_LEVEL 0: only C and S packets, feature widgets
+        # disabled), acquisition + decomposition (level 1: the D packet
+        # carries the device's own tonic/phasic components, threshold widgets
+        # disabled) and acquisition + features (level 2: the F packet joins).
+        # The decomposition weight, the phasic peak detector thresholds and
+        # the transmit mode apply at level >= 1. Build bakes the values into
+        # iot_config.h; Apply writes the iot_requested_* runtime symbols,
+        # which the firmware commits at the next DMA boundary and announces
+        # with a one-shot X packet before the next data packet.
+        built_level = read_define("IOT_PROCESSING_LEVEL", IOT_SOURCE)
+        if built_level not in IOT_PROCESSING_LABELS:
+            # Reserved levels 3/4 are not implemented: never offer them as
+            # operational choices, and fall back to the safe default.
+            self._log(f"iot_config.h sets reserved processing level {built_level} "
+                      "(distance to inference/inference): not implemented, build rejected. "
+                      "Showing 'Acquisition only' instead.")
+            built_level = 0
+        self.iot_processing = tk.StringVar(value=IOT_PROCESSING_LABELS[built_level])
+        self.feature_lambda = tk.StringVar(value=str(read_define("IOT_LAMBDA", IOT_SOURCE)))
+        self.feature_th1 = tk.StringVar(value=str(read_define("IOT_PEAK_TH1", IOT_SOURCE)))
+        self.feature_th2 = tk.StringVar(value=str(read_define("IOT_PEAK_TH2", IOT_SOURCE)))
+        self.feature_debug = tk.StringVar(
+            value="Debug: also send previous stage" if read_define("IOT_FEATURES_DEBUG", IOT_SOURCE) else "Payload only")
+        ttk.Label(feature_section, text="Processing").grid(row=0, column=0, sticky="w", pady=2)
+        processing_box = tip(ttk.Combobox(feature_section, textvariable=self.iot_processing, state="readonly",
+                                          values=tuple(IOT_PROCESSING_LABELS.values()), width=22),
+                             "The processing ladder: 'Acquisition only' sends just the C metadata and S conductance packets and reserves SRAM1 for samples (batches up to 2048). 'Acquisition + decomposition' compiles the tonic/phasic solve in and sends the D packet (one tonic/phasic pair per sample) — batches cap at 256. 'Acquisition + features' adds the peak/slope features (F packets). Levels 3 (distance to inference boundary) and 4 (inference) are reserved and not implemented; builds selecting them are rejected.")
+        processing_box.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=2)
+        ttk.Label(feature_section, text="λ smoothing (1–1000)").grid(row=1, column=0, sticky="w", pady=2)
+        lambda_spin = tip(ttk.Spinbox(feature_section, from_=1, to=1000, increment=10, textvariable=self.feature_lambda, width=10),
+            "Smoothness weight of the tonic solve (cvxEDA-style (I + λ²·D2ᵀD2)): higher values follow slow trends only, lower values track the signal more closely. Applied at run time between DMA transactions.")
+        lambda_spin.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=2)
+        ttk.Label(feature_section, text="Peak statistical threshold th1 (0.01 σ)").grid(row=2, column=0, sticky="w", pady=2)
+        th1_spin = tip(ttk.Spinbox(feature_section, from_=1, to=1000, textvariable=self.feature_th1, width=10),
+            "A phasic maximum must exceed its ±5-sample window mean by at least th1/100 standard deviations (200 = 2σ). Applied at run time between DMA transactions.")
+        th1_spin.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=2)
+        ttk.Label(feature_section, text="Peak prominence th2 (nS)").grid(row=3, column=0, sticky="w", pady=2)
+        th2_spin = tip(ttk.Spinbox(feature_section, from_=0, to=65535, textvariable=self.feature_th2, width=10),
+            "A phasic maximum must rise more than this many nS above the nearest raw minimum within 10 samples on either side. Applied at run time between DMA transactions.")
+        th2_spin.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=2)
+        ttk.Label(feature_section, text="Transmit mode").grid(row=4, column=0, sticky="w", pady=2)
+        debug_box = tip(ttk.Combobox(feature_section, textvariable=self.feature_debug, state="readonly", width=22,
+                         values=("Payload only", "Debug: also send previous stage")),
+            "'Debug: also send previous stage' sends the immediate predecessor stage before every payload packet: S before D at decomposition level, D before F at feature level (level 0 has no predecessor and always sends S). The full conductance signal stays plottable and CSV-exportable. 'Payload only' sends just the selected stage (S; D; or F) — much less UART traffic, but the lower stages are not transmitted.")
+        debug_box.grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=2)
+        apply_features_button = tip(ttk.Button(feature_section, text="Apply feature settings", command=self.apply_feature_settings),
+            "Writes the λ and peak thresholds to the firmware at run time (JTAG). They take effect at the next DMA boundary; the device announces them with an X packet before the next data packet. Build bakes them in as startup values.")
+        apply_features_button.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 2))
+        # With acquisition-only firmware the feature controls are dead (the
+        # requested symbols do not even exist in the ELF), so disable them.
+        # Each entry keeps the state it has when processing is enabled; the
+        # threshold pair additionally dies at decomposition-only level, where
+        # the feature extraction is compiled out.
+        self.feature_widgets = (
+            (lambda_spin, "normal"),
+            (debug_box, "readonly"), (apply_features_button, "normal"))
+        self.threshold_widgets = ((th1_spin, "normal"), (th2_spin, "normal"))
+        self.iot_processing.trace_add("write", self._iot_processing_changed)
+        self._iot_processing_changed()
+
         self.control_groups = {
             "batch_buffer": (batch_options,),
             "sampling": (sampling_title, self.sampling_scale, sampling_selection_label, sampling_status_label),
@@ -1760,13 +1845,14 @@ class VCOGui:
             "visualization": (self.section_frames["VISUALIZATION"],),
             # Standalone only: embedded decomposition lives in the workspace.
             "decomposition": () if self.embedded else (self.section_frames["DECOMPOSITION"],),
+            "feature_extraction": (self.section_frames["FEATURE EXTRACTION"],),
             "artifacts": (self.section_frames["ARTIFACT REJECTION"],),
             "serial": (self.section_frames["SERIAL COMMUNICATION"],),
         }
         self.project.trace_add("write", lambda *_args: self._apply_control_groups())
         self._apply_control_groups()
 
-        files = ttk.Frame(controls) if self.embedded else section("FILES", 7, opened=False)
+        files = ttk.Frame(controls) if self.embedded else section("FILES", 8, opened=False)
         files.columnconfigure((0, 1), weight=1)
         save_csv_button = tip(ttk.Button(files, text="Save CSV…", command=self.save_csv),
                               "Exports the displayed recording together with a configuration JSON sidecar and a raw UART text sidecar using the same filename prefix.")
@@ -1780,7 +1866,7 @@ class VCOGui:
         load_configuration_button = tip(ttk.Button(files, text="Load config…", command=self.load_configuration),
                                         "Loads a previously saved JSON configuration. Acquisition settings become startup values at build time and supported controls update live.")
         load_configuration_button.grid(row=1, column=1, sticky="ew", padx=(3, 0), pady=(4, 0))
-        status = section("HEEPidermis STATUS", 8, opened=False)
+        status = section("HEEPidermis STATUS", 9, opened=False)
         status.columnconfigure(0, weight=1)
         ttk.Label(status, textvariable=self.operating_time_text,
                   style="PlotTitle.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
@@ -2165,6 +2251,24 @@ class VCOGui:
         self.current_settle_until = -math.inf
         self.times = []
         self.batch_markers = []
+        self.feature_times = []
+        self.feature_rate_hz = []
+        self.feature_amplitude_ns = []
+        self.feature_slope_ns_s = []
+        self.decomp_times = []
+        self.decomp_tonic_ns = []
+        self.decomp_phasic_ns = []
+        # gui/iot packet clocks: a new recording re-anchors every receiver to
+        # its first batch, and debug pair stamps from the old run are stale.
+        for name in ("iot_batch_clock", "iot_decomp_clock", "iot_feature_clock"):
+            if hasattr(self, name):
+                delattr(self, name)
+        self.iot_debug_stamps = {}
+        self.iot_feature_last_id = None
+        self.applied_feature_config = None
+        self.iot_p_uv = 0
+        if hasattr(self, "iot_diag"):
+            delattr(self, "iot_diag")
         self.prefix_p = [0]
         self.prefix_n = [0]
         self.prefix_current = [0.0]
@@ -2296,6 +2400,11 @@ class VCOGui:
         data = SimpleNamespace(**{name: getattr(self, name) for name in
             ("samples", "times", "prefix_p", "prefix_n", "prefix_delta", "prefix_current",
              "offset_uv", "filter_size", "SERIES_NAMES")})
+        # Feature series default to empty: preview/offline panels and test
+        # stubs may not track the gui/iot feature packets at all.
+        for name in ("feature_times", "feature_rate_hz", "feature_amplitude_ns", "feature_slope_ns_s",
+                     "decomp_times", "decomp_tonic_ns", "decomp_phasic_ns"):
+            setattr(data, name, getattr(self, name, []))
         data.count = len(self.times)
         data.interpolation_mode = self.dlc_interpolation.get() if hasattr(self, "dlc_interpolation") else "ZOH"
         data.show_raw_comparison = bool(self.compare_dlc.get()) if hasattr(self, "compare_dlc") else False
@@ -2312,11 +2421,23 @@ class VCOGui:
                                invalid_spans=partial(VCOGui.invalid_spans, data),
                                get_markers=get_markers,
                                signals=lambda: VCOGui.signals(None),
-                               revision=(data.count, self.analysis_generation, self.filter_size, self.offset_uv,
+                               # The feature/decomposition counts in the
+                               # revision make the workspace redraw when a new
+                               # F or D packet lands even though no raw sample
+                               # changed.
+                               revision=(data.count, len(data.feature_times),
+                                          len(data.decomp_times), self.analysis_generation,
+                                         self.filter_size, self.offset_uv,
                                          data.interpolation_mode, data.show_raw_comparison),
                                clock_origin=getattr(self, "first_sample_clock", None)
                                if getattr(self, "loaded_recording", None) is None else None,
-                               latest=self.times[-1] if self.times else 0.0)
+                               # D-only and F-only streams have no S samples:
+                               # the navigation must still follow the latest
+                               # decomposition sample / feature batch end.
+                               latest=max([self.times[-1] if self.times else 0.0]
+                                          + [stamps[-1] for stamps in
+                                             (getattr(self, "feature_times", ()),
+                                              getattr(self, "decomp_times", ())) if stamps]))
 
     def get_series(self, low=None, high=None) -> dict[str, dict]:
         """Signal series for the workspace plot engine: {name: trace data}.
@@ -2331,7 +2452,7 @@ class VCOGui:
         with complete neighbouring dLC segments retained for interpolation.
         The prefix sums remain global, so moving-average maths is unchanged.
         """
-        if not self.times:
+        if not self.times and not self.feature_times and not self.decomp_times:
             return {}
         samples = self.samples
         if low is None:
@@ -2364,6 +2485,21 @@ class VCOGui:
         window_times = self.times[first:last]
         for name, values in data.items():
             series[name] = {"times": window_times, "values": values, "segments": segments}
+        # gui/iot feature packets: one value per F packet, already timestamped
+        # (batch end in debug mode, arrival clock in features-only mode).
+        for name, values in (("peak_rate_hz", self.feature_rate_hz),
+                             ("peak_amplitude_ns", self.feature_amplitude_ns),
+                             ("tonic_slope_ns_s", self.feature_slope_ns_s)):
+            if values:
+                series[name] = {"times": list(self.feature_times),
+                                "values": list(values), "segments": None}
+        # gui/iot decomposition packets (level 1): one tonic/phasic value per
+        # acquired sample, timestamped like the S samples of the same batch.
+        for name, values in (("device_tonic_ns", self.decomp_tonic_ns),
+                             ("device_phasic_ns", self.decomp_phasic_ns)):
+            if values:
+                series[name] = {"times": list(self.decomp_times),
+                                "values": list(values), "segments": None}
         selected = samples[first:last]
         if any(sample.source == "dlc" for sample in selected):
             mode = (self.dlc_interpolation.get() if hasattr(self, "dlc_interpolation")
@@ -2405,6 +2541,15 @@ class VCOGui:
             # gui/iot batches announce themselves with a metadata packet; the
             # arrival time is offered as an optional event-marker overlay.
             "batch_marker": {"label": "Batch marker", "unit": "", "kind": "markers", "group": "batch"},
+            # gui/iot feature packets (F, level >= 2): empty unless the
+            # firmware runs with features, one point per decomposed batch.
+            "peak_rate_hz": {"label": "Phasic peak rate", "unit": "Hz"},
+            "peak_amplitude_ns": {"label": "Phasic peak amplitude", "unit": "nS"},
+            "tonic_slope_ns_s": {"label": "Tonic slope", "unit": "nS/s"},
+            # gui/iot decomposition packets (D, level 1): one point per
+            # acquired sample of the device's own tonic/phasic split.
+            "device_tonic_ns": {"label": "Device tonic component", "unit": "nS"},
+            "device_phasic_ns": {"label": "Device phasic component", "unit": "nS"},
         }
 
     def _visible_seconds(self) -> float:
@@ -2769,11 +2914,199 @@ class VCOGui:
         self.last_current_mismatch = None
         return True
 
+    def _append_feature_point(self, stamp, rate_hz, amplitude_ns, slope_ns_s):
+        """Store one F result, keeping the parallel lists time-ordered.
+
+        Debug pairs are normally in order, but a delayed F can arrive after
+        the next batch's F; the workspace bisects these series, so a late
+        point is inserted at its timestamp instead of appended.
+        """
+        position = bisect.bisect_right(self.feature_times, stamp)
+        self.feature_times.insert(position, stamp)
+        self.feature_rate_hz.insert(position, rate_hz)
+        self.feature_amplitude_ns.insert(position, amplitude_ns)
+        self.feature_slope_ns_s.insert(position, slope_ns_s)
+
     def _handle_acquisition_line(self, line, received_at):
-        if not line.startswith(("A,", "R,", "C,", "S,")): return False
+        # The gui/iot decomposition packet is the only "D" line claimed here:
+        # it always carries the @1 header, because the demo application's dLC
+        # event packets also start with "D," and are handled further down.
+        if not (line.startswith(("A,", "R,", "C,", "S,", "F,", "X,"))
+                or line.startswith("D,@1")): return False
         if self.recording_state != "running": return True
         try:
             fields = line.split(",")
+            if fields[0] == "X":
+                # One-shot gui/iot processing identifier, sent before the next
+                # data packet after a run-time parameter was applied. Versioned
+                # format (revision 2): X,@1,level,lambda (level 1) or
+                # X,@1,level,lambda,th1,th2 (level 2), with th1 in hundredths
+                # of sigma and th2 in nS. The @1 marker distinguishes it from
+                # the demo application's dLC buffer-loss X packet.
+                if len(fields) > 1 and fields[1] == "@1":
+                    if len(fields) not in (4, 6):
+                        raise ValueError("Bad processing settings identifier")
+                    level, lam = int(fields[2]), int(fields[3])
+                    if level not in (1, 2) or lam < 0:
+                        raise ValueError("Invalid processing settings identifier")
+                    if len(fields) == 6:
+                        th1, th2 = int(fields[4]), int(fields[5])
+                        if th1 <= 0 or th2 < 0:
+                            raise ValueError("Invalid processing settings identifier")
+                        self.applied_feature_config = (lam, th1, th2)
+                        self._log(f"Device: feature settings (level {level}) · λ {lam} · th1 {th1 / 100:g}σ · th2 {th2} nS")
+                    else:
+                        self.applied_feature_config = (lam, None, None)
+                        self._log(f"Device: decomposition weight (level {level}) · λ {lam}")
+                    return True
+                # Legacy unversioned settings: level 1 sends lambda only,
+                # level >= 2 also th1/th2. The demo's buffer-loss X has three
+                # fields and is declined so the dLC handler still sees it.
+                if len(fields) == 2:
+                    lam = int(fields[1])
+                    if lam < 0:
+                        raise ValueError("Invalid feature identifier")
+                    self.applied_feature_config = (lam, None, None)
+                    self._log(f"Device: decomposition weight · λ {lam}")
+                    return True
+                if len(fields) == 4:
+                    lam, th1, th2 = int(fields[1]), int(fields[2]), int(fields[3])
+                    if lam < 0 or th1 <= 0 or th2 < 0:
+                        raise ValueError("Invalid feature identifier")
+                    self.applied_feature_config = (lam, th1, th2)
+                    self._log(f"Device: feature settings · λ {lam} · th1 {th1 / 100:g}σ · th2 {th2} nS")
+                    return True
+                return False
+            if fields[0] == "D":
+                # gui/iot decomposition packet (level 1): the same @1 header
+                # as S, followed by interleaved tonic (nS) / phasic (signed
+                # nS) values; the header count is twice the sample count.
+                # Each sample keeps the timestamp the S path computes, from
+                # the D packet's own batch clock (in debug mode the D packet
+                # of a batch follows its S packet; in payload-only mode the D
+                # header is the only timing source).
+                if len(fields) < 7 or fields[1] != "@1":
+                    raise ValueError("Bad decomposition packet")
+                batch_id, end_ms, rate, code, count = map(int, fields[2:7])
+                values = [int(value) for value in fields[7:]]
+                if (not 0 <= batch_id <= 0xffffffff or end_ms < 0 or rate <= 0
+                        or not 0 <= code <= 255 or count != len(values)
+                        or count % 2):
+                    raise ValueError("Invalid decomposition packet")
+                if not all(0 <= values[i] <= 65535 if i % 2 == 0
+                           else -0x80000000 <= values[i] <= 0x7fffffff
+                           for i in range(len(values))):
+                    # Tonic is uint16 nS like the S values; phasic is int32
+                    # nS (conductance minus the saturated tonic) and may be
+                    # far larger in magnitude than a uint16.
+                    raise ValueError("Invalid decomposition component")
+                samples = count // 2
+                if not hasattr(self, "iot_decomp_clock"):
+                    self.iot_decomp_clock = BatchClock()
+                # A skipped/invalid decomposition arrives with count 0: the
+                # header is still real capture identity for the clock (and
+                # for pairing a following F), but no components are plotted.
+                # Two component values represent one sample, so the batch
+                # covers samples/rate seconds, not values/rate.
+                reanchored = self.iot_decomp_clock.device_offset is None
+                placement = self.iot_decomp_clock.place(
+                    Batch(values, float(rate), batch_id, end_ms, code,
+                          duration_s=samples / rate),
+                    received_at)
+                if placement is None:
+                    return True
+                end, gap = placement
+                self.iot_debug_stamps[batch_id] = end
+                if len(self.iot_debug_stamps) > 64:
+                    for stale in list(self.iot_debug_stamps)[:-64]:
+                        del self.iot_debug_stamps[stale]
+                if reanchored:
+                    # First batch or firmware restart: stamps from before the
+                    # (re)boot cannot pair with anything.
+                    self.iot_debug_stamps = {batch_id: end}
+                    self.iot_feature_last_id = None
+                if self.first_sample_clock is None:
+                    self.first_sample_clock = self.iot_decomp_clock.origin
+                if gap:
+                    self.segment_id += 1
+                # Each pair spans the same reporting window the S samples of
+                # the batch cover: sample i ends at end - (samples-1-i)/rate.
+                for index in range(samples):
+                    tonic = values[2 * index]
+                    phasic = values[2 * index + 1]
+                    self.decomp_times.append(
+                        max(0.0, end - (samples - 1 - index) / rate))
+                    self.decomp_tonic_ns.append(float(tonic))
+                    self.decomp_phasic_ns.append(float(phasic))
+                return True
+            if fields[0] == "F":
+                # gui/iot per-batch features (level >= 2): one result per
+                # decomposed batch. Versioned F,@2 carries the same capture
+                # identity as the S/D packets of its batch (batch_id, end_ms,
+                # fs_hz, current_code) plus the acquisition length, the
+                # status, and — only for status 0 — the peak rate (mHz),
+                # peak average amplitude (nS) and tonic slope (0.01 nS/s).
+                if len(fields) > 1 and fields[1] == "@2":
+                    feature = parse_feature_batch(line)
+                    if feature.status != 0:
+                        # Invalid results are never plotted as features; the
+                        # batch identity was still announced (and pairs with
+                        # its S/D packets through the debug stamps). Repeat
+                        # notifications for the same batch are suppressed.
+                        if feature.batch_id != self.iot_feature_last_id:
+                            self.iot_feature_last_id = feature.batch_id
+                            self._log(f"Device: feature batch {feature.batch_id} skipped · "
+                                      + FEATURE_STATUS_NAMES.get(feature.status, f"status {feature.status}"))
+                        return True
+                    if feature.batch_id == self.iot_feature_last_id:
+                        return True  # Duplicate F for a batch already plotted.
+                    # Debug mode: the S (or D) packet of this batch already
+                    # placed its end on the shared capture clock; reuse that
+                    # stamp regardless of how long the F packet was delayed.
+                    stamp = self.iot_debug_stamps.get(feature.batch_id)
+                    if stamp is None:
+                        # Features-only stream: the F header is the only
+                        # timing source, anchored on its own independent
+                        # receiver clock (no C/S dependency).
+                        if not hasattr(self, "iot_feature_clock"):
+                            self.iot_feature_clock = BatchClock()
+                        reanchored = self.iot_feature_clock.device_offset is None
+                        placement = self.iot_feature_clock.place(
+                            Batch([], feature.rate, feature.batch_id, feature.end_ms,
+                                  feature.current_code,
+                                  duration_s=feature.sample_count / feature.rate),
+                            received_at)
+                        if placement is None:
+                            return True
+                        stamp, _gap = placement
+                        if reanchored:
+                            self.iot_feature_last_id = None
+                        if self.first_sample_clock is None:
+                            self.first_sample_clock = self.iot_feature_clock.origin
+                    self.iot_feature_last_id = feature.batch_id
+                    self._append_feature_point(stamp, feature.values[0] / 1000.0,
+                                               float(feature.values[1]),
+                                               feature.values[2] / 100.0)
+                    return True
+                # Legacy unversioned F: three values, no capture identity.
+                # Arrival time is the best available stamp.
+                if len(fields) != 4:
+                    raise ValueError("Bad feature packet")
+                rate_millihz, amplitude_ns = int(fields[1]), int(fields[2])
+                slope_cns = int(fields[3])
+                if rate_millihz < 0:
+                    raise ValueError("Invalid feature packet")
+                if self.first_sample_clock is None:
+                    self.first_sample_clock = received_at
+                now = received_at - self.first_sample_clock
+                marker = self.batch_markers[-1] if self.batch_markers else None
+                if marker is not None and 0.0 <= now - marker < 2.0 / max(1.0, self.applied_sampling_hz):
+                    stamp = marker
+                else:
+                    stamp = max(0.0, now)
+                self._append_feature_point(stamp, rate_millihz / 1000.0,
+                                           float(amplitude_ns), slope_cns / 100.0)
+                return True
             if fields[0] == "C":
                 # gui/iot batch metadata: mode, current code, fs in Hz, samples
                 # per batch, optionally followed by the coarse-counter
@@ -2781,7 +3114,9 @@ class VCOGui:
                 if len(fields) not in (5, 9):
                     raise ValueError("Bad batch metadata")
                 mode, current_code, fs_hz, report_samples = map(int, fields[1:5])
-                if mode not in range(3) or not 0 <= current_code <= 255 or fs_hz <= 0 or report_samples <= 0:
+                if mode not in IOT_PROCESSING_LABELS or not 0 <= current_code <= 255 or fs_hz <= 0 or report_samples <= 0:
+                    # Modes 3 (distance to inference boundary) and 4
+                    # (inference) are reserved and not implemented.
                     raise ValueError("Invalid batch metadata")
                 self.applied_mode, self.applied_dlc = mode, False
                 self.applied_report_samples = report_samples
@@ -2806,17 +3141,41 @@ class VCOGui:
                 return True
             if fields[0] == "S":
                 # gui/iot conductance batch in nS, one value per acquired sample.
-                values = [int(value) for value in fields[1:]]
-                if not values or any(value < 0 for value in values):
-                    raise ValueError("Bad conductance batch")
-                rate = max(1.0, self.applied_sampling_hz)
-                if self.first_sample_clock is None:
-                    # Anchor the clock at the start of this first reporting window.
-                    self.first_sample_clock = received_at - len(values) / rate
-                # UART arrival includes transmission/host scheduling jitter.
-                # DMA samples are periodic: continue the sample clock, not the arrival clock.
-                previous = getattr(self, "samples", ())
-                end = previous[-1].time_s + len(values) / rate if previous else len(values) / rate
+                batch = parse_batch(line, max(1.0, self.applied_sampling_hz))
+                values, rate = batch.values, batch.rate
+                if batch.batch_id is not None:
+                    if self.first_sample_clock is None or not hasattr(self, "iot_batch_clock"):
+                        self.iot_batch_clock = BatchClock()
+                        self.iot_batch_clock.origin = self.first_sample_clock
+                    reanchored = self.iot_batch_clock.device_offset is None
+                    placement = self.iot_batch_clock.place(batch, received_at)
+                    if placement is None:
+                        return True
+                    end, gap = placement
+                    self.iot_debug_stamps[batch.batch_id] = end
+                    if len(self.iot_debug_stamps) > 64:
+                        for stale in list(self.iot_debug_stamps)[:-64]:
+                            del self.iot_debug_stamps[stale]
+                    if reanchored:
+                        # First batch or firmware restart: debug pair stamps
+                        # from before the (re)boot cannot pair with anything.
+                        self.iot_debug_stamps = {batch.batch_id: end}
+                        self.iot_feature_last_id = None
+                    self.first_sample_clock = self.iot_batch_clock.origin
+                    if gap:
+                        self.segment_id += 1
+                    if not values:
+                        # Invalid acquisition (zero values): the capture
+                        # identity was observed, nothing is plotted or marked.
+                        return True
+                    self.applied_sampling_hz = self.applied_supply_hz = rate
+                    self.applied_current_ua = batch.current_code * IDAC_STEP_NA / 1000
+                    self.applied_report_samples = len(values)
+                else:
+                    if self.first_sample_clock is None:
+                        self.first_sample_clock = received_at - len(values) / rate
+                    previous = getattr(self, "samples", ())
+                    end = previous[-1].time_s + len(values) / rate if previous else len(values) / rate
                 self.batch_markers.append(end)  # one marker per completed batch
                 current_nA = int(round(self.applied_current_ua * 1000))
                 # P operating point of this batch: the double-tap p_hz from the
@@ -3568,10 +3927,38 @@ class VCOGui:
         if request_id == self.supply_request_id and self.pending_supply_millihz is not None:
             self._finish_supply_request("No P sampling confirmation; check Messages.")
 
+    def _iot_batch_limit(self):
+        """Largest per-half batch the built firmware can hold.
+
+        From IOT_PROCESSING_LEVEL 1 on (as written by the last Build) the DMA
+        buffer shares SRAM1 with the processing arrays, so the limit is the
+        decomposition capacity; acquisition-only firmware reserves the whole
+        16 KiB bank for samples.
+        """
+        if read_define("IOT_PROCESSING_LEVEL", IOT_SOURCE) >= 1:
+            return read_define("IOT_DECOMP_MAX_SAMPLES", IOT_SOURCE)
+        return read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4)
+
+    def _iot_processing_changed(self, *_args):
+        """Enable the controls the built processing level can actually use.
+
+        Acquisition only compiles the settings symbols out entirely: every
+        feature widget dies. Decomposition-only firmware still applies lambda
+        at run time, but the peak thresholds belong to the (compiled-out)
+        feature extraction, so those two stay disabled until 'Acquisition +
+        features'.
+        """
+        processing = self.iot_processing.get()
+        for widget, state in self.feature_widgets:
+            widget.configure(state=state if processing != "Acquisition only" else "disabled")
+        thresholds_on = processing == "Acquisition + features"
+        for widget, state in self.threshold_widgets:
+            widget.configure(state=state if thresholds_on else "disabled")
+
     def apply_batch_size(self):
         try:
             samples = self._positive_int(self.iot_report_samples.get(), "Batch buffer")
-            limit = read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4)
+            limit = self._iot_batch_limit()
             if samples > limit:
                 raise ValueError(f"Batch buffer must be 1–{limit} samples.")
             if self.project.get() != "gui/iot" or self.recording_state != "running":
@@ -3587,6 +3974,37 @@ class VCOGui:
                 message = f"Requested {samples} samples per batch; awaiting the DMA boundary (up to two batches)."
             except (OSError, ValueError, RuntimeError) as error:
                 message = f"Batch size update failed: {error}"
+            self.events.put(("output", message))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def apply_feature_settings(self):
+        level = read_define("IOT_PROCESSING_LEVEL", IOT_SOURCE)
+        if level == 0:
+            self._log("The firmware was built without processing; select 'Acquisition + decomposition' or "
+                      "'Acquisition + features' and build first.")
+            return
+        try:
+            lam = self._positive_int(self.feature_lambda.get(), "λ smoothing")
+            th1 = self._positive_int(self.feature_th1.get(), "Peak statistical threshold")
+            th2 = self._positive_int(self.feature_th2.get(), "Peak prominence threshold")
+            if not 1 <= lam <= 1000:
+                raise ValueError("λ smoothing must be 1–1000.")
+        except ValueError as error:
+            self._log(str(error))
+            return
+        if self.project.get() != "gui/iot" or self.recording_state != "running":
+            self._log("Build applies the startup feature settings; start gui/iot to change them live.")
+            return
+
+        def worker():
+            try:
+                write_runtime_words({"iot_requested_lambda": lam,
+                                     "iot_requested_peak_th1": th1,
+                                     "iot_requested_peak_th2": th2})
+                message = (f"Requested feature settings (λ {lam}, th1 {th1}, th2 {th2}); "
+                           "awaiting the DMA boundary. The device announces them with an X packet.")
+            except (OSError, ValueError, RuntimeError) as error:
+                message = f"Feature settings update failed: {error}"
             self.events.put(("output", message))
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3830,10 +4248,34 @@ class VCOGui:
                                "INJECTED_CURRENT_NA": self._requested_current_na()}
                     applied_current = changes["INJECTED_CURRENT_NA"] / 1000
                     batch_samples = self._positive_int(self.iot_report_samples.get(), "Batch buffer")
-                    batch_limit = read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4)
+                    processing_levels = {"Acquisition only": 0, "Acquisition + decomposition": 1,
+                                         "Acquisition + features": 2}
+                    level = processing_levels[self.iot_processing.get()]
+                    # From decomposition level on the DMA buffer shares SRAM1
+                    # with the processing arrays, so batches cap at the
+                    # decomposition capacity; acquisition-only keeps the full
+                    # bank.
+                    batch_limit = (read_define("IOT_DECOMP_MAX_SAMPLES", IOT_SOURCE)
+                                   if level >= 1
+                                   else read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4))
                     if batch_samples > batch_limit:
                         raise ValueError(f"Batch buffer must be 1–{batch_limit} samples per half.")
                     changes["IOT_REPORT_SAMPLES"] = batch_samples
+                    changes["IOT_PROCESSING_LEVEL"] = level
+                    # Processing startup settings from the FEATURE EXTRACTION
+                    # section; λ and the peak thresholds can still change at
+                    # run time through the requested symbols. At level 0 the
+                    # processing code compiles to nothing, so the defines are
+                    # left as they are.
+                    if level >= 1:
+                        lam = self._positive_int(self.feature_lambda.get(), "λ smoothing")
+                        if not 1 <= lam <= 1000:
+                            raise ValueError("λ smoothing must be 1–1000.")
+                        changes.update(
+                            IOT_FEATURES_DEBUG=1 if self.feature_debug.get().startswith("Debug") else 0,
+                            IOT_LAMBDA=lam,
+                            IOT_PEAK_TH1=self._positive_int(self.feature_th1.get(), "Peak statistical threshold"),
+                            IOT_PEAK_TH2=self._positive_int(self.feature_th2.get(), "Peak prominence threshold"))
                 if project == "gui/demo":
                     changes["VCO_SAMPLE_RATE_MILLIHZ"] = round(sampling * 1000)
                     changes["INJECTED_CURRENT_NA"] = self._requested_current_na()
@@ -4352,6 +4794,21 @@ class SerialCapture(VCOGui):
         self.transfer_curve = panel.transfer_curve
         self.first_sample_clock = panel.first_sample_clock
         self.batch_markers = []
+        # gui/iot packet state the shared batch handlers expect: the capture
+        # runs the same tested parser on the reader thread, so every list and
+        # clock the S/D/F/X handlers touch must exist here without Tk.
+        self.feature_times = []
+        self.feature_rate_hz = []
+        self.feature_amplitude_ns = []
+        self.feature_slope_ns_s = []
+        self.decomp_times = []
+        self.decomp_tonic_ns = []
+        self.decomp_phasic_ns = []
+        self.applied_feature_config = None
+        self.iot_debug_stamps = {}
+        self.iot_feature_last_id = None
+        self.iot_p_uv = 0
+        self.applied_report_samples = 0
         self.offset_uv = panel.offset_uv
         self.samples = []
         self.segment_id = 0

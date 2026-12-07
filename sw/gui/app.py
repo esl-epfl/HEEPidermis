@@ -94,6 +94,9 @@ class SignalRow:
     y_min: float = 0.0
     y_max: float = 1.0
     range_set: bool = False  # True once the user edits any range field.
+    # Display-only trailing moving mean over samples (1 = off). Like amplify
+    # and transform it changes only the plot, never the recorded data.
+    moving_mean: int = 1
     # Feature-extraction settings (device == "features"): the decomposition
     # algorithm and peak parameters used by this feature row.
     algorithm: str = ""
@@ -226,6 +229,31 @@ def amplify_values(values, mode):
     except ValueError:
         return values, False
     return [v * factor for v in values], False
+
+
+def moving_mean_values(values, window, segments=None):
+    """Trailing moving mean over samples; window 1 returns the values as-is.
+
+    The average never crosses a segment boundary (segments mark recording
+    gaps/reconstructions), and partial windows at the start of a run average
+    the samples available so far, matching the device panels' moving average.
+    """
+    window = int(window)
+    if window <= 1 or not values:
+        return values
+    out = [0.0] * len(values)
+    run_start = 0
+    total = 0.0
+    for index, value in enumerate(values):
+        if segments is not None and index > 0 and segments[index] != segments[index - 1]:
+            run_start = index
+            total = 0.0
+        total += value
+        if index - run_start >= window:
+            total -= values[index - window]
+        count = min(window, index - run_start + 1)
+        out[index] = total / count
+    return out
 
 
 def _channels(color: str):
@@ -540,17 +568,17 @@ class Workspace:
         # X/hide/color lead the row so they are always visible and next to
         # each other, before the signal pickers.
         for column, (weight, minimum) in enumerate(zip(
-                (1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1),
-                (36, 42, 32, 96, 120, 40, 48, 58, 60, 60, 52, 68, 40, 36, 195, 195, 48))):
+                (1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1),
+                (36, 42, 32, 96, 120, 40, 48, 44, 58, 60, 60, 52, 68, 40, 36, 195, 195, 48))):
             self.signal_table.columnconfigure(column, weight=weight, minsize=minimum)
-        headers = ("X", "Hide", "", "Source", "Signal", "St", "Y", "Range", "Min", "Max",
+        headers = ("X", "Hide", "", "Source", "Signal", "St", "Y", "MA", "Range", "Min", "Max",
                    "Style", "Amplify", "α", "Z", "A", "B", "Conf.")
         for column, title in enumerate(headers):
             label = ttk.Label(self.signal_table, text=title, style="Muted.TLabel")
             label.grid(row=0, column=column, sticky="w", padx=2)
-            if column == 16:
+            if column == 17:
                 self.params_header = label
-            elif column in (14, 15):
+            elif column in (15, 16):
                 self.comparison_headers.append(label)
         self.params_header.grid_remove()
         add_bar = ttk.Frame(self.signals_section)
@@ -560,9 +588,10 @@ class Workspace:
         self.signal_hint = ttk.Label(
             self.signals_section,
             text="Stack chooses the plot row (all rows share the time axis). "
-                 "Range sets the y-axis: Auto fits the visible data, Fixed pins "
-                 "it to Min–Max (NRMSE defaults to 0–100, correlation to −1–1; "
-                 "device signals default to Auto). "
+                 "MA is a trailing moving mean over samples (1 = off, display "
+                 "only). Range sets the y-axis: Auto fits the visible data, "
+                 "Fixed pins it to Min–Max (NRMSE defaults to 0–100, "
+                 "correlation to −1–1; device signals default to Auto). "
                  "'normalize row/axis' overrides the amplification of every other "
                  "signal in the same stack and y-axis. Feature rows (conf.) extract "
                  "peaks, per-peak measures or the tonic/phasic decomposition from a "
@@ -1229,7 +1258,7 @@ class Workspace:
             widgets["stack"].configure(state="disabled")
             widgets["stack"].set(row.stack)
             for key in ("axis", "y_scale", "y_min", "y_max", "transform", "amplify",
-                        "alpha", "zorder"):
+                        "moving_mean", "alpha", "zorder"):
                 widgets[key].configure(state="disabled")
             for key in ("source_a", "source_b"):
                 widgets[key].set("—")
@@ -1241,7 +1270,7 @@ class Workspace:
         # Restore editable states (comboboxes are readonly by construction).
         for key in ("axis", "y_scale", "transform", "amplify"):
             widgets[key].configure(state="readonly")
-        for key in ("y_min", "y_max", "alpha", "zorder"):
+        for key in ("y_min", "y_max", "alpha", "zorder", "moving_mean"):
             widgets[key].configure(state="normal")
         widgets["stack"].configure(state="normal")
         if row.device == "features":
@@ -1336,52 +1365,57 @@ class Workspace:
         axis.set(row.axis)
         axis.grid(row=table_row, column=6, sticky="ew", padx=2, pady=2)
         axis.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=axis: self._value_changed(w, "axis", b.get()))
+        moving_mean = ttk.Spinbox(self.signal_table, from_=1, to=1000000, width=5)
+        moving_mean.set(row.moving_mean)
+        moving_mean.grid(row=table_row, column=7, sticky="ew", padx=2, pady=2)
+        moving_mean.bind("<Return>", lambda _e, w=widgets, b=moving_mean: self._value_changed(w, "moving_mean", b.get()))
+        moving_mean.bind("<FocusOut>", lambda _e, w=widgets, b=moving_mean: self._value_changed(w, "moving_mean", b.get()))
         y_scale = ttk.Combobox(self.signal_table, values=("Auto", "Fixed"), width=5, state="readonly")
         y_scale.set(row.y_scale)
-        y_scale.grid(row=table_row, column=7, sticky="ew", padx=2, pady=2)
+        y_scale.grid(row=table_row, column=8, sticky="ew", padx=2, pady=2)
         y_scale.bind("<<ComboboxSelected>>",
                      lambda _e, w=widgets, b=y_scale: self._range_mode_changed(w, b.get()))
         y_min = ttk.Spinbox(self.signal_table, from_=-1e12, to=1e12, increment=0.1, width=7)
         y_min.set(f"{row.y_min:g}")
-        y_min.grid(row=table_row, column=8, sticky="ew", padx=2, pady=2)
+        y_min.grid(row=table_row, column=9, sticky="ew", padx=2, pady=2)
         y_min.bind("<Return>", lambda _e, w=widgets, b=y_min: self._value_changed(w, "y_min", b.get()))
         y_min.bind("<FocusOut>", lambda _e, w=widgets, b=y_min: self._value_changed(w, "y_min", b.get()))
         y_max = ttk.Spinbox(self.signal_table, from_=-1e12, to=1e12, increment=0.1, width=7)
         y_max.set(f"{row.y_max:g}")
-        y_max.grid(row=table_row, column=9, sticky="ew", padx=2, pady=2)
+        y_max.grid(row=table_row, column=10, sticky="ew", padx=2, pady=2)
         y_max.bind("<Return>", lambda _e, w=widgets, b=y_max: self._value_changed(w, "y_max", b.get()))
         y_max.bind("<FocusOut>", lambda _e, w=widgets, b=y_max: self._value_changed(w, "y_max", b.get()))
         transform = ttk.Combobox(self.signal_table, values=TRANSFORM_CHOICES, width=7, state="readonly")
         transform.set(row.transform)
-        transform.grid(row=table_row, column=10, sticky="ew", padx=2, pady=2)
+        transform.grid(row=table_row, column=11, sticky="ew", padx=2, pady=2)
         transform.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=transform: self._value_changed(w, "transform", b.get()))
         amplify = ttk.Combobox(self.signal_table, values=AMPLIFY_CHOICES, width=6, state="readonly")
         amplify.set(row.amplify)
-        amplify.grid(row=table_row, column=11, sticky="ew", padx=2, pady=2)
+        amplify.grid(row=table_row, column=12, sticky="ew", padx=2, pady=2)
         amplify.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=amplify: self._value_changed(w, "amplify", b.get()))
         alpha = ttk.Spinbox(self.signal_table, from_=0.0, to=1.0, increment=0.05, width=4)
         alpha.set(row.alpha)
-        alpha.grid(row=table_row, column=12, sticky="ew", padx=2, pady=2)
+        alpha.grid(row=table_row, column=13, sticky="ew", padx=2, pady=2)
         alpha.bind("<Return>", lambda _e, w=widgets, b=alpha: self._value_changed(w, "alpha", b.get()))
         alpha.bind("<FocusOut>", lambda _e, w=widgets, b=alpha: self._value_changed(w, "alpha", b.get()))
         zorder = ttk.Spinbox(self.signal_table, from_=-10, to=10, width=3)
         zorder.set(row.zorder)
-        zorder.grid(row=table_row, column=13, sticky="ew", padx=2, pady=2)
+        zorder.grid(row=table_row, column=14, sticky="ew", padx=2, pady=2)
         zorder.bind("<Return>", lambda _e, w=widgets, b=zorder: self._value_changed(w, "zorder", b.get()))
         zorder.bind("<FocusOut>", lambda _e, w=widgets, b=zorder: self._value_changed(w, "zorder", b.get()))
         source_a = ttk.Combobox(self.signal_table, width=26, state="disabled")
-        source_a.grid(row=table_row, column=14, sticky="ew", padx=2, pady=2)
+        source_a.grid(row=table_row, column=15, sticky="ew", padx=2, pady=2)
         source_a.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=source_a: self._value_changed(w, "source_a", b.get()))
         source_b = ttk.Combobox(self.signal_table, width=26, state="disabled")
-        source_b.grid(row=table_row, column=15, sticky="ew", padx=2, pady=2)
+        source_b.grid(row=table_row, column=16, sticky="ew", padx=2, pady=2)
         source_b.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=source_b: self._value_changed(w, "source_b", b.get()))
         params = ttk.Button(self.signal_table, text="conf.", width=6,
                             command=lambda w=widgets: self._configure_feature(w))
-        params.grid(row=table_row, column=16, sticky="ew", padx=2, pady=2)
+        params.grid(row=table_row, column=17, sticky="ew", padx=2, pady=2)
         params.grid_remove()
         widgets.update(device=device_box, signal=signal_box, hide=hide, remove=remove, stack=stack,
-                       axis=axis, y_scale=y_scale, y_min=y_min, y_max=y_max, transform=transform,
-                       amplify=amplify, color=color, alpha=alpha, zorder=zorder,
+                       axis=axis, moving_mean=moving_mean, y_scale=y_scale, y_min=y_min, y_max=y_max,
+                       transform=transform, amplify=amplify, color=color, alpha=alpha, zorder=zorder,
                        source_a=source_a, source_b=source_b, params=params)
         self.table_rows.append(widgets)
         self._update_signal_values(widgets)
@@ -1397,6 +1431,9 @@ class Workspace:
                          "the visible data; 'Fixed' pins the axis to Min–Max. "
                          "Comparison rows default to fixed (NRMSE 0–100, "
                          "correlation −1–1); device signals default to Auto.")
+        Tooltip(moving_mean, "Trailing moving mean over samples for this signal "
+                             "(display only; never touches the recorded data). "
+                             "1 = off.")
         Tooltip(y_min, "Lower axis limit used when Range is Fixed.")
         Tooltip(y_max, "Upper axis limit used when Range is Fixed.")
         Tooltip(stack, "Row of stacked plots (all share the same time axis).")
@@ -1512,10 +1549,12 @@ class Workspace:
     def _value_changed(self, widgets, name, value):
         row = widgets["row"]
         try:
-            if name in ("stack", "zorder"):
+            if name in ("stack", "zorder", "moving_mean"):
                 value = int(float(value))
                 if name == "stack":
                     value = min(PLOT_ROWS_MAX, max(1, value))
+                if name == "moving_mean":
+                    value = max(1, value)
                 setattr(row, name, value)
             elif name == "alpha":
                 row.alpha = min(1.0, max(0.0, float(value)))
@@ -2269,6 +2308,7 @@ class Workspace:
                         "amplify": "1x", "unit": unit, "label": label,
                         "peaks": [], "annotations": [], "y_range": self._row_range(row),
                         "decision_spans": data.get("spans", [])}
+        values = moving_mean_values(values, row.moving_mean, segments)
         values, _ = amplify_values(values, row.amplify)
         # Transform is display-only: "markers" plots the raw samples as dots
         # with no connecting line (useful to judge the real sampling rate),

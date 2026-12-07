@@ -1,0 +1,149 @@
+"""IoT batch wire format and independent per-receiver capture clocks."""
+
+from dataclasses import dataclass
+
+
+@dataclass
+class Batch:
+    values: list
+    rate: float
+    batch_id: int = None
+    end_ms: int = None
+    current_code: int = None
+    # Seconds of acquisition the batch covers. Defaults to len(values)/rate,
+    # which is only correct when one value represents one sample: a D
+    # decomposition batch carries two component values (tonic/phasic) per
+    # sample, so its callers pass duration_s = sample_count / rate.
+    duration_s: float = None
+
+
+def parse_batch(line, legacy_rate):
+    fields = line.split(",")
+    if fields[0] != "S":
+        raise ValueError("not a conductance batch")
+    if len(fields) > 1 and fields[1] == "@1":
+        if len(fields) < 7:
+            raise ValueError("incomplete timed batch")
+        batch_id, end_ms, rate, code, count = map(int, fields[2:7])
+        values = [int(value) for value in fields[7:]]
+        if (not 0 <= batch_id <= 0xffffffff or end_ms < 0 or rate <= 0
+                or not 0 <= code <= 255 or count != len(values)):
+            raise ValueError("invalid timed batch header or sample count")
+        batch = Batch(values, float(rate), batch_id, end_ms, code)
+    else:
+        batch = Batch([int(value) for value in fields[1:]], max(1.0, legacy_rate))
+    if any(not 0 <= value <= 65535 for value in batch.values):
+        raise ValueError("invalid conductance batch")
+    # A timed batch with zero values is an invalid acquisition (status not
+    # VALID): the header is still real capture identity, so receivers must
+    # observe it on the clock and plot nothing. Legacy lines without values
+    # carry no information at all and stay invalid.
+    if not batch.values and batch.batch_id is None:
+        raise ValueError("invalid conductance batch")
+    return batch
+
+
+FEATURE_STATUS_NAMES = {
+    1: "too short (<4 samples)",
+    2: "over capacity",
+    3: "invalid processing/input",
+    4: "capture overwritten",
+}
+
+
+@dataclass
+class FeatureBatch:
+    """One F,@2 packet: self-contained per-batch feature result."""
+
+    batch_id: int
+    end_ms: int
+    rate: float
+    current_code: int
+    sample_count: int
+    status: int
+    values: list
+
+
+def parse_feature_batch(line):
+    """Parse and validate F,@2,batch_id,end_ms,fs_hz,current_code,
+    sample_count,status,value_count[,rate,amplitude,slope].
+
+    Valid batches (status 0) carry exactly three values: unsigned peak rate
+    in mHz, signed mean phasic peak height in nS, signed tonic slope in
+    0.01 nS/s. Invalid batches (nonzero status) carry zero values — never
+    three placeholder zeros. Anything else raises ValueError.
+    """
+    fields = line.split(",")
+    if len(fields) < 2 or fields[0] != "F" or fields[1] != "@2":
+        raise ValueError("not a versioned feature batch")
+    if len(fields) not in (9, 12):
+        raise ValueError("incomplete feature batch")
+    batch_id, end_ms, rate, code, sample_count, status, value_count = map(int, fields[2:9])
+    values = [int(value) for value in fields[9:]]
+    if (not 0 <= batch_id <= 0xffffffff or end_ms < 0 or rate <= 0
+            or not 0 <= code <= 255 or sample_count < 0 or status < 0
+            or len(values) != value_count):
+        raise ValueError("invalid feature batch header")
+    if status == 0:
+        if value_count != 3:
+            raise ValueError("valid feature batch must carry three values")
+        peak_rate_millihz, amplitude_ns, slope_cns = values
+        if (not 0 <= peak_rate_millihz <= 0xffffffff
+                or not -0x80000000 <= amplitude_ns <= 0x7fffffff
+                or not -0x80000000 <= slope_cns <= 0x7fffffff):
+            raise ValueError("feature value out of range")
+    elif value_count != 0:
+        raise ValueError("invalid feature batch must carry zero values")
+    return FeatureBatch(batch_id, end_ms, float(rate), code, sample_count, status, values)
+
+
+class BatchClock:
+    """Anchor once to this receiver; subsequent timed batches use device time.
+
+    No other panel's data or clock is consulted. The initial absolute offset
+    includes transport latency; elapsed capture times and gaps do not.
+    Legacy packets lack capture timing and use arrival time as a fallback.
+    """
+
+    def __init__(self):
+        self.origin = None
+        self.end = None
+        self.last_id = None
+        self.last_ms = None
+        self.device_offset = None
+
+    def place(self, batch, received_at):
+        duration = (batch.duration_s if batch.duration_s is not None
+                    else len(batch.values) / batch.rate)
+        if self.origin is None:
+            self.origin = received_at - duration
+        gap = False
+        if batch.end_ms is not None:
+            stamp = batch.end_ms / 1000.0
+            if self.last_ms is not None:
+                advance = (batch.batch_id - self.last_id) & 0xffffffff
+                if batch.end_ms < self.last_ms and (batch.batch_id == 0 or advance > 0x80000000):
+                    # Firmware restarted: start a new segment at arrival time.
+                    self.device_offset = None
+                    gap = True
+                elif advance == 0:
+                    return None  # Duplicate batch: never plot it twice.
+                elif batch.end_ms <= self.last_ms or advance > 0x80000000:
+                    return None  # Stale/out-of-order batch.
+                else:
+                    gap = advance != 1
+            if self.device_offset is None:
+                end = max(duration, received_at - self.origin,
+                          (self.end + duration) if self.end is not None else duration)
+                self.device_offset = end - stamp
+            end = stamp + self.device_offset
+            self.last_ms, self.last_id = batch.end_ms, batch.batch_id
+        else:
+            end = max(received_at - self.origin,
+                      self.end + duration if self.end is not None else duration)
+        if self.end is not None:
+            # Allow millisecond timestamp rounding and interrupt latency, but
+            # break the plotted line across missing samples/reconfiguration gaps.
+            gap |= end - duration - self.end > max(0.005, 0.5 / batch.rate)
+        self.end = end
+        return end, gap

@@ -7,6 +7,10 @@
 #include <stdint.h>
 #include "iot_config.h"
 
+// Metadata followed by the selected stage and optional immediate predecessor.
+// All payloads share the current capture identity. See sw/gui/PROTOCOL.md.
+void iot_transmit_selected(const uint16_t *conductance_nS);
+
 // Batch packet: batch parameters (mode, current code, fs in Hz, samples
 // per batch). Sent before every data batch.
 void iot_transmit_info(void);
@@ -14,5 +18,24 @@ void iot_transmit_info(void);
 // One line per report buffer: "S,<g0_nS>,<g1_nS>,...". GPIO 0 is raised
 // before the first byte and dropped after the last one.
 void iot_transmit_batch(const uint16_t *conductance_nS);
+
+#if IOT_PROCESSING_LEVEL >= 1
+// One-shot processing identifier: "X,@1,<level>,<lambda>[,<th1>,<th2>]" before the
+// next data packet after any run-time parameter was applied at a DMA
+// boundary. Same GPIO 0 framing as the other packets.
+void iot_transmit_feature_info(void);
+
+// Per-batch decomposition: "D,@1,<id>,<end_ms>,<fs>,<cur>,<count>" followed
+// by count interleaved "<tonic_nS>,<phasic_nS>" values (count is twice the
+// decomposed sample count; phasic is signed). Same @1 header and GPIO 0
+// framing as the S batch packet.
+void iot_transmit_decomposition(void);
+#endif
+
+#if IOT_PROCESSING_LEVEL >= 2
+// Per-batch F,@2: capture header, sample count, status, value count, values.
+// Invalid results have zero values; amplitude and slope are signed.
+void iot_transmit_features(void);
+#endif // IOT_PROCESSING_LEVEL >= 2
 
 #endif // TRANSMIT_H_
