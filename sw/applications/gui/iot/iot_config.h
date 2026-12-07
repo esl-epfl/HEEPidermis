@@ -15,7 +15,7 @@
 #define IOT_FS_HZ 10
 // Reporting frequency, in samples per DMA buffer half. The CPU wakes up,
 // converts and transmits once per IOT_REPORT_SAMPLES samples.
-#define IOT_REPORT_SAMPLES 40
+#define IOT_REPORT_SAMPLES 10
 // Injected current in nA (multiple of IDAC_LSB_NA). Startup value only: the
 // GUI updates the current at run time through the iot_requested_current_na
 // JTAG symbol, applied between batches.
@@ -23,7 +23,7 @@
 // Processing ladder: 0 = acquisition only, 1 = + tonic/phasic decomposition
 // (D packets), 2 = + feature extraction (F packets). Reserved: 3 = distance
 // to inference boundary, 4 = inference. Neither is implemented.
-#define IOT_PROCESSING_LEVEL 1
+#define IOT_PROCESSING_LEVEL 2
 // Diagnostic: freeze the P reference used by the LUT conversion to a fixed
 // frequency (Hz) instead of measuring it from the coarse counter each batch.
 // 0 = measure normally. With a nonzero value the absolute conductance is
@@ -50,7 +50,7 @@
 // GUI updates them at run time through iot_requested_peak_th1 and
 // iot_requested_peak_th2, applied between DMA transactions.
 #define IOT_PEAK_TH1 200
-#define IOT_PEAK_TH2 10
+#define IOT_PEAK_TH2 7
 // Half-window of the statistical filter, in samples. Compile-time only.
 #define IOT_PEAK_W1 5
 // Maximum distance in samples to search for the neighbouring minimum of the

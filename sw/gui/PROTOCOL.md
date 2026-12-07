@@ -291,7 +291,12 @@ code (40 nA/step), and count are repeated so losing `C` cannot misinterpret `S`.
 The received sample count must match `count` exactly.
 
 Each GUI source independently anchors its first batch to its own receipt
-time, then uses device capture-time differences and 1/fs sample spacing.
+time, then uses device capture-time differences. When a batch directly
+follows the previous one (next `batch_id`, interval at most 1.5× the nominal
+batch duration), its samples are spread evenly between the previous and the
+current batch end, because the real sampling rate can differ slightly from
+`fs_hz`; otherwise (first batch, after a gap) they use 1/fs spacing back from
+the batch end. `D` samples of a debug batch reuse the span of its `S` packet.
 Missing batches leave gaps; batch-size changes do not compress time. Arduino
 never reads HEEPidermis panel data. Absolute cross-transport alignment still
 has an initial latency offset (BLE buffering is not clock synchronization);

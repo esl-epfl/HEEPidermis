@@ -111,13 +111,26 @@ class BatchClock:
         self.last_id = None
         self.last_ms = None
         self.device_offset = None
+        # Start of the most recently placed batch (see place()).
+        self.start = None
 
     def place(self, batch, received_at):
+        """Return (end, gap) for the batch; also sets self.start.
+
+        The device's real sampling rate can differ slightly from the nominal
+        fs (e.g. 10 Hz batches of 10 samples measured 1.0-1.1 s apart). When
+        a batch directly follows the previous one (next batch_id), it covers
+        the whole interval since the previous batch end, so self.start is
+        that previous end and the caller spreads the samples evenly over
+        [start, end] instead of assuming 1/fs spacing. That avoids artificial
+        gaps between batches. Otherwise start = end - nominal duration.
+        """
         duration = (batch.duration_s if batch.duration_s is not None
                     else len(batch.values) / batch.rate)
         if self.origin is None:
             self.origin = received_at - duration
         gap = False
+        contiguous = False
         if batch.end_ms is not None:
             stamp = batch.end_ms / 1000.0
             if self.last_ms is not None:
@@ -132,6 +145,7 @@ class BatchClock:
                     return None  # Stale/out-of-order batch.
                 else:
                     gap = advance != 1
+                    contiguous = advance == 1
             if self.device_offset is None:
                 end = max(duration, received_at - self.origin,
                           (self.end + duration) if self.end is not None else duration)
@@ -141,9 +155,28 @@ class BatchClock:
         else:
             end = max(received_at - self.origin,
                       self.end + duration if self.end is not None else duration)
+        start = end - duration
         if self.end is not None:
-            # Allow millisecond timestamp rounding and interrupt latency, but
-            # break the plotted line across missing samples/reconfiguration gaps.
-            gap |= end - duration - self.end > max(0.005, 0.5 / batch.rate)
+            interval = end - self.end
+            if contiguous and 0 < interval <= 1.5 * duration:
+                # Next batch with a plausible length: no samples are missing,
+                # only the real rate differs from the nominal one.
+                start = self.end
+            else:
+                # Allow millisecond timestamp rounding and interrupt latency, but
+                # break the plotted line across missing samples/reconfiguration gaps.
+                gap |= end - duration - self.end > max(0.005, 0.5 / batch.rate)
         self.end = end
+        self.start = start
         return end, gap
+
+
+def sample_times(start, end, count):
+    """Times of `count` samples spread evenly over (start, end].
+
+    The last sample sits at the batch end, like the firmware's capture end.
+    """
+    if count <= 0:
+        return []
+    step = (end - start) / count
+    return [max(0.0, end - (count - 1 - index) * step) for index in range(count)]

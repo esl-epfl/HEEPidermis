@@ -5,9 +5,10 @@ The Arduino (sw/arduino/forwarder) receives HEEPidermis UART packets,
 encrypts every line with ChaCha20-Poly1305 and forwards it over BLE. This
 panel connects to the board, reassembles and decrypts the frames with the
 shared ``protocol.py``, and exposes the decrypted batch packets (``C``
-metadata and ``S`` conductance lines, same format as the gui/iot firmware)
-as a conductance signal plus optional batch markers. It can also program
-the board with the forwarder's setup.sh/flash.sh scripts.
+metadata, ``S`` conductance and ``D`` tonic/phasic decomposition lines, same
+format as the gui/iot firmware) as workspace signals plus optional batch
+markers. It can also program the board with the forwarder's setup.sh/flash.sh
+scripts.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from ...common.theme import UI_PLOT, UI_MUTED, configure_style
-from ...common.batch import BatchClock, parse_batch
+from ...common.batch import Batch, BatchClock, parse_batch, sample_times
 
 ROOT = Path(__file__).resolve().parents[3]
 FORWARDER = ROOT / "arduino" / "forwarder"
@@ -176,6 +177,12 @@ class ArduinoGUI:
         self.conductance = []  # µS
         self.segments = []
         self.batch_markers = []
+        # gui/iot decomposition packets (D, level 1): device tonic (nS) and
+        # phasic (signed nS) components, one pair per processed sample.
+        self.decomp_times = []
+        self.decomp_tonic_ns = []
+        self.decomp_phasic_ns = []
+        self.decomp_clock = BatchClock()
         self.fs_hz = 0.0
         self.worker = None
         self.flash_process = None
@@ -272,6 +279,11 @@ class ArduinoGUI:
                 self.conductance = []
                 self.segments = []
                 self.batch_markers = []
+                self.decomp_times = []
+                self.decomp_tonic_ns = []
+                self.decomp_phasic_ns = []
+                self.decomp_clock = BatchClock()
+                self.batch_spans = {}
                 self.first_sample_clock = None
         elif action == "pause":
             self.recording_state = "paused"
@@ -282,6 +294,11 @@ class ArduinoGUI:
                 self.conductance = []
                 self.segments = []
                 self.batch_markers = []
+                self.decomp_times = []
+                self.decomp_tonic_ns = []
+                self.decomp_phasic_ns = []
+                self.decomp_clock = BatchClock()
+                self.batch_spans = {}
                 self.first_sample_clock = None
 
     def transport_state(self):
@@ -292,7 +309,7 @@ class ArduinoGUI:
     # ------------------------------------------------------- packet input
 
     def _handle_line(self, line):
-        """Parse one decrypted packet; same C/S format as the heepidermis source."""
+        """Parse one decrypted packet; same C/S/D format as the heepidermis source."""
         if self.recording_state != "running":
             return
         fields = line.split(",")
@@ -318,26 +335,80 @@ class ArduinoGUI:
                               f"{FORWARDER_MAX_LINE} B and drops longer ones, so these "
                               f"batches may be dropped. Use ~{(FORWARDER_MAX_LINE - 64) // 6} "
                               "samples or fewer.", "dec")
+            elif fields[0] == "D" and len(fields) > 1 and fields[1] == "@1":
+                # gui/iot decomposition packet (level 1): interleaved tonic
+                # (uint16 nS) and phasic (int32 nS) components; the header
+                # count is twice the number of processed samples.
+                if len(fields) < 7:
+                    raise ValueError("Bad decomposition packet")
+                batch_id, end_ms, rate, code, count = map(int, fields[2:7])
+                values = [int(value) for value in fields[7:]]
+                if (not 0 <= batch_id <= 0xffffffff or end_ms < 0 or rate <= 0
+                        or not 0 <= code <= 255 or count != len(values)
+                        or count % 2):
+                    raise ValueError("Invalid decomposition packet")
+                if not all(0 <= values[i] <= 65535 if i % 2 == 0
+                           else -0x80000000 <= values[i] <= 0x7fffffff
+                           for i in range(len(values))):
+                    raise ValueError("Invalid decomposition component")
+                samples = count // 2
+                # D uses its own clock: in a debug stream its packet shares
+                # the S batch id, which the S clock would reject as a duplicate.
+                clock = getattr(self, "decomp_clock", None)
+                if clock is None:
+                    clock = self.decomp_clock = BatchClock()
+                with self.lock:
+                    if clock.origin is None:
+                        clock.origin = self.first_sample_clock
+                    placement = clock.place(
+                        Batch(values, float(rate), batch_id, end_ms, code,
+                              duration_s=samples / rate), now)
+                    if placement is None:
+                        return
+                    end, _gap = placement
+                    start = clock.start
+                    # Debug stream: reuse the span the S packet of the same
+                    # batch was placed on, so S and D samples coincide.
+                    span = getattr(self, "batch_spans", {}).get(batch_id)
+                    if span is not None:
+                        start, end = span
+                    if self.first_sample_clock is None:
+                        self.first_sample_clock = clock.origin
+                    # A skipped/invalid decomposition arrives with count 0: its
+                    # header still advances the clock, but there is nothing to plot.
+                    # Samples spread evenly over the measured batch interval.
+                    for index, stamp in enumerate(sample_times(start, end, samples)):
+                        self.decomp_times.append(stamp)
+                        self.decomp_tonic_ns.append(float(values[2 * index]))
+                        self.decomp_phasic_ns.append(float(values[2 * index + 1]))
             elif fields[0] == "S" and len(fields) > 1:
                 batch = parse_batch(line, self.fs_hz or 10.0)
                 values, rate = batch.values, batch.rate
                 with self.lock:
-                    if self.first_sample_clock is None:
+                    if self.first_sample_clock is None or not hasattr(self, "batch_clock"):
                         self.batch_clock = BatchClock()
+                        self.batch_clock.origin = self.first_sample_clock
                     placement = self.batch_clock.place(batch, now)
                     if placement is None:
                         return
                     end, gap = placement
+                    start = self.batch_clock.start
+                    if batch.batch_id is not None:
+                        spans = self.__dict__.setdefault("batch_spans", {})
+                        spans[batch.batch_id] = (start, end)
+                        for stale in list(spans)[:-64]:
+                            del spans[stale]
                     self.first_sample_clock = self.batch_clock.origin
                     self.fs_hz = rate  # Timed S works even when C was lost.
                     segment = (self.segments[-1] if self.segments else 0) + int(gap)
                     if gap:
                         self._log(f"Capture gap before batch {batch.batch_id}; preserving device timing.", "dec")
                     self.batch_markers.append(end)  # one marker per completed batch
-                    # Samples span the reporting window that just ended.
+                    # Samples spread evenly over the reporting window that
+                    # just ended (the device rate may differ from nominal).
+                    stamps = sample_times(start, end, len(values))
                     for index, conductance_ns in enumerate(values):
-                        elapsed = max(0.0, end - (len(values) - 1 - index) / rate)
-                        self.times.append(elapsed)
+                        self.times.append(stamps[index])
                         self.conductance.append(conductance_ns / 1000.0)
                         self.segments.append(segment)
             elif fields[0].startswith("[i]"):
@@ -355,23 +426,44 @@ class ArduinoGUI:
         return {
             "conductance_uS": {"label": "Skin conductance", "unit": "µS", "primary": True},
             "batch_marker": {"label": "Batch marker", "unit": "", "kind": "markers", "group": "batch"},
+            # gui/iot decomposition packets (D, level 1): the device's own
+            # tonic/phasic split, one point per processed sample.
+            "device_tonic_ns": {"label": "Device tonic component", "unit": "nS"},
+            "device_phasic_ns": {"label": "Device phasic component", "unit": "nS"},
         }
 
     def get_series(self, low=None, high=None):
         with self.lock:
             times, values = list(self.times), list(self.conductance)
             segments = list(self.segments)
-        return self._series(times, values, low, high, segments)
+            decomp_times = list(self.decomp_times)
+            decomp_tonic = list(self.decomp_tonic_ns)
+            decomp_phasic = list(self.decomp_phasic_ns)
+        return self._series(times, values, low, high, segments,
+                            decomp_times, decomp_tonic, decomp_phasic)
 
     @staticmethod
-    def _series(times, values, low, high, segments=None):
+    def _series(times, values, low, high, segments=None,
+                decomp_times=(), decomp_tonic=(), decomp_phasic=()):
         segments = [0] * len(times) if segments is None else segments
         if low is not None:
             first = max(0, bisect_left(times, low))
             last = len(times) if high is None else max(first, bisect_left(times, high))
             times, values = times[first:last], values[first:last]
             segments = segments[first:last]
-        return {"conductance_uS": {"times": times, "values": values, "segments": segments}}
+            first = max(0, bisect_left(decomp_times, low))
+            last = (len(decomp_times) if high is None
+                    else max(first, bisect_left(decomp_times, high)))
+            decomp_times = decomp_times[first:last]
+            decomp_tonic = decomp_tonic[first:last]
+            decomp_phasic = decomp_phasic[first:last]
+        series = {"conductance_uS": {"times": times, "values": values, "segments": segments}}
+        if decomp_times:
+            series["device_tonic_ns"] = {"times": decomp_times, "values": decomp_tonic,
+                                         "segments": None}
+            series["device_phasic_ns"] = {"times": decomp_times, "values": decomp_phasic,
+                                          "segments": None}
+        return series
 
     def invalid_spans(self, low=None, high=None):
         return []
@@ -380,6 +472,9 @@ class ArduinoGUI:
         with self.lock:
             times, values = list(self.times), list(self.conductance)
             segments = list(self.segments)
+            decomp_times = list(self.decomp_times)
+            decomp_tonic = list(self.decomp_tonic_ns)
+            decomp_phasic = list(self.decomp_phasic_ns)
             # The optional "batch marker" signal row overlays one event line
             # per C packet; hidden rows request nothing and get no markers.
             markers = tuple(self.batch_markers) if "batch_marker" in set(requested) else ()
@@ -390,14 +485,17 @@ class ArduinoGUI:
                     for stamp in markers[bisect_left(markers, low):bisect_right(markers, high)]]
 
         def get_series(low=None, high=None):
-            return ArduinoGUI._series(times, values, low, high, segments)
+            return ArduinoGUI._series(times, values, low, high, segments,
+                                      decomp_times, decomp_tonic, decomp_phasic)
 
+        latest = max(times[-1] if times else 0.0,
+                     decomp_times[-1] if decomp_times else 0.0)
         return SimpleNamespace(get_series=get_series, get_markers=get_markers,
                                invalid_spans=lambda *_args: [],
                                signals=self.signals,
-                               revision=(len(times), len(markers)),
+                               revision=(len(times), len(markers), len(decomp_times)),
                                clock_origin=first_sample_clock,
-                               latest=times[-1] if times else 0.0)
+                               latest=latest)
 
     def recording_snapshot(self):
         with self.lock:

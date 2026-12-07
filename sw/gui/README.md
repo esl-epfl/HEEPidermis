@@ -57,12 +57,17 @@ The Arduino Nano 33 BLE in `sw/arduino/forwarder` receives HEEPidermis UART
 packets, encrypts every line with ChaCha20-Poly1305 and forwards it over BLE.
 The Arduino source connects to the board (advertised as `EncryptedUART`),
 reassembles and decrypts the frames with the forwarder's shared
-`protocol.py`, and exposes the decrypted `C`/`S` batch packets exactly like
+`protocol.py`, and exposes the decrypted `C`/`S`/`D` batch packets exactly like
 the heepidermis source: a conductance signal plus the optional
-**Batch marker** overlay. The panel needs `bleak` and `cryptography`
-(in `sw/gui/requirements.txt`). **Program Arduino** runs the forwarder's
-`setup.sh` (first time only) and `flash.sh <serial port>`; disconnect the
-source first, because flashing uses the USB bootloader port.
+**Batch marker** overlay. When the firmware runs at processing level 1 or 2,
+forwarded `D,@1,...` packets add the device's own **Device tonic component**
+and **Device phasic component** signals (nS). Decomposition packets use their
+own capture clock, so the `D` packet of a debug `S, D` pair (same batch ID) is
+plotted rather than discarded as a duplicate; a skipped/invalid `D` packet
+still advances that clock but plots no components. The panel needs `bleak`
+and `cryptography` (in `sw/gui/requirements.txt`). **Program Arduino** runs
+the forwarder's `setup.sh` (first time only) and `flash.sh <serial port>`;
+disconnect the source first, because flashing uses the USB bootloader port.
 
 The bottom Arduino tab shows encrypted frames and decrypted packets in separate
 terminals. With the timed `S,@1,...` format (rebuild/reload `gui/iot`), each
@@ -528,17 +533,20 @@ request over JTAG, and moving the current slider while recording writes the
 circular transfer before reconfiguring; allow up to two batches before the new
 values appear in `C` metadata.
 
-The IoT **FEATURE EXTRACTION** section (iot only) first selects the processing
-mode: **Acquisition only** builds `IOT_PROCESSING_LEVEL 0` firmware that sends
-only the `C` and `S` packets (feature controls are disabled) and reserves the
-whole SRAM1 bank for samples, while **Acquisition + features** builds level 1
-firmware that also decomposes every batch and sends `F` packets. With
-features enabled it selects the smoothing λ (default 200, capped at 1000; 0
-passes the signal
-through as tonic), the phasic peak detector thresholds (th1 in hundredths of a
-standard deviation, th2 prominence in nS) and the transmit mode (debug batches
-+ features vs features only). Build writes them into `iot_config.h` as the
-startup values; **Apply feature settings** writes the
+The IoT **PROCESSING** section (iot only) selects the processing **Mode**;
+each mode runs every stage before it and sends its own packet:
+**Acquisition** (`IOT_PROCESSING_LEVEL 0`, `S` packets, the whole SRAM1 bank
+holds samples), **Decomposition** (level 1, `D` packets with the device's
+tonic/phasic components, batches up to 256 samples) and **Feature extraction**
+(level 2, `F` packets with peak rate, peak amplitude and tonic slope).
+**Distance** and **Inference** are listed but not implemented in the firmware
+yet; Build refuses them. The **Debug** checkbox also sends the previous
+stage's packet (`S` before `D`, `D` before `F`). Only the parameters of the
+selected stages are shown: the smoothing λ from Decomposition on (default
+200, capped at 1000), the phasic peak detector thresholds (th1 in hundredths
+of a standard deviation, th2 prominence in nS) from Feature extraction on.
+Build writes them into `iot_config.h` as the startup values; **Apply
+processing settings** writes the
 `iot_requested_lambda` / `iot_requested_peak_th1` / `iot_requested_peak_th2`
 requests over JTAG, which the firmware commits at the next DMA boundary and
 announces with the `X` packet. See `sw/applications/gui/iot/README.md` for

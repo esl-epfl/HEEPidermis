@@ -1,7 +1,7 @@
 """Capture timestamps remain independent of radio/USB delivery timing."""
 import unittest
 
-from .batch import BatchClock, parse_batch
+from .batch import BatchClock, parse_batch, sample_times
 
 
 class BatchClockTests(unittest.TestCase):
@@ -112,6 +112,26 @@ class FeatureBatchTests(unittest.TestCase):
         unknown = parse_feature_batch("F,@2,43,5100,10,8,10,7,0")
         self.assertEqual(unknown.status, 7)
         self.assertEqual(unknown.values, [])
+
+
+class EvenSpreadTests(unittest.TestCase):
+    def test_slow_device_rate_spreads_samples_without_gaps(self):
+        # Real capture: 10 samples at nominal 10 Hz took 1.1 s.
+        clock = BatchClock()
+        clock.place(parse_batch("S,@1,0,1000," + "10,8,10" + ",1" * 10, 1), 100)
+        end, gap = clock.place(parse_batch("S,@1,1,2100,10,8,10" + ",1" * 10, 1), 101)
+        self.assertFalse(gap)
+        times = sample_times(clock.start, end, 10)
+        self.assertAlmostEqual(times[1] - times[0], 0.11)
+        self.assertAlmostEqual(times[0] - clock.start, 0.11)
+        self.assertAlmostEqual(times[-1], end)
+
+    def test_missing_batch_still_breaks_the_line(self):
+        clock = BatchClock()
+        clock.place(parse_batch("S,@1,0,1000,10,8,10" + ",1" * 10, 1), 100)
+        end, gap = clock.place(parse_batch("S,@1,2,3100,10,8,10" + ",1" * 10, 1), 102)
+        self.assertTrue(gap)
+        self.assertAlmostEqual(end - clock.start, 1.0)  # Nominal spacing after a gap.
 
 
 if __name__ == "__main__":

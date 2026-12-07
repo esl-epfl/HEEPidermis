@@ -241,13 +241,14 @@ application declares `sampling`, `current`, `batch_buffer`, `visualization`,
 `decomposition`, `feature_extraction` and `serial` — there is no dLC, no
 separate P supply rate, no difference-mode
 selector (hardware P−N only) and no P/N voltage stream for movement
-screening. The FEATURE EXTRACTION section (iot only) selects the processing
-level — 'Acquisition only' (`IOT_PROCESSING_LEVEL 0`: only C and S packets,
-feature controls disabled, batches up to 2048 samples), 'Acquisition +
-decomposition' (level 1: D packets with the device's own tonic/phasic
-components, λ and transmit mode active, batches up to 256 samples) or
-'Acquisition + features' (level 2: F packets join, peak thresholds active) —
-plus λ, the peak thresholds and the transmit mode;
+screening. The PROCESSING section (iot only) selects the processing mode —
+'Acquisition' (`IOT_PROCESSING_LEVEL 0`: C and S packets, batches up to 2048
+samples), 'Decomposition' (level 1: D packets with the device's own
+tonic/phasic components, batches up to 256 samples) or 'Feature extraction'
+(level 2: F packets). 'Distance' and 'Inference' are listed but not
+implemented yet; Build refuses them. A Debug checkbox also sends the previous
+stage's packet. Only the parameters of the selected stages are shown (λ from
+Decomposition on, peak thresholds from Feature extraction on);
 Build writes them into `iot_config.h` and Apply writes the λ/thresholds to
 the running firmware between DMA transactions. See `sw/gui/README.md` for
 the full group list.

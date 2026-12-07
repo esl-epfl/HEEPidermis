@@ -27,7 +27,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
-from ...common.batch import Batch, BatchClock, parse_batch, parse_feature_batch, FEATURE_STATUS_NAMES
+from ...common.batch import (Batch, BatchClock, parse_batch, parse_feature_batch, sample_times,
+                             FEATURE_STATUS_NAMES)
 from ...common.theme import (UI_BACKGROUND, UI_SURFACE, UI_SURFACE_RAISED, UI_PLOT,
                               UI_BORDER, UI_BORDER_ACTIVE, UI_TEXT, UI_MUTED,
                               UI_ACCENT, UI_ACCENT_DARK, UI_WARNING,
@@ -75,11 +76,14 @@ TERMINAL_LINES = 1000
 MESSAGE_LINES = 100
 IDAC_STEP_NA = 40
 IDAC_MAX_CODE = 255
-# gui/iot processing ladder (IOT_PROCESSING_LEVEL). Levels 3 (distance to
-# inference boundary) and 4 (inference) are reserved and not implemented:
-# the GUI neither offers nor builds them until the firmware does.
-IOT_PROCESSING_LABELS = {0: "Acquisition only", 1: "Acquisition + decomposition",
-                         2: "Acquisition + features"}
+# gui/iot processing ladder (IOT_PROCESSING_LEVEL): each level runs every
+# stage before it and transmits its own packet (S, D, F). Distance (to the
+# inference boundary) and Inference are listed but not implemented in the
+# firmware yet: Build refuses them.
+IOT_PROCESSING_LABELS = {0: "Acquisition", 1: "Decomposition", 2: "Feature extraction",
+                         3: "Distance", 4: "Inference"}
+IOT_IMPLEMENTED_LEVELS = (0, 1, 2)
+IOT_PROCESSING_LEVELS = {label: level for level, label in IOT_PROCESSING_LABELS.items()}
 SAMPLE_BANK_BYTES = 16_384
 DLC_BUFFER_CHOICES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 SAMPLING_RATES_HZ = tuple(float(f"{mantissa * 10 ** decade:g}")
@@ -1532,7 +1536,9 @@ class VCOGui:
         processing_section = (ttk.Frame(controls) if self.embedded else section("DECOMPOSITION", 4))
         artifact_section = section("ARTIFACT REJECTION", 5)
         serial_section = section("SERIAL COMMUNICATION", 6)
-        feature_section = section("FEATURE EXTRACTION", 7)
+        # Formerly "FEATURE EXTRACTION": keep its saved open/closed state.
+        section_state.setdefault("PROCESSING", section_state.get("FEATURE EXTRACTION", True))
+        feature_section = section("PROCESSING", 7)
         self.run_configuration_roots = (control_section, parameter_section, dlc_section, serial_section)
 
         # Only the GUI-driven GSR firmware applications appear here; other
@@ -1773,65 +1779,68 @@ class VCOGui:
                     width=10).grid(row=0, column=1, padx=8)
         ttk.Button(batch_options, text="Apply batch size", command=self.apply_batch_size).grid(row=0, column=2)
         ttk.Label(batch_options, text="Per 32-bit DMA half, converted to 16-bit conductance. Live changes take effect after the current transfer.").grid(row=1, column=0, columnspan=3)
-        # Feature extraction (gui/iot): the Processing selector chooses the
-        # processing ladder compiled into the firmware — acquisition only
-        # (IOT_PROCESSING_LEVEL 0: only C and S packets, feature widgets
-        # disabled), acquisition + decomposition (level 1: the D packet
-        # carries the device's own tonic/phasic components, threshold widgets
-        # disabled) and acquisition + features (level 2: the F packet joins).
-        # The decomposition weight, the phasic peak detector thresholds and
-        # the transmit mode apply at level >= 1. Build bakes the values into
-        # iot_config.h; Apply writes the iot_requested_* runtime symbols,
-        # which the firmware commits at the next DMA boundary and announces
-        # with a one-shot X packet before the next data packet.
+        # Processing (gui/iot): the Mode selector chooses the processing
+        # ladder compiled into the firmware. Each mode runs every earlier
+        # stage and sends its own packet: Acquisition -> S, Decomposition -> D
+        # (device tonic/phasic), Feature extraction -> F. Debug additionally
+        # sends the previous stage's packet (S before D, D before F). Only
+        # the parameters of the selected stages are shown. Build bakes the
+        # values into iot_config.h; Apply writes the iot_requested_* runtime
+        # symbols, which the firmware commits at the next DMA boundary and
+        # announces with a one-shot X packet before the next data packet.
         built_level = read_define("IOT_PROCESSING_LEVEL", IOT_SOURCE)
-        if built_level not in IOT_PROCESSING_LABELS:
-            # Reserved levels 3/4 are not implemented: never offer them as
-            # operational choices, and fall back to the safe default.
-            self._log(f"iot_config.h sets reserved processing level {built_level} "
-                      "(distance to inference/inference): not implemented, build rejected. "
-                      "Showing 'Acquisition only' instead.")
+        if built_level not in IOT_IMPLEMENTED_LEVELS:
+            self._log(f"iot_config.h sets processing level {built_level}, which the firmware "
+                      "does not implement yet. Showing 'Acquisition' instead.")
             built_level = 0
         self.iot_processing = tk.StringVar(value=IOT_PROCESSING_LABELS[built_level])
         self.feature_lambda = tk.StringVar(value=str(read_define("IOT_LAMBDA", IOT_SOURCE)))
         self.feature_th1 = tk.StringVar(value=str(read_define("IOT_PEAK_TH1", IOT_SOURCE)))
         self.feature_th2 = tk.StringVar(value=str(read_define("IOT_PEAK_TH2", IOT_SOURCE)))
-        self.feature_debug = tk.StringVar(
-            value="Debug: also send previous stage" if read_define("IOT_FEATURES_DEBUG", IOT_SOURCE) else "Payload only")
-        ttk.Label(feature_section, text="Processing").grid(row=0, column=0, sticky="w", pady=2)
+        self.feature_debug = tk.BooleanVar(value=bool(read_define("IOT_FEATURES_DEBUG", IOT_SOURCE)))
+        ttk.Label(feature_section, text="Mode").grid(row=0, column=0, sticky="w", pady=2)
         processing_box = tip(ttk.Combobox(feature_section, textvariable=self.iot_processing, state="readonly",
                                           values=tuple(IOT_PROCESSING_LABELS.values()), width=22),
-                             "The processing ladder: 'Acquisition only' sends just the C metadata and S conductance packets and reserves SRAM1 for samples (batches up to 2048). 'Acquisition + decomposition' compiles the tonic/phasic solve in and sends the D packet (one tonic/phasic pair per sample) — batches cap at 256. 'Acquisition + features' adds the peak/slope features (F packets). Levels 3 (distance to inference boundary) and 4 (inference) are reserved and not implemented; builds selecting them are rejected.")
+                             "Last stage the firmware runs; each mode also runs the stages before it and sends its own packet. "
+                             "Acquisition: S conductance packets (batches up to 2048). Decomposition: D packets with the "
+                             "device's tonic/phasic components (batches up to 256). Feature extraction: F packets with "
+                             "peak rate, peak amplitude and tonic slope per batch. Distance and Inference are not "
+                             "implemented in the firmware yet; Build refuses them.")
         processing_box.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=2)
-        ttk.Label(feature_section, text="λ smoothing (1–1000)").grid(row=1, column=0, sticky="w", pady=2)
+        debug_check = tip(ttk.Checkbutton(feature_section, text="Debug: also send the previous stage's packet",
+                                          variable=self.feature_debug),
+            "Also sends the packet of the previous stage before every payload packet: S before D in "
+            "Decomposition, D before F in Feature extraction. Acquisition has no previous stage.")
+        debug_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        # Parameter rows, each tagged with the first level that uses it.
+        lambda_label = ttk.Label(feature_section, text="λ smoothing (1–1000)")
         lambda_spin = tip(ttk.Spinbox(feature_section, from_=1, to=1000, increment=10, textvariable=self.feature_lambda, width=10),
-            "Smoothness weight of the tonic solve (cvxEDA-style (I + λ²·D2ᵀD2)): higher values follow slow trends only, lower values track the signal more closely. Applied at run time between DMA transactions.")
-        lambda_spin.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=2)
-        ttk.Label(feature_section, text="Peak statistical threshold th1 (0.01 σ)").grid(row=2, column=0, sticky="w", pady=2)
+            "Decomposition: smoothness weight of the tonic solve (cvxEDA-style (I + λ²·D2ᵀD2)). Higher values follow slow trends only, lower values track the signal more closely. Applied at run time between DMA transactions.")
+        th1_label = ttk.Label(feature_section, text="Peak statistical threshold th1 (0.01 σ)")
         th1_spin = tip(ttk.Spinbox(feature_section, from_=1, to=1000, textvariable=self.feature_th1, width=10),
-            "A phasic maximum must exceed its ±5-sample window mean by at least th1/100 standard deviations (200 = 2σ). Applied at run time between DMA transactions.")
-        th1_spin.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=2)
-        ttk.Label(feature_section, text="Peak prominence th2 (nS)").grid(row=3, column=0, sticky="w", pady=2)
+            "Feature extraction: a phasic maximum must exceed its ±5-sample window mean by at least th1/100 standard deviations (200 = 2σ). Applied at run time between DMA transactions.")
+        th2_label = ttk.Label(feature_section, text="Peak prominence th2 (nS)")
         th2_spin = tip(ttk.Spinbox(feature_section, from_=0, to=65535, textvariable=self.feature_th2, width=10),
-            "A phasic maximum must rise more than this many nS above the nearest raw minimum within 10 samples on either side. Applied at run time between DMA transactions.")
-        th2_spin.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=2)
-        ttk.Label(feature_section, text="Transmit mode").grid(row=4, column=0, sticky="w", pady=2)
-        debug_box = tip(ttk.Combobox(feature_section, textvariable=self.feature_debug, state="readonly", width=22,
-                         values=("Payload only", "Debug: also send previous stage")),
-            "'Debug: also send previous stage' sends the immediate predecessor stage before every payload packet: S before D at decomposition level, D before F at feature level (level 0 has no predecessor and always sends S). The full conductance signal stays plottable and CSV-exportable. 'Payload only' sends just the selected stage (S; D; or F) — much less UART traffic, but the lower stages are not transmitted.")
-        debug_box.grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=2)
-        apply_features_button = tip(ttk.Button(feature_section, text="Apply feature settings", command=self.apply_feature_settings),
-            "Writes the λ and peak thresholds to the firmware at run time (JTAG). They take effect at the next DMA boundary; the device announces them with an X packet before the next data packet. Build bakes them in as startup values.")
-        apply_features_button.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 2))
-        # With acquisition-only firmware the feature controls are dead (the
-        # requested symbols do not even exist in the ELF), so disable them.
-        # Each entry keeps the state it has when processing is enabled; the
-        # threshold pair additionally dies at decomposition-only level, where
-        # the feature extraction is compiled out.
-        self.feature_widgets = (
-            (lambda_spin, "normal"),
-            (debug_box, "readonly"), (apply_features_button, "normal"))
-        self.threshold_widgets = ((th1_spin, "normal"), (th2_spin, "normal"))
+            "Feature extraction: a phasic maximum must rise more than this many nS above the nearest raw minimum within 10 samples on either side. Applied at run time between DMA transactions.")
+        self.processing_note = ttk.Label(feature_section, foreground="#b06000", wraplength=440,
+                                         text="Not implemented in the firmware yet: Build refuses this mode.")
+        apply_features_button = tip(ttk.Button(feature_section, text="Apply processing settings", command=self.apply_feature_settings),
+            "Writes the shown parameters to the firmware at run time (JTAG). They take effect at the next DMA boundary; the device announces them with an X packet before the next data packet. Build bakes them in as startup values.")
+        # (widgets, grid options, first level that shows them)
+        self.processing_rows = (
+            ((lambda_label, lambda_spin), 2, 1),
+            ((th1_label, th1_spin), 3, 2),
+            ((th2_label, th2_spin), 4, 2),
+            ((apply_features_button,), 6, 1),
+        )
+        for widgets, row, _level in self.processing_rows:
+            if len(widgets) == 2:
+                widgets[0].grid(row=row, column=0, sticky="w", pady=2)
+                widgets[1].grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=2)
+            else:
+                widgets[0].grid(row=row, column=0, columnspan=2, sticky="ew", pady=(4, 2))
+        self.processing_note.grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
+        self.processing_debug_check = debug_check
         self.iot_processing.trace_add("write", self._iot_processing_changed)
         self._iot_processing_changed()
 
@@ -1845,7 +1854,7 @@ class VCOGui:
             "visualization": (self.section_frames["VISUALIZATION"],),
             # Standalone only: embedded decomposition lives in the workspace.
             "decomposition": () if self.embedded else (self.section_frames["DECOMPOSITION"],),
-            "feature_extraction": (self.section_frames["FEATURE EXTRACTION"],),
+            "feature_extraction": (self.section_frames["PROCESSING"],),
             "artifacts": (self.section_frames["ARTIFACT REJECTION"],),
             "serial": (self.section_frames["SERIAL COMMUNICATION"],),
         }
@@ -2264,6 +2273,7 @@ class VCOGui:
             if hasattr(self, name):
                 delattr(self, name)
         self.iot_debug_stamps = {}
+        self.iot_debug_spans = {}
         self.iot_feature_last_id = None
         self.applied_feature_config = None
         self.iot_p_uv = 0
@@ -3001,8 +3011,12 @@ class VCOGui:
                     # far larger in magnitude than a uint16.
                     raise ValueError("Invalid decomposition component")
                 samples = count // 2
-                if not hasattr(self, "iot_decomp_clock"):
+                if self.first_sample_clock is None or not hasattr(self, "iot_decomp_clock"):
+                    # Share the recording's time origin with the S clock, so
+                    # D samples land on the same timeline as the conductance
+                    # (also after switching level mid-recording).
                     self.iot_decomp_clock = BatchClock()
+                    self.iot_decomp_clock.origin = self.first_sample_clock
                 # A skipped/invalid decomposition arrives with count 0: the
                 # header is still real capture identity for the clock (and
                 # for pairing a following F), but no components are plotted.
@@ -3016,28 +3030,31 @@ class VCOGui:
                 if placement is None:
                     return True
                 end, gap = placement
+                start = self.iot_decomp_clock.start
+                # Debug mode: the S packet of this batch already placed it;
+                # reuse that exact span so S and D samples coincide.
+                span = self.__dict__.setdefault("iot_debug_spans", {}).get(batch_id)
+                if span is not None:
+                    start, end = span
+                if reanchored:
+                    # First batch or firmware restart: stamps from before the
+                    # (re)boot cannot pair with anything.
+                    self.iot_debug_stamps = {}
+                    self.iot_feature_last_id = None
                 self.iot_debug_stamps[batch_id] = end
                 if len(self.iot_debug_stamps) > 64:
                     for stale in list(self.iot_debug_stamps)[:-64]:
                         del self.iot_debug_stamps[stale]
-                if reanchored:
-                    # First batch or firmware restart: stamps from before the
-                    # (re)boot cannot pair with anything.
-                    self.iot_debug_stamps = {batch_id: end}
-                    self.iot_feature_last_id = None
                 if self.first_sample_clock is None:
                     self.first_sample_clock = self.iot_decomp_clock.origin
-                if gap:
+                if gap and span is None:
                     self.segment_id += 1
-                # Each pair spans the same reporting window the S samples of
-                # the batch cover: sample i ends at end - (samples-1-i)/rate.
-                for index in range(samples):
-                    tonic = values[2 * index]
-                    phasic = values[2 * index + 1]
-                    self.decomp_times.append(
-                        max(0.0, end - (samples - 1 - index) / rate))
-                    self.decomp_tonic_ns.append(float(tonic))
-                    self.decomp_phasic_ns.append(float(phasic))
+                # The pairs spread evenly over the batch's capture interval,
+                # exactly like the S samples of the same batch.
+                for index, stamp in enumerate(sample_times(start, end, samples)):
+                    self.decomp_times.append(stamp)
+                    self.decomp_tonic_ns.append(float(values[2 * index]))
+                    self.decomp_phasic_ns.append(float(values[2 * index + 1]))
                 return True
             if fields[0] == "F":
                 # gui/iot per-batch features (level >= 2): one result per
@@ -3068,8 +3085,9 @@ class VCOGui:
                         # Features-only stream: the F header is the only
                         # timing source, anchored on its own independent
                         # receiver clock (no C/S dependency).
-                        if not hasattr(self, "iot_feature_clock"):
+                        if self.first_sample_clock is None or not hasattr(self, "iot_feature_clock"):
                             self.iot_feature_clock = BatchClock()
+                            self.iot_feature_clock.origin = self.first_sample_clock
                         reanchored = self.iot_feature_clock.device_offset is None
                         placement = self.iot_feature_clock.place(
                             Batch([], feature.rate, feature.batch_id, feature.end_ms,
@@ -3114,7 +3132,7 @@ class VCOGui:
                 if len(fields) not in (5, 9):
                     raise ValueError("Bad batch metadata")
                 mode, current_code, fs_hz, report_samples = map(int, fields[1:5])
-                if mode not in IOT_PROCESSING_LABELS or not 0 <= current_code <= 255 or fs_hz <= 0 or report_samples <= 0:
+                if mode not in IOT_IMPLEMENTED_LEVELS or not 0 <= current_code <= 255 or fs_hz <= 0 or report_samples <= 0:
                     # Modes 3 (distance to inference boundary) and 4
                     # (inference) are reserved and not implemented.
                     raise ValueError("Invalid batch metadata")
@@ -3152,7 +3170,14 @@ class VCOGui:
                     if placement is None:
                         return True
                     end, gap = placement
+                    start = self.iot_batch_clock.start
                     self.iot_debug_stamps[batch.batch_id] = end
+                    # Same batch's D packet (debug mode) reuses this span.
+                    spans = self.__dict__.setdefault("iot_debug_spans", {})
+                    spans[batch.batch_id] = (start, end)
+                    if len(spans) > 64:
+                        for stale in list(spans)[:-64]:
+                            del spans[stale]
                     if len(self.iot_debug_stamps) > 64:
                         for stale in list(self.iot_debug_stamps)[:-64]:
                             del self.iot_debug_stamps[stale]
@@ -3160,6 +3185,7 @@ class VCOGui:
                         # First batch or firmware restart: debug pair stamps
                         # from before the (re)boot cannot pair with anything.
                         self.iot_debug_stamps = {batch.batch_id: end}
+                        self.iot_debug_spans = {batch.batch_id: (start, end)}
                         self.iot_feature_last_id = None
                     self.first_sample_clock = self.iot_batch_clock.origin
                     if gap:
@@ -3176,7 +3202,9 @@ class VCOGui:
                         self.first_sample_clock = received_at - len(values) / rate
                     previous = getattr(self, "samples", ())
                     end = previous[-1].time_s + len(values) / rate if previous else len(values) / rate
+                    start = end - len(values) / rate
                 self.batch_markers.append(end)  # one marker per completed batch
+                stamps = sample_times(start, end, len(values))
                 current_nA = int(round(self.applied_current_ua * 1000))
                 # P operating point of this batch: the double-tap p_hz from the
                 # preceding C packet, in µV. Zero until the first C arrives
@@ -3186,7 +3214,7 @@ class VCOGui:
                     # Samples span the reporting window that just ended; the
                     # device already converted to conductance, so store the
                     # implied voltage drop for the shared plotting maths.
-                    elapsed = max(0.0, end - (len(values) - 1 - index) / rate)
+                    elapsed = stamps[index]
                     delta_uv = current_nA / 1000 * 1e9 / conductance_ns if conductance_ns else 0.0
                     # N operating point from ohm's law: V_n = V_p − I/g (µV).
                     # Clamped at 0: a drop beyond V_p means the P reference is
@@ -3940,20 +3968,20 @@ class VCOGui:
         return read_define("IOT_BANK_BYTES", IOT_SOURCE) // (2 * 4)
 
     def _iot_processing_changed(self, *_args):
-        """Enable the controls the built processing level can actually use.
-
-        Acquisition only compiles the settings symbols out entirely: every
-        feature widget dies. Decomposition-only firmware still applies lambda
-        at run time, but the peak thresholds belong to the (compiled-out)
-        feature extraction, so those two stay disabled until 'Acquisition +
-        features'.
-        """
-        processing = self.iot_processing.get()
-        for widget, state in self.feature_widgets:
-            widget.configure(state=state if processing != "Acquisition only" else "disabled")
-        thresholds_on = processing == "Acquisition + features"
-        for widget, state in self.threshold_widgets:
-            widget.configure(state=state if thresholds_on else "disabled")
+        """Show only the parameters of the stages the selected mode runs."""
+        level = IOT_PROCESSING_LEVELS.get(self.iot_processing.get(), 0)
+        for widgets, _row, first_level in self.processing_rows:
+            for widget in widgets:
+                if level >= first_level:
+                    widget.grid()
+                else:
+                    widget.grid_remove()
+        # Acquisition has no previous stage to add in debug mode.
+        self.processing_debug_check.configure(state="normal" if level >= 1 else "disabled")
+        if level in IOT_IMPLEMENTED_LEVELS:
+            self.processing_note.grid_remove()
+        else:
+            self.processing_note.grid()
 
     def apply_batch_size(self):
         try:
@@ -3980,8 +4008,8 @@ class VCOGui:
     def apply_feature_settings(self):
         level = read_define("IOT_PROCESSING_LEVEL", IOT_SOURCE)
         if level == 0:
-            self._log("The firmware was built without processing; select 'Acquisition + decomposition' or "
-                      "'Acquisition + features' and build first.")
+            self._log("The firmware was built for Acquisition only; select 'Decomposition' or "
+                      "'Feature extraction' and build first.")
             return
         try:
             lam = self._positive_int(self.feature_lambda.get(), "λ smoothing")
@@ -3993,7 +4021,7 @@ class VCOGui:
             self._log(str(error))
             return
         if self.project.get() != "gui/iot" or self.recording_state != "running":
-            self._log("Build applies the startup feature settings; start gui/iot to change them live.")
+            self._log("Build applies the startup processing settings; start gui/iot to change them live.")
             return
 
         def worker():
@@ -4001,10 +4029,10 @@ class VCOGui:
                 write_runtime_words({"iot_requested_lambda": lam,
                                      "iot_requested_peak_th1": th1,
                                      "iot_requested_peak_th2": th2})
-                message = (f"Requested feature settings (λ {lam}, th1 {th1}, th2 {th2}); "
+                message = (f"Requested processing settings (λ {lam}, th1 {th1}, th2 {th2}); "
                            "awaiting the DMA boundary. The device announces them with an X packet.")
             except (OSError, ValueError, RuntimeError) as error:
-                message = f"Feature settings update failed: {error}"
+                message = f"Processing settings update failed: {error}"
             self.events.put(("output", message))
         threading.Thread(target=worker, daemon=True).start()
 
@@ -4248,9 +4276,10 @@ class VCOGui:
                                "INJECTED_CURRENT_NA": self._requested_current_na()}
                     applied_current = changes["INJECTED_CURRENT_NA"] / 1000
                     batch_samples = self._positive_int(self.iot_report_samples.get(), "Batch buffer")
-                    processing_levels = {"Acquisition only": 0, "Acquisition + decomposition": 1,
-                                         "Acquisition + features": 2}
-                    level = processing_levels[self.iot_processing.get()]
+                    level = IOT_PROCESSING_LEVELS[self.iot_processing.get()]
+                    if level not in IOT_IMPLEMENTED_LEVELS:
+                        raise ValueError(f"{self.iot_processing.get()} is not implemented in the gui/iot "
+                                         "firmware yet; select Acquisition, Decomposition or Feature extraction.")
                     # From decomposition level on the DMA buffer shares SRAM1
                     # with the processing arrays, so batches cap at the
                     # decomposition capacity; acquisition-only keeps the full
@@ -4262,7 +4291,7 @@ class VCOGui:
                         raise ValueError(f"Batch buffer must be 1–{batch_limit} samples per half.")
                     changes["IOT_REPORT_SAMPLES"] = batch_samples
                     changes["IOT_PROCESSING_LEVEL"] = level
-                    # Processing startup settings from the FEATURE EXTRACTION
+                    # Processing startup settings from the PROCESSING
                     # section; λ and the peak thresholds can still change at
                     # run time through the requested symbols. At level 0 the
                     # processing code compiles to nothing, so the defines are
@@ -4272,7 +4301,7 @@ class VCOGui:
                         if not 1 <= lam <= 1000:
                             raise ValueError("λ smoothing must be 1–1000.")
                         changes.update(
-                            IOT_FEATURES_DEBUG=1 if self.feature_debug.get().startswith("Debug") else 0,
+                            IOT_FEATURES_DEBUG=int(bool(self.feature_debug.get())),
                             IOT_LAMBDA=lam,
                             IOT_PEAK_TH1=self._positive_int(self.feature_th1.get(), "Peak statistical threshold"),
                             IOT_PEAK_TH2=self._positive_int(self.feature_th2.get(), "Peak prominence threshold"))

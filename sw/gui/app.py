@@ -143,8 +143,8 @@ DEVICES = (
                     "connection is automatic (pairing + serial bind handled in-app)."},
     {"key": "arduino", "name": "Arduino", "panel": ArduinoGUI, "category": "Devices",
      "description": "Arduino Nano 33 BLE forwarder (sw/arduino/forwarder): encrypted "
-                    "ChaCha20-Poly1305 BLE packets, decrypted into batch conductance; "
-                    "can program the board from this panel."},
+                    "ChaCha20-Poly1305 BLE packets, decrypted into batch conductance "
+                    "and decomposition signals; can program the board from this panel."},
     {"key": "empatica", "name": "Empatica", "panel": None, "category": "Devices",
      "description": "Not implemented yet; SDK slot reserved in sw/gui/sdk/empatica."},
     {"key": "classification", "name": "Classification", "panel": ClassificationPanel,

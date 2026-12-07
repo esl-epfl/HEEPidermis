@@ -34,6 +34,25 @@
 volatile uint32_t iot_progress;
 volatile uint32_t iot_processing_cycles, iot_transmit_cycles;
 
+// timer_cycles_init() computes its tick parameters with a 64-bit gcd, which
+// pulls the libgcc 64-bit division helpers into this size-constrained image.
+// This firmware only counts CPU cycles, so clock and counter frequencies are
+// equal: one tick per clock cycle (prescale 0) and a counter step of 1 are
+// exact.
+static void iot_timer_cycles_init(void) {
+    rv_timer_config_t config = {
+        .hart_count = RV_TIMER_PARAM_N_HARTS,
+        .comparator_count = RV_TIMER_PARAM_N_TIMERS,
+    };
+    mmio_region_t base = {
+        .base = (void *)RV_TIMER_AO_START_ADDRESS,
+    };
+    rv_timer_init(base, config, &timer);
+    rv_timer_set_tick_params(&timer, 0,
+                             (rv_timer_tick_params_t){ .prescale = 0,
+                                                       .tick_step = 1 });
+}
+
 int main(void) {
     soc_ctrl_t soc_ctrl;
     soc_ctrl.base_addr = mmio_region_from_addr((uintptr_t)SOC_CTRL_START_ADDRESS);
@@ -56,7 +75,7 @@ int main(void) {
     _writestr("[i] gui/iot starting.\n");
 
     // The cycle timer times the P-reference settle wait in acquisition.
-    timer_cycles_init();
+    iot_timer_cycles_init();
     timer_start();
 
     gpio_cfg_t pin_cfg = {

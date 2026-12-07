@@ -19,6 +19,7 @@ class ArduinoPacketTests(unittest.TestCase):
         panel.first_sample_clock = None
         panel.times, panel.conductance, panel.batch_markers = [], [], []
         panel.segments = []
+        panel.decomp_times, panel.decomp_tonic_ns, panel.decomp_phasic_ns = [], [], []
         panel.fs_hz = 0.0
         panel.lock = threading.Lock()
         logs = []
@@ -96,6 +97,57 @@ class ArduinoPacketTests(unittest.TestCase):
         panel._handle_line("garbage")
         self.assertEqual(panel.conductance, [])
         self.assertTrue(len(logs) >= 1)
+
+    def test_decomposition_packet_is_stored_as_device_components(self):
+        panel, logs = self.panel()
+        with patch("gui.sdk.arduino.panel.time.monotonic", return_value=100.6):
+            panel._handle_line("D,@1,7,1000,10,8,4,1000,-50,1001,30")
+        for actual, expected in zip(panel.decomp_times, (0.1, 0.2)):
+            self.assertAlmostEqual(actual, expected)
+        self.assertEqual(panel.decomp_tonic_ns, [1000.0, 1001.0])
+        self.assertEqual(panel.decomp_phasic_ns, [-50.0, 30.0])
+        self.assertFalse(any("Ignored packet" in message for message in logs))
+
+    def test_decomposition_uses_its_own_clock_with_the_s_batch_id(self):
+        # A debug stream sends the S and D packets of one batch with the same
+        # batch id; the D packet must not be dropped as a duplicate S batch.
+        panel, _ = self.panel()
+        with patch("gui.sdk.arduino.panel.time.monotonic", return_value=100.0):
+            panel._handle_line("S,@1,39,161800,10,22,2,1000,2000")
+        with patch("gui.sdk.arduino.panel.time.monotonic", return_value=100.01):
+            panel._handle_line("D,@1,39,161800,10,22,2,1000,-1")
+        self.assertEqual(panel.conductance, [1.0, 2.0])
+        self.assertEqual(panel.decomp_tonic_ns, [1000.0])
+        self.assertEqual(panel.decomp_phasic_ns, [-1.0])
+
+    def test_skipped_decomposition_is_consumed_without_components(self):
+        panel, logs = self.panel()
+        with patch("gui.sdk.arduino.panel.time.monotonic", return_value=100.5):
+            panel._handle_line("D,@1,7,1000,10,8,0")
+        self.assertEqual(panel.decomp_times, [])
+        self.assertFalse(any("Ignored packet" in message for message in logs))
+
+    def test_malformed_decomposition_packet_is_rejected(self):
+        panel, logs = self.panel()
+        panel._handle_line("D,@1,7,1000,10,8,2,500")      # count is one value
+        panel._handle_line("D,@1,7,1000,10,300,2,500,-10")  # code > 255
+        self.assertEqual(panel.decomp_times, [])
+        self.assertTrue(any("Invalid packet" in message for message in logs))
+
+    def test_decomposition_signals_are_available_in_series(self):
+        panel, _ = self.panel()
+        self.assertIn("device_tonic_ns", panel.signals())
+        self.assertIn("device_phasic_ns", panel.signals())
+        with patch("gui.sdk.arduino.panel.time.monotonic", return_value=100.6):
+            panel._handle_line("D,@1,7,1000,10,8,4,1000,-50,1001,30")
+        series = panel.get_series()
+        self.assertEqual(series["device_tonic_ns"]["values"], [1000.0, 1001.0])
+        self.assertEqual(series["device_phasic_ns"]["values"], [-50.0, 30.0])
+        snapshot = panel.plot_snapshot(set(panel.signals()))
+        snapshot_series = snapshot.get_series()
+        self.assertEqual(snapshot_series["device_tonic_ns"]["values"], [1000.0, 1001.0])
+        self.assertEqual(snapshot.revision[2], 2)
+        self.assertAlmostEqual(snapshot.latest, 0.2)
 
 
 class ArduinoMonitorTests(unittest.TestCase):

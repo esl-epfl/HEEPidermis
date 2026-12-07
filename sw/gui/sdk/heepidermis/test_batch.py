@@ -444,6 +444,20 @@ class DecompositionPacketTests(unittest.TestCase):
         self.assertEqual(gui.first_sample_clock, gui.iot_decomp_clock.origin)
         self.assertEqual(gui.segment_id, 5)  # first batch: no gap
 
+    def test_decomposition_after_level_switch_shares_the_s_timeline(self):
+        # Level-0 run, then the device restarts at level 1 (debug: S then D).
+        # D must land on the S timeline, not on its own clock's origin.
+        gui = make_gui()
+        for index in range(30):
+            VCOGui._handle_acquisition_line(
+                gui, f"S,@1,{index},{(index + 1) * 1000},10,8,1,1000", 100.0 + index)
+        VCOGui._handle_acquisition_line(gui, "S,@1,0,1000,10,8,2,1000,1000", 140.0)
+        VCOGui._handle_acquisition_line(gui, "D,@1,0,1000,10,8,4,990,10,991,9", 140.01)
+        s_times = [kwargs["elapsed_s"] for _args, kwargs in gui.recorded[-2:]]
+        for d_time, s_time in zip(gui.decomp_times, s_times):
+            self.assertAlmostEqual(d_time, s_time)
+        self.assertGreater(gui.decomp_times[0], 30.0)
+
     def test_skipped_decomposition_batch_is_observed_without_components(self):
         """A count-0 D packet is real capture identity, not empty success."""
         gui = make_gui(first_sample_clock=None)
