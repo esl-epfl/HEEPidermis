@@ -1466,18 +1466,7 @@
 			(embedded_fonts no)
 		)
 	)
-	(text "Programming adapter (rigid PCB, mates the patch FPC tails)"
-		(exclude_from_sim no)
-		(at 30.48 27.94 0)
-		(effects
-			(font
-				(size 2 2)
-			)
-			(justify left bottom)
-		)
-		(uuid "8d7863f0-8147-47ba-8c98-b941251e982b")
-	)
-	(text "Programming adapter (rigid PCB, mates the patch FPC tails)"
+	(text "Programming adapter"
 		(exclude_from_sim no)
 		(at 30.48 76.2 0)
 		(effects
@@ -1487,56 +1476,6 @@
 			(justify left bottom)
 		)
 		(uuid "c0b74a38-0fe0-48ef-b454-436e6a719c12")
-	)
-	(label "ADP_5"
-		(at 40.64 52.07 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "00800935-ebea-46d6-b0a0-cf35cd6e649e")
-	)
-	(label "ADP_18"
-		(at 63.5 44.45 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "02250d1a-f5fb-47ba-b845-44af26764782")
-	)
-	(label "ADP_2"
-		(at 40.64 59.69 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "065cfe23-7ee9-4f33-a7dd-1a8cab14d83a")
-	)
-	(label "ADP_17"
-		(at 63.5 46.99 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "084ee30a-68d2-49ef-9736-8c5b1d6ee222")
-	)
-	(label "ADP_15"
-		(at 90.17 41.91 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "0a3b6a5b-1d1a-4d3e-a26d-26d5253742ae")
 	)
 	(label "ADP_GND_2"
 		(at 90.17 107.95 180)
@@ -1558,16 +1497,6 @@
 		)
 		(uuid "0b245a5a-ff6f-4c87-a258-549a390e2506")
 	)
-	(label "ADP_12"
-		(at 40.64 34.29 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "1033aa21-867a-412a-bd6d-6ac0dd7ca859")
-	)
 	(label "ADP_10_2"
 		(at 102.87 97.79 0)
 		(effects
@@ -1577,26 +1506,6 @@
 			(justify left bottom)
 		)
 		(uuid "1565facc-c719-4958-a795-3b5deedbeda2")
-	)
-	(label "ADP_4"
-		(at 102.87 57.15 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "1a729338-0d30-4da2-ae50-b7f7bcb3baf6")
-	)
-	(label "ADP_9"
-		(at 40.64 41.91 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "242dcc17-1a54-4ef7-95ed-3ac276b40f08")
 	)
 	(label "ADP_19_2"
 		(at 90.17 85.09 180)
@@ -1618,16 +1527,6 @@
 		)
 		(uuid "27652275-72dc-4484-a10d-8d3123977a45")
 	)
-	(label "ADP_19"
-		(at 63.5 41.91 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "2dd538e6-4db3-4087-a870-5641c89a1f3d")
-	)
 	(label "ADP_7_2"
 		(at 90.17 100.33 180)
 		(effects
@@ -1648,16 +1547,6 @@
 		)
 		(uuid "30bf5612-77bb-4dae-a56f-8dc42d98f1b8")
 	)
-	(label "ADP_10"
-		(at 102.87 49.53 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "30fecb6e-1f91-4189-8c2f-e5985e00738e")
-	)
 	(label "ADP_GND_2"
 		(at 102.87 100.33 0)
 		(effects
@@ -1667,46 +1556,6 @@
 			(justify left bottom)
 		)
 		(uuid "3194bd82-76dc-40ff-a50e-42bd6314712c")
-	)
-	(label "ADP_14"
-		(at 63.5 54.61 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "33efad6d-f55b-4985-a88e-dec24d7da750")
-	)
-	(label "ADP_16"
-		(at 63.5 49.53 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "354caf2e-ab5e-4a00-8591-9ca107639e32")
-	)
-	(label "ADP_7"
-		(at 90.17 52.07 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "3713b5a3-3888-4ef7-bbdd-7406c16641c2")
-	)
-	(label "ADP_GND"
-		(at 63.5 57.15 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "39aed2d6-3656-4ec6-81c7-2a0fb7f428ba")
 	)
 	(label "ADP_GND_2"
 		(at 63.5 105.41 180)
@@ -1728,16 +1577,6 @@
 		)
 		(uuid "40ac7938-e805-46ea-ba9f-f543801ded12")
 	)
-	(label "ADP_GND"
-		(at 102.87 36.83 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "40ddff9e-1cc7-4264-ae8d-a77b0592259e")
-	)
 	(label "ADP_GND_2"
 		(at 63.5 87.63 180)
 		(effects
@@ -1747,16 +1586,6 @@
 			(justify right bottom)
 		)
 		(uuid "42789182-7ba5-4b83-9da1-ac288cc0f87b")
-	)
-	(label "ADP_3"
-		(at 90.17 57.15 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "4774e911-895a-42f9-8c72-9f612f720ffb")
 	)
 	(label "ADP_12_2"
 		(at 40.64 82.55 180)
@@ -1768,46 +1597,6 @@
 		)
 		(uuid "4856e655-2151-4624-a0c5-ce3bd6672a11")
 	)
-	(label "ADP_18"
-		(at 102.87 39.37 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "49381a71-0034-43dc-9d79-9edbf995a0f2")
-	)
-	(label "ADP_2"
-		(at 102.87 59.69 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "51a16bf0-bef9-4dd1-854a-62ef9b855628")
-	)
-	(label "ADP_12"
-		(at 102.87 46.99 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "53265af6-2829-4550-873d-bac12deea103")
-	)
-	(label "ADP_11"
-		(at 90.17 46.99 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "54dc82d6-3c05-4b6a-af05-d75a12dbb309")
-	)
 	(label "ADP_6_2"
 		(at 102.87 102.87 0)
 		(effects
@@ -1817,16 +1606,6 @@
 			(justify left bottom)
 		)
 		(uuid "573b32ff-f011-4bf8-bbfb-a58b35bf7c72")
-	)
-	(label "ADP_5"
-		(at 90.17 54.61 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "59980afa-0115-452a-8c2c-a5d63e185610")
 	)
 	(label "ADP_18_2"
 		(at 63.5 92.71 180)
@@ -1858,16 +1637,6 @@
 		)
 		(uuid "5c4f4d66-e3a3-4413-9d66-544692d51e02")
 	)
-	(label "ADP_GND"
-		(at 63.5 39.37 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "5fc4a84b-6468-4f8b-975d-d332332fa9ed")
-	)
 	(label "ADP_16_2"
 		(at 102.87 90.17 0)
 		(effects
@@ -1878,46 +1647,6 @@
 		)
 		(uuid "63926c61-422d-45e2-b8a8-1e901ba595a1")
 	)
-	(label "ADP_7"
-		(at 40.64 46.99 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "6414c533-e6cf-47e0-b7fb-ca0272dee4ac")
-	)
-	(label "ADP_9"
-		(at 90.17 49.53 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "6e8bf008-0f03-4200-b3e8-c47c103dbc15")
-	)
-	(label "ADP_GND"
-		(at 102.87 52.07 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "6ff99c2f-c9db-4aa6-94c5-c228be846d4b")
-	)
-	(label "ADP_16"
-		(at 102.87 41.91 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "73846ef3-1e9d-4d58-a536-d15197f8efa9")
-	)
 	(label "ADP_GND_2"
 		(at 90.17 92.71 180)
 		(effects
@@ -1927,26 +1656,6 @@
 			(justify right bottom)
 		)
 		(uuid "76b6f9a0-9b89-4b7b-ad9f-3ed0a2461c1e")
-	)
-	(label "ADP_GND"
-		(at 90.17 59.69 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "7f3d83fd-2c2e-4439-8de0-487d675eba7b")
-	)
-	(label "ADP_6"
-		(at 102.87 54.61 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "82f68507-b95b-49b0-9f56-be14245c567a")
 	)
 	(label "ADP_2_2"
 		(at 40.64 107.95 180)
@@ -1967,26 +1676,6 @@
 			(justify left bottom)
 		)
 		(uuid "90a45ac9-aa27-4a37-b0aa-8e10a6350ef2")
-	)
-	(label "ADP_GND"
-		(at 40.64 62.23 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "93b6edc8-8bd1-4b84-904e-7ae9f31d3848")
-	)
-	(label "ADP_GND"
-		(at 90.17 44.45 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "99fa981e-57f6-4d70-8f7f-d5181889e3fc")
 	)
 	(label "ADP_4_2"
 		(at 40.64 102.87 180)
@@ -2028,26 +1717,6 @@
 		)
 		(uuid "a1e4d3ab-e0e3-4a09-8184-7ccc43c271d7")
 	)
-	(label "ADP_10"
-		(at 40.64 39.37 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "a2bc72d7-9573-45fc-b9ff-85db3bd9c89d")
-	)
-	(label "ADP_19"
-		(at 90.17 36.83 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "a31b522b-6e8e-4765-9422-ddc9b130a71f")
-	)
 	(label "ADP_19_2"
 		(at 63.5 90.17 180)
 		(effects
@@ -2057,16 +1726,6 @@
 			(justify right bottom)
 		)
 		(uuid "a715b4d1-cd74-48a4-8e61-fbf070bd3bf1")
-	)
-	(label "ADP_15"
-		(at 63.5 52.07 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "a9441105-10a5-4890-a3ef-cec751066f6a")
 	)
 	(label "ADP_9_2"
 		(at 90.17 97.79 180)
@@ -2118,16 +1777,6 @@
 		)
 		(uuid "b419bb7d-9e7b-45f5-ac81-0bc4cac83327")
 	)
-	(label "ADP_GND"
-		(at 40.64 44.45 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "c9bb6b3f-2d1e-488f-8251-5a7c48761017")
-	)
 	(label "ADP_7_2"
 		(at 40.64 95.25 180)
 		(effects
@@ -2148,36 +1797,6 @@
 		)
 		(uuid "d48248a8-cb12-4563-b38a-623e247348a7")
 	)
-	(label "ADP_17"
-		(at 90.17 39.37 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "db58c4de-c2e1-4b9c-a6e1-ceea3b55e7ea")
-	)
-	(label "ADP_11"
-		(at 40.64 36.83 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "dcdd1d4a-2bff-44ef-a15b-1a15815f55ab")
-	)
-	(label "ADP_4"
-		(at 40.64 54.61 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "deb13d64-54c0-4c24-8c72-79a7c0db0e0e")
-	)
 	(label "ADP_17_2"
 		(at 63.5 95.25 180)
 		(effects
@@ -2187,16 +1806,6 @@
 			(justify right bottom)
 		)
 		(uuid "e27d3ef6-03fb-41ca-a660-5092f2a5f691")
-	)
-	(label "ADP_14"
-		(at 102.87 44.45 0)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left bottom)
-		)
-		(uuid "e3d12576-6646-4b52-a44b-51cb23e5765b")
 	)
 	(label "ADP_18_2"
 		(at 102.87 87.63 0)
@@ -2238,16 +1847,6 @@
 		)
 		(uuid "ecd22f7b-3e7e-45dc-ab3b-22940941961a")
 	)
-	(label "ADP_6"
-		(at 40.64 49.53 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "f74a5cf3-cd1a-4629-91e6-ceace46995c9")
-	)
 	(label "ADP_GND_2"
 		(at 40.64 110.49 180)
 		(effects
@@ -2257,16 +1856,6 @@
 			(justify right bottom)
 		)
 		(uuid "f8e0b95c-192a-4fa5-94a4-937775eb4be6")
-	)
-	(label "ADP_3"
-		(at 40.64 57.15 180)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right bottom)
-		)
-		(uuid "fac58698-ba0f-4b8d-8e7e-52c84501c1a2")
 	)
 	(label "ADP_15_2"
 		(at 90.17 90.17 180)
@@ -2287,103 +1876,6 @@
 			(justify right bottom)
 		)
 		(uuid "ff0d492b-65f8-4ad0-92d8-494519d0d5fc")
-	)
-	(symbol
-		(lib_id "Connector_Generic:Conn_01x08")
-		(at 68.58 46.99 0)
-		(unit 1)
-		(body_style 1)
-		(exclude_from_sim no)
-		(in_bom yes)
-		(on_board yes)
-		(in_pos_files yes)
-		(dnp no)
-		(uuid "4523b9dc-1818-430f-bd94-087b1ee51194")
-		(property "Reference" "J8"
-			(at 68.58 36.5 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Value" "200528-0080"
-			(at 68.58 60.32 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Footprint" "Connector_FFC-FPC:Molex_200528-0080_1x08-1MP_P1.00mm_Horizontal"
-			(at 68.58 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Datasheet" ""
-			(at 68.58 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Description" ""
-			(at 68.58 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(pin "1"
-			(uuid "6ccd84b2-4209-4f67-947b-31edede2e6f3")
-		)
-		(pin "2"
-			(uuid "0593ca35-e04f-4459-9ef3-da2da4a1c2c6")
-		)
-		(pin "3"
-			(uuid "95916d59-a74c-4c87-b9be-9805d511fd6f")
-		)
-		(pin "4"
-			(uuid "b3f9a7db-c488-452c-9b9a-c4c9b6f23158")
-		)
-		(pin "5"
-			(uuid "4d262fbb-b36e-4b8b-b57f-0edf3a45b1f3")
-		)
-		(pin "6"
-			(uuid "710d9a1f-33fb-4911-a1b5-9d8aecdc19ac")
-		)
-		(pin "7"
-			(uuid "acae386e-6c33-4665-8443-6d3038fe3067")
-		)
-		(pin "8"
-			(uuid "87c78e93-f218-4530-a75e-47d398008fa4")
-		)
-		(instances
-			(project "adapter"
-				(path "/3aa5b069-cd8a-454c-b0f9-98fe40d88006"
-					(reference "J8")
-					(unit 1)
-				)
-			)
-		)
 	)
 	(symbol
 		(lib_id "Connector_Generic:Conn_02x10_Odd_Even")
@@ -2513,115 +2005,6 @@
 			(project "adapter"
 				(path "/3aa5b069-cd8a-454c-b0f9-98fe40d88006"
 					(reference "J12")
-					(unit 1)
-				)
-			)
-		)
-	)
-	(symbol
-		(lib_id "Connector_Generic:Conn_01x12")
-		(at 45.72 46.99 0)
-		(unit 1)
-		(body_style 1)
-		(exclude_from_sim no)
-		(in_bom yes)
-		(on_board yes)
-		(in_pos_files yes)
-		(dnp no)
-		(uuid "c647e1fc-ac5d-42af-b32b-d94080238fe5")
-		(property "Reference" "J7"
-			(at 45.72 31.42 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Value" "200528-0120"
-			(at 45.72 65.4 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Footprint" "Connector_FFC-FPC:Molex_200528-0120_1x12-1MP_P1.00mm_Horizontal"
-			(at 45.72 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Datasheet" ""
-			(at 45.72 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Description" ""
-			(at 45.72 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(pin "1"
-			(uuid "40db4866-a2e4-431a-b86a-aa226a985f4a")
-		)
-		(pin "2"
-			(uuid "9034b9ec-d97d-4f62-b277-1bb5675d2f8f")
-		)
-		(pin "3"
-			(uuid "973a1241-8510-4472-8bee-e350572e47da")
-		)
-		(pin "4"
-			(uuid "0d41fbff-902c-47a0-8a07-fb8f36bdbe7b")
-		)
-		(pin "5"
-			(uuid "ae81bc39-d515-483a-a7c2-78e6d3aa3d46")
-		)
-		(pin "6"
-			(uuid "e62b0b3f-0b76-4f92-9662-1dfc816acae8")
-		)
-		(pin "7"
-			(uuid "98daf53b-9cb9-44db-bdfe-d05c8ab9e2e4")
-		)
-		(pin "8"
-			(uuid "089e4c44-06cf-446c-8f48-4d3613fb20fd")
-		)
-		(pin "9"
-			(uuid "6c7c4228-e21b-4c85-aa39-352ead4de77a")
-		)
-		(pin "10"
-			(uuid "62b8c316-fa3d-4efb-9ee0-cfa5598efd35")
-		)
-		(pin "11"
-			(uuid "48c2d967-f1be-4eb8-aed3-81f42570f865")
-		)
-		(pin "12"
-			(uuid "9355dec5-5787-4f1c-91a0-cee09e210392")
-		)
-		(instances
-			(project "adapter"
-				(path "/3aa5b069-cd8a-454c-b0f9-98fe40d88006"
-					(reference "J7")
 					(unit 1)
 				)
 			)
@@ -2828,139 +2211,6 @@
 			(project "adapter"
 				(path "/3aa5b069-cd8a-454c-b0f9-98fe40d88006"
 					(reference "J11")
-					(unit 1)
-				)
-			)
-		)
-	)
-	(symbol
-		(lib_id "Connector_Generic:Conn_02x10_Odd_Even")
-		(at 95.25 46.99 0)
-		(unit 1)
-		(body_style 1)
-		(exclude_from_sim no)
-		(in_bom yes)
-		(on_board yes)
-		(in_pos_files yes)
-		(dnp no)
-		(uuid "eb806426-37ce-4875-b14a-3bde2e4bb8b7")
-		(property "Reference" "J9"
-			(at 96.52 33.96 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Value" "Conn_02x10"
-			(at 96.52 62.86 0)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Footprint" "Connector_PinHeader_2.54mm:PinHeader_2x10_P2.54mm_Horizontal"
-			(at 95.25 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Datasheet" ""
-			(at 95.25 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(property "Description" ""
-			(at 95.25 46.99 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-			)
-		)
-		(pin "1"
-			(uuid "8f9accb6-3618-4f4b-9892-7e96328878c7")
-		)
-		(pin "2"
-			(uuid "92386c44-d199-45b2-aa11-7cd66e947dc5")
-		)
-		(pin "3"
-			(uuid "29e5c9d7-ff06-480e-ba48-32c6454a77ea")
-		)
-		(pin "4"
-			(uuid "08fcdc6c-a1a1-4555-9e2d-1d2ef00338f3")
-		)
-		(pin "5"
-			(uuid "bf4db151-492c-454d-8aba-746edc5e413d")
-		)
-		(pin "6"
-			(uuid "4ea4a0b9-4c8a-451f-85ad-525099265328")
-		)
-		(pin "7"
-			(uuid "f54db755-018f-47e1-ad0e-2a48d7021a46")
-		)
-		(pin "8"
-			(uuid "bc2e8753-c885-49f5-b04a-638e860c5c35")
-		)
-		(pin "9"
-			(uuid "c2f153a4-dfd1-4fe9-96ed-a31331631f07")
-		)
-		(pin "10"
-			(uuid "2b6dc605-b770-4fc9-82b4-840de62c59ef")
-		)
-		(pin "11"
-			(uuid "cb48972b-ce33-4aa9-9cb2-6a533c425e25")
-		)
-		(pin "12"
-			(uuid "a2321bc0-c5ff-4c3a-aa07-a133de0f65b7")
-		)
-		(pin "13"
-			(uuid "937c29d0-70af-4df5-bf35-71e76e41e705")
-		)
-		(pin "14"
-			(uuid "a0efc882-bdec-4e90-8700-76e2f0fbdee9")
-		)
-		(pin "15"
-			(uuid "1fe9cf70-f19d-4367-8973-eb294a2674c1")
-		)
-		(pin "16"
-			(uuid "e588188f-5622-4db4-9c2e-d9c9e47337d0")
-		)
-		(pin "17"
-			(uuid "5cd20283-bdf1-49dc-83ba-7f9b152bc94a")
-		)
-		(pin "18"
-			(uuid "894b1de9-e51e-447e-a85a-9d02504eb996")
-		)
-		(pin "19"
-			(uuid "1438fe8f-f119-4c1b-a2f0-5a62cafd8e02")
-		)
-		(pin "20"
-			(uuid "bf1ca265-18e3-43ec-807f-67f1cf88b860")
-		)
-		(instances
-			(project "adapter"
-				(path "/3aa5b069-cd8a-454c-b0f9-98fe40d88006"
-					(reference "J9")
 					(unit 1)
 				)
 			)
