@@ -45,6 +45,16 @@ typedef struct {
 
 extern iot_features_t iot_features;
 
+// Peak markers: for each peak counted in the batch, the sample index of its
+// maximum relative to the batch start (0 = first sample of this batch). It
+// is negative when the maximum lies in an earlier batch (the fall that
+// confirms a peak can arrive in the next batch). A confirmation needs a rise
+// and a fall, so a batch of n samples confirms at most n/2 + 1 peaks.
+#define IOT_MAX_PEAKS_PER_BATCH (IOT_PROCESSING_MAX_SAMPLES / 2 + 1)
+
+// Indices of the last closed batch, iot_features.peak_count entries.
+const int32_t *iot_feature_peak_indices(void);
+
 // Feed one phasic sample (nS) to the peak detector; called by
 // iot_decompose for every sample of a valid batch.
 void iot_feature_sample(int32_t phasic_ns);

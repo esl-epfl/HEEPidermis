@@ -41,20 +41,11 @@ static uint16_t tonic_before, tonic_after;
 #if IOT_STORE_TONIC
 static uint16_t tonic_buf[IOT_PROCESSING_MAX_SAMPLES] IOT_SRAM1;
 
-// Address of tonic_buf. GCC 11/binutils can relax this cross-bank address
-// (SRAM1, close to the global pointer) into a gp-relative reference that ends
-// up out of range ("relocation truncated to fit: R_RISCV_GPREL_I"). Loading
-// it with relaxation disabled for this one instruction avoids that; disabling
-// relaxation for the whole image would cost about 1.3 KB of SRAM0.
+// Address of tonic_buf (see IOT_SRAM1_ADDRESS in iot_config.h).
 static uint16_t *tonic_array(void) {
-#ifdef __riscv
     uint16_t *address;
-    __asm__ volatile (".option push\n.option norelax\nla %0, %1\n.option pop"
-                      : "=r"(address) : "i"(tonic_buf));
+    IOT_SRAM1_ADDRESS(address, tonic_buf);
     return address;
-#else
-    return tonic_buf;
-#endif
 }
 #endif
 

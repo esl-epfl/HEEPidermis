@@ -1159,6 +1159,9 @@ class VCOGui:
         self.prefix_n_hz_count: list[int] = [0]
         self.first_sample_clock: float | None = None
         self.batch_markers: list[float] = []  # arrival time of each batch info packet
+        # gui/iot device peak markers (F packets): time of each detected
+        # phasic peak maximum, kept sorted.
+        self.device_peak_times: list[float] = []
         # gui/iot feature packets: one F triple per decomposed batch, plus
         # the last configuration the device announced with an X packet.
         self.feature_times: list[float] = []
@@ -2301,6 +2304,7 @@ class VCOGui:
         self.current_settle_until = -math.inf
         self.times = []
         self.batch_markers = []
+        self.device_peak_times = []
         self.feature_times = []
         self.feature_rate_hz = []
         self.feature_amplitude_ns = []
@@ -2316,6 +2320,7 @@ class VCOGui:
                 delattr(self, name)
         self.iot_debug_stamps = {}
         self.iot_debug_spans = {}
+        self.iot_decomp_spans = {}
         self.iot_feature_last_id = None
         self.applied_feature_config = None
         self.iot_p_uv = 0
@@ -2462,14 +2467,23 @@ class VCOGui:
         data.count = len(self.times)
         data.interpolation_mode = self.dlc_interpolation.get() if hasattr(self, "dlc_interpolation") else "ZOH"
         data.show_raw_comparison = bool(self.compare_dlc.get()) if hasattr(self, "compare_dlc") else False
-        # The optional "batch marker" signal row overlays one event line per
-        # gui/iot batch; hidden rows request nothing and get no markers.
-        markers = tuple(self.batch_markers) if "batch_marker" in set(requested) else ()
+        # The optional "batch marker" and "device phasic peak" signal rows
+        # overlay one event line per gui/iot batch / device-detected peak;
+        # hidden rows request nothing and get no markers. Both lists are
+        # sorted, so each window is two bisections.
+        requested = set(requested)
+        marker_lists = [(tuple(times), label, color) for name, times, label, color in (
+            ("batch_marker", self.batch_markers, "batch", "blue"),
+            ("device_peak_marker", getattr(self, "device_peak_times", ()), "peak", "orange"))
+            if name in requested]
 
         def get_markers(low, high):
-            first = bisect.bisect_left(markers, low)
-            last = bisect.bisect_right(markers, high)
-            return [(time, "batch", "blue") for time in markers[first:last]]
+            found = []
+            for times, label, color in marker_lists:
+                first = bisect.bisect_left(times, low)
+                last = bisect.bisect_right(times, high)
+                found.extend((time, label, color) for time in times[first:last])
+            return found
 
         return SimpleNamespace(get_series=partial(VCOGui.get_series, data),
                                invalid_spans=partial(VCOGui.invalid_spans, data),
@@ -2597,6 +2611,10 @@ class VCOGui:
             # gui/iot batches announce themselves with a metadata packet; the
             # arrival time is offered as an optional event-marker overlay.
             "batch_marker": {"label": "Batch marker", "unit": "", "kind": "markers", "group": "batch"},
+            # gui/iot F packets (level 2): one event line per phasic peak the
+            # device detected, at the peak's maximum.
+            "device_peak_marker": {"label": "Device phasic peak", "unit": "", "kind": "markers",
+                                   "group": "peak"},
             # gui/iot feature packets (F, level >= 2): empty unless the
             # firmware runs with features, one point per decomposed batch.
             "peak_rate_hz": {"label": "Phasic peak rate", "unit": "Hz"},
@@ -3095,6 +3113,14 @@ class VCOGui:
                     self.iot_debug_stamps = {}
                     self.iot_feature_last_id = None
                 self.iot_debug_stamps[batch_id] = end
+                # D without S (Feature extraction + debug): the following F
+                # places its peak markers with this batch's sample spacing.
+                if reanchored:
+                    self.iot_decomp_spans = {}
+                decomp_spans = self.__dict__.setdefault("iot_decomp_spans", {})
+                decomp_spans[batch_id] = (start, end)
+                for stale in list(decomp_spans)[:-64]:
+                    del decomp_spans[stale]
                 if len(self.iot_debug_stamps) > 64:
                     for stale in list(self.iot_debug_stamps)[:-64]:
                         del self.iot_debug_stamps[stale]
@@ -3160,6 +3186,15 @@ class VCOGui:
                     self._append_feature_point(stamp, feature.peak_rate_hz,
                                                feature.peak_amplitude_ns,
                                                feature.tonic_slope_ns_s, feature.batch_id)
+                    # Device peak markers: the batch-relative sample index of
+                    # each peak's maximum, placed with the same sample spacing
+                    # as the batch's plotted S/D samples when they exist.
+                    span = (self.__dict__.get("iot_debug_spans", {}).get(feature.batch_id)
+                            or self.__dict__.get("iot_decomp_spans", {}).get(feature.batch_id))
+                    step = ((span[1] - span[0]) / feature.sample_count) if span else None
+                    peak_times = self.__dict__.setdefault("device_peak_times", [])
+                    for peak_time in feature.peak_times(stamp, step):
+                        bisect.insort(peak_times, max(0.0, peak_time))
                     return True
                 raise ValueError("Unsupported feature packet (expected F,@3)")
             if fields[0] == "C":
@@ -5002,6 +5037,7 @@ class SerialCapture(VCOGui):
         self.transfer_curve = panel.transfer_curve
         self.first_sample_clock = panel.first_sample_clock
         self.batch_markers = []
+        self.device_peak_times = []
         # gui/iot packet state the shared batch handlers expect: the capture
         # runs the same tested parser on the reader thread, so every list and
         # clock the S/D/F/X handlers touch must exist here without Tk.

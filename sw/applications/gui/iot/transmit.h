@@ -38,8 +38,10 @@ void iot_transmit_decomposition(const uint16_t *conductance_nS);
 
 #if IOT_PROCESSING_LEVEL >= 2
 // Per-batch F,@3: capture header, sample count, status, value count, then
-// for valid batches <peak_count>,<amplitude_sum_nS>,<tonic_delta_nS>.
-// Invalid results have zero values; the tonic delta is signed.
+// for valid batches <peak_count>,<amplitude_sum_nS>,<tonic_delta_nS> followed
+// by peak_count signed peak indices (sample index of each peak's maximum
+// relative to the batch start). value_count = 3 + peak_count. Invalid results
+// have zero values; the tonic delta and the indices are signed.
 void iot_transmit_features(void);
 #endif // IOT_PROCESSING_LEVEL >= 2
 

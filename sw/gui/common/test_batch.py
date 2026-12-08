@@ -79,7 +79,7 @@ class FeatureBatchTests(unittest.TestCase):
     def test_valid_feature_batch_parses(self):
         from .batch import parse_feature_batch
 
-        feature = parse_feature_batch("F,@3,42,5000,10,8,10,0,3,2,300,-25")
+        feature = parse_feature_batch("F,@3,42,5000,10,8,10,0,5,2,300,-25,1,8")
         self.assertEqual(feature.batch_id, 42)
         self.assertEqual(feature.end_ms, 5000)
         self.assertEqual(feature.rate, 10.0)
@@ -93,6 +93,25 @@ class FeatureBatchTests(unittest.TestCase):
         self.assertEqual(feature.tonic_slope_ns_s, -25.0)
         no_peaks = parse_feature_batch("F,@3,42,5000,10,8,10,0,3,0,0,0")
         self.assertEqual(no_peaks.peak_amplitude_ns, 0.0)
+        self.assertEqual(no_peaks.peak_indices, [])
+
+    def test_peak_indices_become_times(self):
+        from .batch import parse_feature_batch
+
+        # 10 samples at 10 Hz ending at 5.0 s: index 9 is the last sample,
+        # index -1 the last sample of the previous batch.
+        feature = parse_feature_batch("F,@3,42,5000,10,8,10,0,5,2,300,0,3,-1")
+        self.assertEqual(feature.peak_indices, [3, -1])
+        for got, wanted in zip(feature.peak_times(5.0), (4.4, 3.9)):
+            self.assertAlmostEqual(got, wanted)
+        # Measured spacing (device slightly slow): 0.11 s per sample.
+        for got, wanted in zip(feature.peak_times(5.0, 0.11), (5.0 - 6 * 0.11, 5.0 - 10 * 0.11)):
+            self.assertAlmostEqual(got, wanted)
+        for bad in ("F,@3,42,5000,10,8,10,0,3,2,300,0",          # indices missing
+                    "F,@3,42,5000,10,8,10,0,4,1,300,0,3,4",      # one index too many
+                    "F,@3,42,5000,10,8,10,0,4,1,300,0,10"):      # index past the batch
+            with self.assertRaises(ValueError):
+                parse_feature_batch(bad)
 
     def test_invalid_feature_batches_carry_zero_values(self):
         from .batch import parse_feature_batch
@@ -102,7 +121,7 @@ class FeatureBatchTests(unittest.TestCase):
         self.assertEqual(feature.values, [])
         for bad in ("F,@3,43,5100,10,8,10,1,0,5,4,3",      # values with status 1
                     "F,@3,43,5100,10,8,10,0,2,1,405",      # valid with 2 values
-                    "F,@3,43,5100,10,8,10,0,4,1,405,0,9",  # 4 values
+                    "F,@3,43,5100,10,8,10,0,5,1,405,0,9,9",  # 2 indices, 1 peak
                     "F,@3,43,5100,10,8,10,0,0",            # status 0, no values
                     "F,625,405,-25",                        # legacy: no version
                     "F,@2,43,5100,10,8,10,0,3,625,405,-25",  # previous format
@@ -113,8 +132,8 @@ class FeatureBatchTests(unittest.TestCase):
                     "F,@3,43,5100,10,8,0,0,3,0,0,0",        # valid but 0 samples
                     "F,@3,43,5100,10,8,10,0,3,-1,405,-25",  # negative count
                     "F,@3,43,5100,10,8,10,0,3,11,405,-25",  # more peaks than samples
-                    "F,@3,43,5100,10,8,10,0,3,1,-405,-25",  # negative amplitude sum
-                    "F,@3,43,5100,10,8,10,0,3,1,405,-40500000000"):
+                    "F,@3,43,5100,10,8,10,0,4,1,-405,-25,0",  # negative amplitude sum
+                    "F,@3,43,5100,10,8,10,0,4,1,405,-40500000000,0"):
             with self.assertRaises(ValueError):
                 parse_feature_batch(bad)
         # An unknown status with zero values is structurally readable but is

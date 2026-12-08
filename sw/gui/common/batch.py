@@ -55,9 +55,10 @@ FEATURE_STATUS_NAMES = {
 class FeatureBatch:
     """One F,@3 packet: self-contained per-batch feature result.
 
-    values (status 0 only): [peak_count, amplitude_sum_ns, tonic_delta_ns],
-    raw sums over the batch; the derived properties do the divisions the
-    device leaves to the receiver.
+    values (status 0 only): [peak_count, amplitude_sum_ns, tonic_delta_ns,
+    index_0, ..., index_{peak_count-1}], raw sums over the batch plus the
+    sample index of each peak's maximum; the derived properties do the
+    divisions the device leaves to the receiver.
     """
 
     batch_id: int
@@ -83,21 +84,35 @@ class FeatureBatch:
         """Tonic change over the batch divided by its duration."""
         return self.values[2] * self.rate / self.sample_count
 
+    @property
+    def peak_indices(self):
+        """Sample index of each peak's maximum, relative to the batch start
+        (0 = first sample of this batch, negative = an earlier batch)."""
+        return self.values[3:]
+
+    def peak_times(self, end, step=None):
+        """Peak times for a batch whose last sample is at *end* seconds,
+        with *step* seconds between samples (default 1/fs)."""
+        step = 1.0 / self.rate if step is None else step
+        return [end - (self.sample_count - 1 - index) * step for index in self.peak_indices]
+
 
 def parse_feature_batch(line):
     """Parse and validate F,@3,batch_id,end_ms,fs_hz,current_code,
-    sample_count,status,value_count[,peak_count,amplitude_sum_ns,tonic_delta_ns].
+    sample_count,status,value_count[,peak_count,amplitude_sum_ns,
+    tonic_delta_ns,index_0,...].
 
-    Valid batches (status 0) carry exactly three values: unsigned number of
-    phasic peaks, unsigned sum of their valley-to-peak rises in nS and the
-    signed tonic change over the batch in nS. Invalid batches (nonzero
-    status) carry zero values — never three placeholder zeros. Anything else
-    raises ValueError.
+    Valid batches (status 0) carry 3 + peak_count values: unsigned number of
+    phasic peaks, unsigned sum of their valley-to-peak rises in nS, the
+    signed tonic change over the batch in nS, then one signed sample index
+    per peak (its maximum, relative to the batch start). Invalid batches
+    (nonzero status) carry zero values — never placeholder zeros. Anything
+    else raises ValueError.
     """
     fields = line.split(",")
     if len(fields) < 2 or fields[0] != "F" or fields[1] != "@3":
         raise ValueError("not a versioned feature batch")
-    if len(fields) not in (9, 12):
+    if len(fields) < 9:
         raise ValueError("incomplete feature batch")
     batch_id, end_ms, rate, code, sample_count, status, value_count = map(int, fields[2:9])
     values = [int(value) for value in fields[9:]]
@@ -106,15 +121,18 @@ def parse_feature_batch(line):
             or len(values) != value_count):
         raise ValueError("invalid feature batch header")
     if status == 0:
-        if value_count != 3:
-            raise ValueError("valid feature batch must carry three values")
+        if value_count < 3 or value_count != 3 + values[0]:
+            raise ValueError("valid feature batch must carry three values plus one index per peak")
         if sample_count < 1:
             raise ValueError("valid feature batch must cover at least one sample")
-        peak_count, amplitude_sum_ns, tonic_delta_ns = values
+        peak_count, amplitude_sum_ns, tonic_delta_ns = values[:3]
         if (not 0 <= peak_count <= sample_count
                 or not 0 <= amplitude_sum_ns <= 0xffffffff
                 or not -0x80000000 <= tonic_delta_ns <= 0x7fffffff):
             raise ValueError("feature value out of range")
+        # A peak's maximum lies in this batch or an earlier one.
+        if any(not -0x80000000 <= index < sample_count for index in values[3:]):
+            raise ValueError("peak index out of range")
     elif value_count != 0:
         raise ValueError("invalid feature batch must carry zero values")
     return FeatureBatch(batch_id, end_ms, float(rate), code, sample_count, status, values)

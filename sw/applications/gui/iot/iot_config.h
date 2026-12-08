@@ -75,6 +75,20 @@
 // state. NOLOAD arrays must be written before being read.
 #define IOT_SRAM1 __attribute__((section(".gsr_dlc_buffer"), aligned(8)))
 
+// Load the address of an IOT_SRAM1 array into `pointer`. GCC 11/binutils can
+// relax such a cross-bank address (SRAM1, close to the global pointer) into
+// a gp-relative reference that ends up out of range ("relocation truncated
+// to fit: R_RISCV_GPREL_I"); loading it with relaxation disabled for this one
+// instruction avoids that. Disabling relaxation for the whole image would
+// cost about 1.3 KB of SRAM0. Access SRAM1 arrays only through this pointer.
+#ifdef __riscv
+#define IOT_SRAM1_ADDRESS(pointer, array)                                      \
+    __asm__ volatile (".option push\n.option norelax\nla %0, %1\n.option pop" \
+                      : "=r"(pointer) : "i"(array))
+#else
+#define IOT_SRAM1_ADDRESS(pointer, array) ((pointer) = (array))
+#endif
+
 // Samples the DMA double buffer can hold per half. Acquisition only (level 0)
 // reserves SRAM1 entirely for samples; with processing the batch (= feature
 // window) is capped at IOT_PROCESSING_MAX_SAMPLES.

@@ -182,12 +182,21 @@ void iot_transmit_features(void) {
     field(iot_current_na / IDAC_LSB_NA);
     field(iot_batch_samples);
     field(iot_features.status);
-    field(iot_features.status == IOT_STATUS_VALID ? 3 : 0);
-    if (iot_features.status == IOT_STATUS_VALID) {
+    bool valid = iot_features.status == IOT_STATUS_VALID;
+    uint32_t peaks = valid ? iot_features.peak_count : 0;
+    if (peaks > IOT_MAX_PEAKS_PER_BATCH) peaks = IOT_MAX_PEAKS_PER_BATCH; // never in practice
+    field(valid ? 3 + peaks : 0); // value count
+    if (valid) {
         // Raw sums; the receiver divides (see features.h).
-        field(iot_features.peak_count);
+        field(peaks);
         field(iot_features.amplitude_sum_ns);
         signed_field(iot_features.tonic_delta_ns);
+        // Peak markers: batch-relative sample index of each peak's maximum
+        // (signed: negative = in an earlier batch).
+        const int32_t *index = iot_feature_peak_indices();
+        for (uint32_t i = 0; i < peaks; ++i) {
+            signed_field(index[i]);
+        }
     }
     _writestr("\n");
     while (!(mmio_region_read32(mmio_region_from_addr((uintptr_t)UART_START_ADDRESS),

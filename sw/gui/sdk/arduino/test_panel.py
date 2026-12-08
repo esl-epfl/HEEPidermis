@@ -50,9 +50,9 @@ class ArduinoPacketTests(unittest.TestCase):
         self.feed(panel, 100.0, "C,2,8,10,2,756925,30000,756925,30000")
         self.feed(panel, 100.0, "S,@1,1,1000,10,8,2,1000,500")
         self.feed(panel, 100.0, "D,@1,1,1000,10,8,4,900,100,600,-100")
-        self.feed(panel, 100.0, "F,@3,1,1000,10,8,2,0,3,1,405,72")
+        self.feed(panel, 100.0, "F,@3,1,1000,10,8,2,0,4,1,405,72,1")
         series = panel.get_series()
-        self.assertEqual(set(series), set(panel.signals()) - {"batch_marker"})
+        self.assertEqual(set(series), set(panel.signals()) - {"batch_marker", "device_peak_marker"})
         self.assert_values(series["conductance_uS"]["values"], [1.0, 0.5])
         self.assertEqual(series["device_phasic_ns"]["values"], [100.0, -100.0])
         self.assert_values(series["peak_rate_hz"]["values"], [5.0])  # 1 peak in 2 samples at 10 Hz
@@ -69,7 +69,7 @@ class ArduinoPacketTests(unittest.TestCase):
             self.feed(panel, 100.0, f"S,@1,{header},0" if empty else f"S,@1,{header},1,1000")
             self.feed(panel, 100.0, f"D,@1,{header},0" if empty else f"D,@1,{header},2,900,100")
             self.feed(panel, 100.0, f"F,@3,{header},1,3,0" if empty
-                      else f"F,@3,{header},1,0,3,1,405,72")
+                      else f"F,@3,{header},1,0,4,1,405,72,0")
         series = panel.get_series()
         for name in ("conductance_uS", "device_tonic_ns", "device_phasic_ns", "peak_rate_hz"):
             segments = series[name]["segments"]
@@ -102,7 +102,7 @@ class ArduinoPacketTests(unittest.TestCase):
             header = f"{batch_id},{batch_id * 1000},1,8"
             self.feed(panel, 100.0, f"S,@1,{header},1,1000")
             self.feed(panel, 100.0, f"D,@1,{header},2,900,100")
-            self.feed(panel, 100.0, f"F,@3,{header},1,0,3,1,405,72")
+            self.feed(panel, 100.0, f"F,@3,{header},1,0,4,1,405,72,0")
         saved = panel.get_series()
         offset = 2.5  # workspace alignment, included in exported signal times
         exported = [{"device": "arduino", "signal": name,

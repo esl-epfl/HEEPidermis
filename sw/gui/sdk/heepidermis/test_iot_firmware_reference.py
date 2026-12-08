@@ -34,14 +34,15 @@ class Reference:
         self.tracking = False
         self.rising = False
         self.valley = self.peak = 0
+        self.peak_at = 0  # index of the followed maximum, relative to this batch
 
     def batch(self, x, up, down, delta):
-        """Return (tonic list, peak_count, amplitude_sum, tonic_delta)."""
+        """Return (tonic list, peak_count, amplitude_sum, tonic_delta, peak indices)."""
         if self.tonic_q16 is None:
             self.tonic_q16 = int(x[0]) << 16
         before = (self.tonic_q16 + 0x8000) >> 16
-        tonic, count, total = [], 0, 0
-        for value in x:
+        tonic, count, total, indices = [], 0, 0, []
+        for position, value in enumerate(x):
             signal = int(value) << 16
             if signal > self.tonic_q16:
                 self.tonic_q16 += (signal - self.tonic_q16) >> up
@@ -55,14 +56,17 @@ class Reference:
                 if phasic < self.valley:
                     self.valley = phasic
                 elif phasic - self.valley >= delta:
-                    self.rising, self.peak = True, phasic
+                    self.rising, self.peak, self.peak_at = True, phasic, position
             elif phasic > self.peak:
-                self.peak = phasic
+                self.peak, self.peak_at = phasic, position
             elif self.peak - phasic >= delta:
                 count += 1
                 total += self.peak - self.valley
+                indices.append(self.peak_at)
                 self.rising, self.valley = False, phasic
-        return tonic, count, total, tonic[-1] - before
+        if self.rising:
+            self.peak_at -= len(x)  # still rising: re-base on the next batch
+        return tonic, count, total, tonic[-1] - before, indices
 
     def invalid(self):
         self.tonic_q16 = None
@@ -97,6 +101,8 @@ class IoTReferenceTests(unittest.TestCase):
             fw.iot_decompose.argtypes = [u16p, ctypes.c_uint32]
             fw.iot_extract_features.argtypes = [ctypes.c_uint32]
             fw.iot_decomposition_tonic.restype = u16p
+            fw.iot_feature_peak_indices.restype = ctypes.POINTER(ctypes.c_int32)
+            peaks_seen = straddling = 0
             up_symbol = ctypes.c_uint32.in_dll(fw, "iot_requested_ses_shift_up")
             down_symbol = ctypes.c_uint32.in_dll(fw, "iot_requested_ses_shift_down")
             delta_symbol = ctypes.c_uint32.in_dll(fw, "iot_requested_peak_delta_ns")
@@ -140,10 +146,13 @@ class IoTReferenceTests(unittest.TestCase):
                         fw.iot_decompose(x.ctypes.data_as(u16p), n)
                         fw.iot_extract_features(n)
                         tonic = np.ctypeslib.as_array(fw.iot_decomposition_tonic(), (n,)).astype(int)
-                        ref_tonic, count, total, change = reference.batch(x, up, down, delta)
+                        ref_tonic, count, total, change, indices = reference.batch(x, up, down, delta)
                         np.testing.assert_array_equal(tonic, ref_tonic)
                         self.assertEqual((result.status, result.peak_count, result.amplitude_sum,
                                           result.tonic_delta), (0, count, total, change))
+                        self.assertEqual(fw.iot_feature_peak_indices()[:count], indices)
+                        peaks_seen += count
+                        straddling += sum(index < 0 for index in indices)
                         # Independent of the fixed point: a float moving mean
                         # over the same samples stays within 1 nS.
                         exact = float_ema(x, up, down, restart_tonic)
@@ -152,4 +161,9 @@ class IoTReferenceTests(unittest.TestCase):
                         self.assertLess(error, 1.0)
                         restart_tonic = exact[-1]
                         batches += 1
-            print("IoT reference: %d batches, worst tonic error vs float %.3f nS" % (batches, worst))
+            # The random streams must actually exercise the markers, including
+            # peaks whose maximum lies in an earlier batch.
+            self.assertGreater(peaks_seen, 100)
+            self.assertGreater(straddling, 0)
+            print("IoT reference: %d batches, %d peaks (%d straddling a batch boundary), "
+                  "worst tonic error vs float %.3f nS" % (batches, peaks_seen, straddling, worst))

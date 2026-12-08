@@ -105,9 +105,11 @@ int main(void) {
     const uint16_t a[10] = {1000, 1050, 1100, 1060, 1000, 1005, 1000, 990, 1010, 1030};
     run(a, 10);
     assert(iot_features.peak_count == 1 && iot_features.amplitude_sum_ns == 100);
+    assert(iot_feature_peak_indices()[0] == 2);  // maximum 1100 at a[2]
     const uint16_t b[3] = {1015, 1000, 1000};
     run(b, 3);
     assert(iot_features.peak_count == 1 && iot_features.amplitude_sum_ns == 40);
+    assert(iot_feature_peak_indices()[0] == -1); // maximum at a[9], one sample before b
     run(flat, 4); // no rise: the accumulators restart from zero each batch
     assert(iot_features.peak_count == 0 && iot_features.amplitude_sum_ns == 0);
 
@@ -178,11 +180,14 @@ int main(void) {
         ++iot_batch_id;
     }
 #if IOT_PROCESSING_LEVEL == 2
-    // uint32/int32 boundaries, explicit status encoding, no stale values.
+    // uint32/int32 boundaries, peak indices, explicit status encoding, no
+    // stale values.
     iot_features.status = 0;
-    iot_features.peak_count = UINT32_MAX;
+    iot_features.peak_count = 2;
     iot_features.amplitude_sum_ns = UINT32_MAX;
     iot_features.tonic_delta_ns = INT32_MIN;
+    ((int32_t *)iot_feature_peak_indices())[0] = INT32_MIN;
+    ((int32_t *)iot_feature_peak_indices())[1] = 299;
     iot_transmit_features();
     for (unsigned status = 1; status <= 4; ++status) {
         iot_features.status = status;
@@ -226,7 +231,8 @@ int main(void) {
                                     self.assertEqual(fields[7:], ["1000", "0"] * n)
                     if level == 2:
                         self.assertEqual(lines[cursor].split(",")[7:],
-                                         ["0", "3", "4294967295", "4294967295", "-2147483648"])
+                                         ["0", "5", "2", "4294967295", "-2147483648",
+                                          "-2147483648", "299"])
                         cursor += 1
                         for status in range(1, 5):
                             self.assertEqual(lines[cursor].split(",")[7:], [str(status), "0"])
