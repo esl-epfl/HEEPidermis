@@ -44,7 +44,7 @@ def parse_batch(line, legacy_rate):
 
 
 FEATURE_STATUS_NAMES = {
-    1: "too short (<4 samples)",
+    1: "too short",
     2: "over capacity",
     3: "invalid processing/input",
     4: "capture overwritten",
@@ -53,7 +53,12 @@ FEATURE_STATUS_NAMES = {
 
 @dataclass
 class FeatureBatch:
-    """One F,@2 packet: self-contained per-batch feature result."""
+    """One F,@3 packet: self-contained per-batch feature result.
+
+    values (status 0 only): [peak_count, amplitude_sum_ns, tonic_delta_ns],
+    raw sums over the batch; the derived properties do the divisions the
+    device leaves to the receiver.
+    """
 
     batch_id: int
     end_ms: int
@@ -63,18 +68,34 @@ class FeatureBatch:
     status: int
     values: list
 
+    @property
+    def peak_rate_hz(self):
+        """Confirmed phasic peaks per second over the batch."""
+        return self.values[0] * self.rate / self.sample_count
+
+    @property
+    def peak_amplitude_ns(self):
+        """Mean valley-to-peak rise of the batch's peaks (0 without peaks)."""
+        return self.values[1] / self.values[0] if self.values[0] else 0.0
+
+    @property
+    def tonic_slope_ns_s(self):
+        """Tonic change over the batch divided by its duration."""
+        return self.values[2] * self.rate / self.sample_count
+
 
 def parse_feature_batch(line):
-    """Parse and validate F,@2,batch_id,end_ms,fs_hz,current_code,
-    sample_count,status,value_count[,rate,amplitude,slope].
+    """Parse and validate F,@3,batch_id,end_ms,fs_hz,current_code,
+    sample_count,status,value_count[,peak_count,amplitude_sum_ns,tonic_delta_ns].
 
-    Valid batches (status 0) carry exactly three values: unsigned peak rate
-    in mHz, signed mean phasic peak height in nS, signed tonic slope in
-    0.01 nS/s. Invalid batches (nonzero status) carry zero values — never
-    three placeholder zeros. Anything else raises ValueError.
+    Valid batches (status 0) carry exactly three values: unsigned number of
+    phasic peaks, unsigned sum of their valley-to-peak rises in nS and the
+    signed tonic change over the batch in nS. Invalid batches (nonzero
+    status) carry zero values — never three placeholder zeros. Anything else
+    raises ValueError.
     """
     fields = line.split(",")
-    if len(fields) < 2 or fields[0] != "F" or fields[1] != "@2":
+    if len(fields) < 2 or fields[0] != "F" or fields[1] != "@3":
         raise ValueError("not a versioned feature batch")
     if len(fields) not in (9, 12):
         raise ValueError("incomplete feature batch")
@@ -87,10 +108,12 @@ def parse_feature_batch(line):
     if status == 0:
         if value_count != 3:
             raise ValueError("valid feature batch must carry three values")
-        peak_rate_millihz, amplitude_ns, slope_cns = values
-        if (not 0 <= peak_rate_millihz <= 0xffffffff
-                or not -0x80000000 <= amplitude_ns <= 0x7fffffff
-                or not -0x80000000 <= slope_cns <= 0x7fffffff):
+        if sample_count < 1:
+            raise ValueError("valid feature batch must cover at least one sample")
+        peak_count, amplitude_sum_ns, tonic_delta_ns = values
+        if (not 0 <= peak_count <= sample_count
+                or not 0 <= amplitude_sum_ns <= 0xffffffff
+                or not -0x80000000 <= tonic_delta_ns <= 0x7fffffff):
             raise ValueError("feature value out of range")
     elif value_count != 0:
         raise ValueError("invalid feature batch must carry zero values")

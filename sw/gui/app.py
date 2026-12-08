@@ -2906,6 +2906,11 @@ class Workspace:
                         skipped.append((device, str(error) or type(error).__name__))
                 self.timeline_offsets = {key: float(value) for key, value in
                                          configuration.get("time_alignment", {}).get("offsets_s", {}).items()}
+                # After the native recordings, which reset these signals.
+                for device, signals in notes.get("device_signals", {}).items():
+                    restore = getattr(self.panels.get(device), "restore_device_signals", None)
+                    if restore is not None:
+                        restore(signals, self.timeline_offsets.get(device, 0.0))
                 classifier = self.panels.get("classification")
                 if classifier is not None:
                     classifier.load_signals(notes.get("classification", {}))
@@ -3012,9 +3017,11 @@ class Workspace:
                 self.file_future = submit(read_session, path,
                                           {"heepidermis": read_heepidermis,
                                            "biopac": read_biopac, "tests": read_tests,
-                                           "shimmer": read_shimmer},
+                                           "shimmer": read_shimmer,
+                                           "arduino": read_heepidermis},  # same format
                                           {"stroop": "tests"},
-                                          {"heepidermis": VCOGui.prepare_loaded_recording})
+                                          {"heepidermis": VCOGui.prepare_loaded_recording,
+                                           "arduino": VCOGui.prepare_loaded_recording})
                 self.file_action = "load"
                 self.file_status.set("Loading all devices and signals…")
                 return

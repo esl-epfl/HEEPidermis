@@ -37,15 +37,13 @@
 // decoder_cnt = p_cnt - n_cnt), so at low sampling rates one sample easily
 // exceeds 16 bits: at fs = 10 Hz a 16 kHz difference is ~99k counts.
 // iot_convert writes the 16-bit conductance back over each raw word in place.
-// At level >= 1 the buffer shares SRAM1 with the processing arrays (see
+// With processing the batch is capped at IOT_PROCESSING_MAX_SAMPLES (see
 // IOT_BUFFER_SAMPLES in iot_config.h); at level 0 it reserves the whole bank.
+// The converted half stays untouched while the DMA fills the other half (a
+// whole batch duration, far longer than processing and UART output); the
+// overwrite check in iot_convert flags the rare exception.
 static volatile uint32_t buffer[2 * IOT_BUFFER_SAMPLES]
     __attribute__((section(".gsr_dlc_buffer"), aligned(4)));
-#if IOT_PROCESSING_LEVEL >= 1
-// DMA can reuse its half during decomposition/UART. Keep the converted input
-// stable through the whole processing chain and the S,D debug pair.
-static uint16_t conductance_snapshot[IOT_BUFFER_SAMPLES] IOT_SRAM1;
-#endif
 
 static dma_target_t src_target;
 static dma_target_t dst_target;
@@ -239,8 +237,8 @@ void iot_update_settings(void) {
     // Any requested change stops the circular mode; the new settings only
     // take effect once the transfer has drained and every completed half has
     // been processed, so each batch is acquired and converted with one
-    // consistent current and size. Feature parameters (lambda, peak
-    // thresholds) follow the same rule: they are only committed at a DMA
+    // consistent current and size. Processing parameters (tonic windows,
+    // peak threshold) follow the same rule: they are only committed at a DMA
     // boundary, never mid-transaction.
     if (!stopping && (iot_requested_samples != iot_batch_samples ||
                       iot_requested_current_na != iot_current_na
@@ -253,9 +251,9 @@ void iot_update_settings(void) {
     }
     if (!stopping || !dma_is_ready(0) || windows_read != windows_done) return;
     bool current_changed = iot_requested_current_na != iot_current_na;
-    // Clamp the request to what the SRAM1 bank actually holds (at level >= 1
-    // the DMA buffer shares the bank with the processing arrays). Committing
-    // the clamp keeps the pending check from retriggering forever.
+    // Clamp the request to the buffer size (at level >= 1 the processing
+    // batch cap). Committing the clamp keeps the pending check from
+    // retriggering forever.
     uint32_t requested = iot_requested_samples;
     if (requested < 1) requested = 1;
     if (requested > IOT_BUFFER_SAMPLES) requested = IOT_BUFFER_SAMPLES;
@@ -298,21 +296,8 @@ void iot_update_settings(void) {
 }
 
 uint16_t *iot_convert(uint32_t *batch, uint32_t p_hz) {
-#if IOT_PROCESSING_LEVEL >= 1
-    uint16_t *out;
-#ifdef __riscv
-    // GCC 11/binutils can relax this cross-bank address into an out-of-range
-    // gp-relative reference. Disable relaxation for this address only; doing
-    // so for the whole image would overflow SRAM0 with the 1216-byte stack.
-    __asm__ volatile (".option push\n.option norelax\nla %0, %1\n.option pop"
-                      : "=r"(out) : "i"(conductance_snapshot));
-#else
-    out = conductance_snapshot;
-#endif
-#else
     uint16_t *out = (uint16_t *)batch; // compact in place: out[i] lands at
     // byte offset 2*i, which never overtakes the raw word at 4*i it replaces.
-#endif
     iot_batch_status = IOT_STATUS_VALID;
 #if IOT_FIXED_P_HZ
     p_hz = IOT_FIXED_P_HZ; // diagnostic: decouple the conversion from the

@@ -19,15 +19,16 @@ their layouts. All packets are newline-terminated ASCII decimal fields.
 
 C metadata is emitted per batch in both modes. Settings are announced at
 startup and after an applied change, before payload selection, as
-`X,@1,level,lambda` (level 1) or `X,@1,level,lambda,th1,th2` (level 2).
-Lambda is dimensionless, th1 is in 0.01 standard deviations, th2 in nS;
+`X,@2,level,shift_up,shift_down` (level 1) or
+`X,@2,level,shift_up,shift_down,peak_delta` (level 2). The shifts (0–15) set
+the tonic windows, 2^shift samples, while rising/falling; peak_delta is in nS;
 all are uint32. Demo `X,cycle_count,buffer_events` has no version marker.
 Demo D has a numeric second field, never `@1`.
 
 ```
 S,@1,batch_id,end_ms,fs_hz,current_code,value_count,g0,...
 D,@1,batch_id,end_ms,fs_hz,current_code,value_count,t0,p0,...
-F,@2,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,rate,amplitude,slope]
+F,@3,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,peak_count,amplitude_sum,tonic_delta]
 ```
 
 - S/D layouts are unchanged. S values and D tonic are uint16 nS; D phasic
@@ -35,7 +36,8 @@ F,@2,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,rate,am
   acquisition samples; D value_count is twice the processed sample count.
   An invalid/skipped S or D has value_count 0 and no values: it is not an
   empty successful batch. C supplies its acquisition count.
-- F is explicitly **@2**, replacing unversioned three-value F. sample_count
+- F is explicitly **@3** (raw per-batch sums; it replaced `F,@2` and the
+  unversioned three-value F, which receivers no longer accept). sample_count
   is the acquisition length, not the number of feature values. All header
   numbers except end_ms are uint32; end_ms is uint64 milliseconds since
   device timer startup, truncated from capture cycles at DMA completion ISR
@@ -46,12 +48,13 @@ F,@2,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,rate,am
   pairs carry identical batch_id/end_ms/fs_hz/current_code. Sample i's time
   is end_ms/1000 - (sample_count-1-i)/fs_hz; inter-device clocks are not synced.
 - fs_hz is integer Hz; current_code is the iDAC setting (40 nA per step).
-- F status: **0 valid**, **1 too short** (<4 samples), **2 over capacity**,
-  **3 invalid processing/input** (including conversion failure), **4 capture
-  overwritten**. Nonzero status requires value_count=0 and no feature values.
-  Status 0 requires value_count=3: uint32 peak rate (mHz), int32 mean phasic
-  peak height (nS), int32 mean tonic slope (0.01 nS/s). A valid no-peak batch
-  has rate/amplitude zero; its slope can still be nonzero.
+- F status: **0 valid**, **3 invalid processing/input** (including
+  conversion failure), **4 capture overwritten**; 1 (too short) and 2 (over
+  capacity) are reserved from earlier firmware and no longer produced.
+  Nonzero status requires value_count=0 and no feature values. Status 0
+  requires value_count=3: uint32 peak count, uint32 sum of the peaks'
+  valley-to-peak rises (nS), int32 tonic change over the batch (nS). A valid
+  no-peak batch has count/sum zero; its tonic change can still be nonzero.
 - Exactly one F result is emitted for each batch handled at level 2, even
   when processing is skipped. DMA completions lost before the CPU handles
   them are represented by ID gaps; firmware cannot reconstruct their data.
@@ -135,8 +138,8 @@ are present. Field positions start at 1, immediately after the type letter.
 | `C` | Batch metadata (gui/iot) | `mode, current_code, fs_hz, report_samples[, p_cycles, n_cycles, p_hz, n_hz]` |
 | `S` | Conductance batch (gui/iot) | `@1,batch_id,end_ms,fs_hz,current_code,count,g0_nS,...` (legacy value-only lines also accepted) |
 | `D` | Decomposition batch (gui/iot, level 1) | `@1,batch_id,end_ms,fs_hz,current_code,count,t0_nS,p0_nS,...` — interleaved tonic/phasic, count = 2× samples |
-| `F` | Batch features (gui/iot, level 2) | `@2,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,rate,amplitude,slope]` |
-| `X` | Processing settings identifier (gui/iot) | `@1,level,lambda[,th1,th2]` — startup/change announcement |
+| `F` | Batch features (gui/iot, level 2) | `@3,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,peak_count,amplitude_sum,tonic_delta]` |
+| `X` | Processing settings identifier (gui/iot) | `@2,level,shift_up,shift_down[,peak_delta]` — startup/change announcement |
 
 ## 3. Packet fields
 
@@ -303,9 +306,8 @@ has an initial latency offset (BLE buffering is not clock synchronization);
 batch IDs identify matching acquisitions without assuming identical arrival
 times. Firmware restarts start a new plot segment.
 
-Legacy `S,g0,...` is still accepted. Without capture metadata the Arduino
-source uses arrival timing to retain visible gaps, but cannot reconstruct
-exact acquisition times from queued legacy packets.
+Legacy `S,g0,...` is still accepted. Without capture metadata its batches are
+placed back to back, so lost batches are not visible.
 
 | Position | Entry | Meaning / units |
 |---|---|---|
@@ -328,44 +330,49 @@ pair `tonic_nS,phasic_nS`):
 D,@1,batch_id,end_ms,fs_hz,current_code,count,t0_nS,p0_nS,t1_nS,p1_nS,...\n
 ```
 
-Tonic is the (I + λ²·D2ᵀD2) smoothness-prior estimate in nS, saturated to the
-same 0–65535 range as `S`; phasic = conductance − tonic is signed decimal
+Tonic is the device's exponential moving mean of the conductance in nS
+(2^shift-sample windows, see `X`), in the same 0–65535 range as `S`;
+phasic = conductance − tonic is signed decimal
 (e.g. `-42`). Skipped/invalid decomposition has count 0 and no components.
 The GUI stamps each valid pair like an
 `S` sample of the same batch and offers the components as the **Device tonic
 component** / **Device phasic component** signals.
 
-BLE line length: a worst-case D line is approximately 64 + 13·N characters.
-The existing Arduino forwarder limits each line to 2048 bytes, so a 256-sample
-D can be dropped in either normal or debug mode. Debug does not combine lines.
-F is short, even at N=256. Forwarder/parser owners must handle this separately;
+BLE line length: a worst-case D line is approximately 64 + 13·N characters
+(about 4 kB at N=300), and the longest S line (N=2048) about 12.4 kB. The
+Arduino forwarder (FW 1.2) and its `protocol.py` accept lines up to 13312 bytes;
 the direct UART serialization is streamed and has no fixed line buffer.
 
 ### F — Batch features (gui/iot, processing level 2)
 
-Use the authoritative `F,@2` header/status/count contract above. Exactly one
+Use the authoritative `F,@3` header/status/count contract above. Exactly one
 result per handled batch, valid or invalid, follows D in debug mode; normal
 mode emits F alone after metadata. Both modes use capture end, never receipt
-time. Only status 0 has the following three payload values:
+time. Only status 0 has the following three payload values, raw sums so the
+device needs no division:
 
 | Position | Entry | Meaning / units |
 |---|---|---|
-| 1 | `peak_rate_millihz` | Detected phasic peaks per batch, scaled to the batch duration: millihertz. |
-| 2 | `peak_amplitude_ns` | Mean phasic-component height at the detected peaks, in nS (the same definition as `phasic_peak_amplitude_S` in `sw/classification/features/gui_eda_to_features.py`). Signed: it can be negative when the phasic signal sits below zero. |
-| 3 | `slope_cns` | Average tonic slope: mean of the sample-to-sample tonic differences divided by the sampling period, in 0.01 nS/s. Signed. |
+| 1 | `peak_count` | Phasic peaks confirmed in this batch. A peak counts when the phasic rises at least `peak_delta` nS above the preceding valley and then falls at least `peak_delta` below the peak; it is counted in the batch where that fall happens. |
+| 2 | `amplitude_sum` | Sum of those peaks' valley-to-peak rises, nS. |
+| 3 | `tonic_delta` | Tonic at the end of this batch minus tonic at the end of the previous one (or at this batch's first sample after a restart), nS. Signed. |
+
+The GUI derives peak rate = peak_count · fs_hz / sample_count (Hz), mean peak
+amplitude = amplitude_sum / peak_count (0 without peaks, nS) and tonic slope =
+tonic_delta · fs_hz / sample_count (nS/s).
 
 ### X — Processing settings identifier (gui/iot, processing level ≥ 1)
 
 One-shot packet sent at startup and before the first data packet computed with
 new processing settings after a live (JTAG) parameter change, so the GUI can
 attribute the following values to the right settings. Unrelated to the demo's
-dLC buffer-loss `X` packet. The values mirror the applied configuration:
-λ smoothing weight always; from level 2 on also the `th1` statistical
-threshold (0.01 σ) and the `th2` prominence threshold (nS):
+dLC buffer-loss `X` packet. The values mirror the applied configuration: the
+rising and falling tonic window shifts (window 2^shift samples) always; from
+level 2 on also the peak threshold (nS):
 
 ```text
-X,@1,1,<lambda>             (level 1: decomposition weight only)
-X,@1,2,<lambda>,<th1>,<th2> (level 2)
+X,@2,1,<shift_up>,<shift_down>               (level 1)
+X,@2,2,<shift_up>,<shift_down>,<peak_delta>  (level 2)
 ```
 
 ## 4. How a dLC event byte is formed
@@ -467,5 +474,5 @@ the legacy four-number line `sample_number,P_Hz,N_Hz,current_nA`. These are
 compatibility formats; the tables above specify what current firmware emits.
 
 - Firmware packet generation: [`acquisition_demo.h`](../applications/gui/demo/acquisition_demo.h) and [`dlc_demo.h`](../applications/gui/demo/dlc_demo.h); the `C`/`S` batch packets come from [`transmit.c`](../applications/gui/iot/transmit.c).
-- GUI packet parsing: [`sdk/heepidermis/panel.py`](sdk/heepidermis/panel.py), `_handle_acquisition_line` and `_handle_dlc_line`. The Arduino source decrypts and parses the same `C`/`S` packets in [`sdk/arduino/panel.py`](sdk/arduino/panel.py).
+- GUI packet parsing: [`sdk/heepidermis/panel.py`](sdk/heepidermis/panel.py), `_handle_acquisition_line` and `_handle_dlc_line`. The Arduino source decrypts the lines in [`sdk/arduino/panel.py`](sdk/arduino/panel.py) and decodes them with the same handlers (`PacketHistory`).
 - Event-byte decoding: [`sdk/heepidermis/acquisition.py`](sdk/heepidermis/acquisition.py), `DLCDecoder`.

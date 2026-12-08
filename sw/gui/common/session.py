@@ -20,6 +20,10 @@ PREFIX = ("workspace_kind", "workspace_device", "workspace_signal", "workspace_r
 # Columns written for workspace_kind == "annotation" rows. Older GUI versions
 # simply ignore them; newer versions tolerate files where they are missing.
 ANNOTATION_COLUMNS = ("annotation_color", "annotation_description", "annotation_end_s", "annotation_category")
+# Computed on the device and absent from the native sample columns, so they are
+# restored from their exported signal rows.
+DEVICE_SIGNALS = ("device_tonic_ns", "device_phasic_ns",
+                  "peak_rate_hz", "peak_amplitude_ns", "tonic_slope_ns_s")
 
 
 def metadata_path(path):
@@ -155,6 +159,7 @@ def read_session(path, validators, aliases=None, preparers=None):
             # missing columns; unreadable rows are skipped and counted so the
             # rest of the workspace still loads.
             annotations, saved_signals, skipped_rows = [], {}, 0
+            device_signals = {}
             for values in reader:
                 if not values:
                     continue
@@ -171,6 +176,20 @@ def read_session(path, validators, aliases=None, preparers=None):
                     # for every sample of every exported trace.
                     writers[device].writerow([values[index] for index in native_columns[device]])
                     counts[device] += 1
+                    continue
+                if (kind == "signal" and not values[positions["workspace_row"]]
+                        and values[positions["workspace_signal"]] in DEVICE_SIGNALS):
+                    row = dict(zip(columns, values))
+                    entry = device_signals.setdefault(device, {}).setdefault(
+                        row["workspace_signal"], {"times": [], "values": [], "segments": []})
+                    try:
+                        sample = (float(row["time_s"]), float(row["workspace_value"]),
+                                  int(row["workspace_segment"] or 0))
+                    except (TypeError, ValueError):
+                        skipped_rows += 1
+                        continue
+                    for name, value in zip(("times", "values", "segments"), sample):
+                        entry[name].append(value)
                     continue
                 if kind == "signal" and (device != "classification" or values[positions["workspace_row"]]):
                     continue
@@ -222,6 +241,7 @@ def read_session(path, validators, aliases=None, preparers=None):
                                 if prepare else data)
         return directory, configuration, files, {"annotations": annotations,
                                                   "classification": saved_signals,
+                                                  "device_signals": device_signals,
                                                   "prepared": prepared,
                                                  "skipped_rows": skipped_rows}
     except BaseException:

@@ -29,7 +29,8 @@
 
 #define GPIO_TRANSMIT 0
 
-// JTAG progress: 1 waiting, 2 conversion, 3 decomposition, 4 features,
+// JTAG progress: 1 waiting, 2 conversion, 3 decomposition (+ peak detection),
+// 4 features,
 // 5 transmission, 6 settings. Timer deltas include ISR time, exclude WFI.
 volatile uint32_t iot_progress;
 volatile uint32_t iot_processing_cycles, iot_transmit_cycles;
@@ -108,12 +109,15 @@ int main(void) {
         uint32_t started = timer_get_cycles();
         uint16_t *batch = iot_convert(raw, p_hz);
 #if IOT_PROCESSING_LEVEL >= 1
-        iot_progress = 3;
-        iot_decompose(batch, iot_batch_status == IOT_STATUS_VALID ? iot_batch_samples : 0);
+        // Invalid batches are not processed (0 samples): the tonic and the
+        // peak detector restart with the next valid batch.
+        uint32_t valid_samples = iot_batch_status == IOT_STATUS_VALID ? iot_batch_samples : 0;
+        iot_progress = 3; // the peak detector runs inside the decomposition loop
+        iot_decompose(batch, valid_samples);
 #endif
 #if IOT_PROCESSING_LEVEL >= 2
         iot_progress = 4;
-        iot_extract_features(batch, iot_batch_samples);
+        iot_extract_features(valid_samples);
         if (iot_batch_status != IOT_STATUS_VALID) iot_features.status = iot_batch_status;
 #endif
         iot_processing_cycles = timer_get_cycles() - started;

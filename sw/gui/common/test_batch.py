@@ -79,37 +79,47 @@ class FeatureBatchTests(unittest.TestCase):
     def test_valid_feature_batch_parses(self):
         from .batch import parse_feature_batch
 
-        feature = parse_feature_batch("F,@2,42,5000,10,8,10,0,3,625,405,-25")
+        feature = parse_feature_batch("F,@3,42,5000,10,8,10,0,3,2,300,-25")
         self.assertEqual(feature.batch_id, 42)
         self.assertEqual(feature.end_ms, 5000)
         self.assertEqual(feature.rate, 10.0)
         self.assertEqual(feature.current_code, 8)
         self.assertEqual(feature.sample_count, 10)
         self.assertEqual(feature.status, 0)
-        self.assertEqual(feature.values, [625, 405, -25])
+        self.assertEqual(feature.values, [2, 300, -25])
+        # Derived values: 2 peaks in 1 s, 150 nS mean rise, -25 nS over 1 s.
+        self.assertEqual(feature.peak_rate_hz, 2.0)
+        self.assertEqual(feature.peak_amplitude_ns, 150.0)
+        self.assertEqual(feature.tonic_slope_ns_s, -25.0)
+        no_peaks = parse_feature_batch("F,@3,42,5000,10,8,10,0,3,0,0,0")
+        self.assertEqual(no_peaks.peak_amplitude_ns, 0.0)
 
     def test_invalid_feature_batches_carry_zero_values(self):
         from .batch import parse_feature_batch
 
-        feature = parse_feature_batch("F,@2,43,5100,10,8,10,1,0")
+        feature = parse_feature_batch("F,@3,43,5100,10,8,10,1,0")
         self.assertEqual(feature.status, 1)
         self.assertEqual(feature.values, [])
-        for bad in ("F,@2,43,5100,10,8,10,1,0,5,4,3",      # values with status 1
-                    "F,@2,43,5100,10,8,10,0,2,625,405",    # valid with 2 values
-                    "F,@2,43,5100,10,8,10,0,4,625,405,0,9",  # 4 values
-                    "F,@2,43,5100,10,8,10,0,0",            # status 0, no values
-                    "F,625,405,-25",                        # legacy: no @2
-                    "F,@2,-1,5100,10,8,10,0,0",             # negative batch id
-                    "F,@2,43,5100,0,8,10,0,0",              # fs_hz <= 0
-                    "F,@2,43,5100,10,300,10,0,0",           # current code > 255
-                    "F,@2,43,-5,10,8,10,0,0",               # negative end_ms
-                    "F,@2,43,5100,10,8,10,0,3,-5,405,-25",  # signed rate
-                    "F,@2,43,5100,10,8,10,0,3,625,-40500000000,-25"):
+        for bad in ("F,@3,43,5100,10,8,10,1,0,5,4,3",      # values with status 1
+                    "F,@3,43,5100,10,8,10,0,2,1,405",      # valid with 2 values
+                    "F,@3,43,5100,10,8,10,0,4,1,405,0,9",  # 4 values
+                    "F,@3,43,5100,10,8,10,0,0",            # status 0, no values
+                    "F,625,405,-25",                        # legacy: no version
+                    "F,@2,43,5100,10,8,10,0,3,625,405,-25",  # previous format
+                    "F,@3,-1,5100,10,8,10,0,0",             # negative batch id
+                    "F,@3,43,5100,0,8,10,0,0",              # fs_hz <= 0
+                    "F,@3,43,5100,10,300,10,0,0",           # current code > 255
+                    "F,@3,43,-5,10,8,10,0,0",               # negative end_ms
+                    "F,@3,43,5100,10,8,0,0,3,0,0,0",        # valid but 0 samples
+                    "F,@3,43,5100,10,8,10,0,3,-1,405,-25",  # negative count
+                    "F,@3,43,5100,10,8,10,0,3,11,405,-25",  # more peaks than samples
+                    "F,@3,43,5100,10,8,10,0,3,1,-405,-25",  # negative amplitude sum
+                    "F,@3,43,5100,10,8,10,0,3,1,405,-40500000000"):
             with self.assertRaises(ValueError):
                 parse_feature_batch(bad)
         # An unknown status with zero values is structurally readable but is
         # never a valid feature result; the receiver logs and drops it.
-        unknown = parse_feature_batch("F,@2,43,5100,10,8,10,7,0")
+        unknown = parse_feature_batch("F,@3,43,5100,10,8,10,7,0")
         self.assertEqual(unknown.status, 7)
         self.assertEqual(unknown.values, [])
 

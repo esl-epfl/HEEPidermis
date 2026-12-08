@@ -57,25 +57,31 @@ The Arduino Nano 33 BLE in `sw/arduino/forwarder` receives HEEPidermis UART
 packets, encrypts every line with ChaCha20-Poly1305 and forwards it over BLE.
 The Arduino source connects to the board (advertised as `EncryptedUART`),
 reassembles and decrypts the frames with the forwarder's shared
-`protocol.py`, and exposes the decrypted `C`/`S`/`D` batch packets exactly like
-the heepidermis source: a conductance signal plus the optional
-**Batch marker** overlay. When the firmware runs at processing level 1 or 2,
-forwarded `D,@1,...` packets add the device's own **Device tonic component**
-and **Device phasic component** signals (nS). Decomposition packets use their
-own capture clock, so the `D` packet of a debug `S, D` pair (same batch ID) is
-plotted rather than discarded as a duplicate; a skipped/invalid `D` packet
-still advances that clock but plots no components. The panel needs `bleak`
+`protocol.py`, and decodes each line with the same code as the heepidermis
+UART source. It is listed as a separate device but offers the same signals,
+including device tonic/phasic components, features and the **Batch marker**
+overlay, and saves the same native columns. It has no processing controls:
+motion screening, voltage offset and moving average stay at their defaults.
+The P/N movement screen applies only to raw and dLC acquisitions, not to
+`gui/iot` batches (either source), whose N voltage is derived from P.
+Pause keeps the data and Start continues it; Stop keeps it until the next
+Start. Saved workspaces reload the Arduino recording, including the device
+tonic/phasic and feature signals (batch markers are not saved).
+The panel needs `bleak`
 and `cryptography` (in `sw/gui/requirements.txt`). **Program Arduino** runs
 the forwarder's `setup.sh` (first time only) and `flash.sh <serial port>`;
 disconnect the source first, because flashing uses the USB bootloader port.
 
-The bottom Arduino tab shows encrypted frames and decrypted packets in separate
-terminals. With the timed `S,@1,...` format (rebuild/reload `gui/iot`), each
+The bottom Arduino tab has three terminals: encrypted frames, decrypted packets
+exactly as received (long lines are truncated), and notes (packet
+interpretation, warnings, connection status and programming output). With the timed `S,@1,...` format (rebuild/reload `gui/iot`), each
 Arduino batch uses its transmitted capture time and batch ID, independently of
 the HEEPidermis source. Lost batches leave gaps rather than shifting subsequent
-samples earlier; the line breaks across those gaps. Sampling rate and sample
-count are inside each `S` packet, so loss of its `C` packet is harmless. Legacy
-firmware still works, using arrival-time estimates. Absolute alignment of the
+samples earlier; the conductance, device tonic/phasic and feature lines break
+across those gaps, including those left by empty (invalid or skipped) batches
+(both sources). Sampling rate and sample count are inside each `S` packet, so
+loss of its `C` packet is harmless. Legacy untimed `S` packets still work, but
+batches are placed back to back, so their losses are not visible. Absolute alignment of the
 two transports retains the initial delivery-latency offset; batch IDs in the
 decrypted monitor identify matching captures. Missing encrypted fragments
 discard the affected UART line through its newline before parsing resumes.
@@ -497,14 +503,15 @@ and records one **Batch marker** event per batch; the signal table offers it
 as an optional heepidermis signal, overlaid like the Tests panel's event
 markers.
 
-With `IOT_PROCESSING_LEVEL >= 1` the firmware also decomposes every batch and
-ends it with an `F` feature packet — `F,<peak_rate_millihz>,<peak_amplitude_ns>,<slope_cns>`
-(peak rate in mHz, mean phasic height at the detected peaks in nS, average
-tonic slope in 0.01 nS/s; amplitude and slope signed). The signal table offers
-**Phasic peak rate** (Hz), **Phasic peak amplitude** (nS) and **Tonic slope**
-(nS/s), one point per batch, stamped at the batch end. After a live
-feature-parameter change the one-shot identifier `X,<lambda>,<th1>,<th2>`
-precedes the next `F` packet and is logged in the console. With
+With `IOT_PROCESSING_LEVEL >= 1` the firmware also decomposes every batch
+(`D` packets: device tonic/phasic), and at level 2 ends it with an `F,@3`
+feature packet carrying the batch's peak count, the sum of the peaks'
+valley-to-peak rises (nS) and the tonic change (nS). The GUI divides these
+into **Phasic peak rate** (Hz), **Phasic peak amplitude** (mean rise, nS) and
+**Tonic slope** (nS/s), offered in the signal table, one point per batch,
+stamped at the batch end. At startup and after a live processing-parameter
+change the one-shot identifier `X,@2,<level>,<shift_up>,<shift_down>[,<peak_delta>]`
+precedes the next payload packet and is logged in the console. With
 `IOT_FEATURES_DEBUG 0` the device sends only `F` (and `X`) packets: the raw
 conductance, `C`/`S` packets and batch markers disappear, and the feature
 stamps fall back to the arrival clock.
@@ -524,9 +531,8 @@ when that application is selected:
 
 The IoT `batch_buffer` group accepts 1–2048 samples per DMA half (raw 32-bit
 counts compacted on-chip to 16-bit conductance) with acquisition-only
-firmware; when the firmware is built with features the buffer shares SRAM1
-with the processing arrays and the range drops to 1–256 (the decomposition
-capacity).
+firmware; when the firmware is built with processing the range drops to
+1–300 (`IOT_PROCESSING_MAX_SAMPLES`; the batch is also the feature window).
 Build saves the startup size and current; **Apply batch size** writes a live
 request over JTAG, and moving the current slider while recording writes the
 `iot_requested_current_na` request the same way. Firmware finishes the current
@@ -537,18 +543,21 @@ The IoT **PROCESSING** section (iot only) selects the processing **Mode**;
 each mode runs every stage before it and sends its own packet:
 **Acquisition** (`IOT_PROCESSING_LEVEL 0`, `S` packets, the whole SRAM1 bank
 holds samples), **Decomposition** (level 1, `D` packets with the device's
-tonic/phasic components, batches up to 256 samples) and **Feature extraction**
-(level 2, `F` packets with peak rate, peak amplitude and tonic slope).
+tonic/phasic components, batches up to 300 samples) and **Feature extraction**
+(level 2, `F` packets with peak count, summed peak amplitude and tonic change).
 **Distance** and **Inference** are listed but not implemented in the firmware
 yet; Build refuses them. The **Debug** checkbox also sends the previous
 stage's packet (`S` before `D`, `D` before `F`). Only the parameters of the
-selected stages are shown: the smoothing λ from Decomposition on (default
-200, capped at 1000), the phasic peak detector thresholds (th1 in hundredths
-of a standard deviation, th2 prominence in nS) from Feature extraction on.
-Build writes them into `iot_config.h` as the startup values; **Apply
-processing settings** writes the
-`iot_requested_lambda` / `iot_requested_peak_th1` / `iot_requested_peak_th2`
-requests over JTAG, which the firmware commits at the next DMA boundary and
+selected stages are shown: from Decomposition on the **Tonic window rising**
+and **Tonic window falling** (the tonic is an exponential moving mean with a
+window of 2^n samples, n = 0–15, default 7 = 12.8 s at 10 Hz; equal values give
+a plain moving mean, a larger rising window makes the tonic follow the
+baseline), and from Feature extraction on the **Peak threshold Δ** (nS: a peak
+counts when the phasic rises Δ above the preceding valley and falls Δ below
+the peak). Build writes them into `iot_config.h` as the startup values;
+**Apply processing settings** writes the `iot_requested_ses_shift_up` /
+`iot_requested_ses_shift_down` / `iot_requested_peak_delta_ns` requests over
+JTAG, which the firmware commits at the next DMA boundary and
 announces with the `X` packet. See `sw/applications/gui/iot/README.md` for
 the algorithm, packet details and the SRAM0/SRAM1 memory split.
 
@@ -611,7 +620,15 @@ current after GDB starts the target. Build writes the selected startup frequency
 and current to the source, runs `make jtag_build`, and
 shows the `Cont` and `IntL` bank use lines from X-HEEP's memory report directly
 below the Build button. Build output is available in the terminal panel at the
-bottom. The legacy `test_VCO_counter` application remains
+bottom. With **Plot memory** ticked, Build also draws one stacked bar per RAM
+bank (SRAM0, SRAM1) under the button, split by owner: each application source
+file, drivers (incl. SDKs), runtime, precompiled libs, linker padding, heap,
+stack and free space (white). It also works when the link fails: whatever does
+not fit is hatched with a dashed red outline past the bank end. Sizes come from
+the linker map; since LTO merges most sources into one object, every source is
+also compiled on its own into a temporary folder (about a second) to tell which
+file each function and array belongs to (`sdk/heepidermis/memory_map.py`, also
+runnable as `python -m gui.sdk.heepidermis.memory_map` from `sw/`). The legacy `test_VCO_counter` application remains
 selectable; its sampling frequency is also applied at Build. Very high rates
 can exceed the UART's capacity to print every sample.
 

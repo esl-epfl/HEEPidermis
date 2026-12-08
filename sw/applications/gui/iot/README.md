@@ -9,16 +9,14 @@ report buffer is full. Defines provide startup settings; batch size can also cha
 |---|---|---|
 | `SYS_FCLK_HZ` | MCU clock in Hz (also sets the UART baud, `SYS_FCLK_HZ/20`). | 10000000 |
 | `IOT_FS_HZ` | Sampling frequency, integer Hz (VCO refresh rate). A rate change takes effect immediately: startup clears the VCO refresh counter before programming the new period (see "Sampling-rate changes"). | 10 |
-| `IOT_REPORT_SAMPLES` | Startup samples per DMA half; GUI Build saves the selection; Apply batch size updates it live. Range 1–2048 with acquisition-only firmware, 1–256 (the decomposition capacity) from processing level 1 on. One-sample reports use a two-word hardware window (see "DMA window behavior"). | 10 |
+| `IOT_REPORT_SAMPLES` | Startup samples per DMA half (= the feature window); GUI Build saves the selection; Apply batch size updates it live. Range 1–2048 with acquisition-only firmware, 1–`IOT_PROCESSING_MAX_SAMPLES` (300) from processing level 1 on. One-sample reports use a two-word hardware window (see "DMA window behavior"). | 10 |
 | `INJECTED_CURRENT_NA` | Startup injected current in nA (multiple of 40, up to 10200); the current slider updates it live. | 280 |
 | `IOT_PROCESSING_LEVEL` | `0` acquisition only, `1` + decomposition (D packets), `2` + features (F packets). The stages are compile-time: disabled ones compile to nothing. `3` (distance to inference boundary) and `4` (inference) are reserved and rejected by a `#error`. | 0 |
 | `IOT_FEATURES_DEBUG` | Transmit mode at level ≥ 1: `0` emits only the selected payload (S at level 0, D at level 1, F at level 2); `1` emits the immediate predecessor first, then the selected payload (S / S,D / D,F) from the same acquisition batch. Metadata (C, and the one-shot X settings announcement) is emitted in both modes. | 1 |
-| `IOT_LAMBDA` | Decomposition smoothing weight λ of the tonic solve `(I + λ²·D2ᵀD2)·tonic = g` (capped at 1000, 0 = tonic passthrough). GUI-updatable live. | 200 |
-| `IOT_DECOMP_MAX_SAMPLES` | Largest batch the factorization is built for; larger (or < 4-sample) batches skip decomposition and features. | 256 |
-| `IOT_PEAK_TH1` | Phasic peak statistical threshold in hundredths of a standard deviation (200 = 2σ above the ±5-sample window mean). GUI-updatable live. | 200 |
-| `IOT_PEAK_TH2` | Phasic peak prominence threshold in nS above the nearest raw minimum within 10 samples. GUI-updatable live. | 10 |
-| `IOT_PEAK_W1` | Statistical-filter half-window in samples (compile time only). | 5 |
-| `IOT_PEAK_AMP` | Prominence search distance in samples (compile time only). | 10 |
+| `IOT_SES_SHIFT_UP` | Tonic window while the signal is above the tonic: 2^n samples (2^n / fs seconds; 7 = 12.8 s at 10 Hz), 0–15, 0 = tonic is the signal. GUI-updatable live. | 7 |
+| `IOT_SES_SHIFT_DOWN` | Tonic window while the signal is below the tonic, same units. Equal to `IOT_SES_SHIFT_UP` = plain moving mean; a smaller value makes the tonic follow the baseline. GUI-updatable live. | 7 |
+| `IOT_PEAK_DELTA_NS` | Phasic peak threshold Δ in nS (≥ 1): a peak counts when the phasic rises Δ above the preceding valley and then falls Δ below the peak. GUI-updatable live. | 7 |
+| `IOT_PROCESSING_MAX_SAMPLES` | Largest batch (DMA half, feature window) from level 1 on. | 300 |
 
 A build fails on purpose if the DMA double buffer does not fit in the 16 KiB
 SRAM1 bank. Raw samples are 32-bit words, so the maximum per half is
@@ -29,23 +27,19 @@ maximum capacity so resizing does not require rebuilding.
 
 The 32 KiB RAM is two 16 KiB banks, and the GSR linker config keeps them
 separate: SRAM0 holds the firmware code, constants and the small runtime
-state; SRAM1 (the `.gsr_dlc_buffer` section, NOLOAD) holds all large static
-data — the DMA double buffer and, at level ≥ 1, every decomposition and
-feature array. SRAM0 is far too small for the processing data (the
-factorization and scratch arrays alone are ~14 KB at 256 samples), so they
-would overflow it and the link would fail; hence the `IOT_SRAM1` attribute on
-every processing array.
+state; SRAM1 (the `.gsr_dlc_buffer` section, NOLOAD) holds the large static
+data — the DMA double buffer and, when a D packet is sent (level 1, or
+level 2 in debug mode), the per-sample uint16 tonic (`IOT_SRAM1` attribute).
 
-At level 0 the buffer keeps the whole bank (2048 samples per half). At
-level ≥ 1 the processing data shares the bank with the buffer, so the buffer
-shrinks to `IOT_BUFFER_SAMPLES = IOT_DECOMP_MAX_SAMPLES`: a batch larger than
-the factorization capacity would skip processing anyway. The budget is 63
-bytes per sample (DMA 8, stable converted-input snapshot 2, factorization 24,
-substitution scratch 16, tonic + phasic 6, detector scratch 7 — the last only
-from level 2), so 256 samples need 16,128 of the 16,384 bytes; a compile-time
-`#error` fires if `IOT_DECOMP_MAX_SAMPLES` is raised beyond what fits, and
-another caps `IOT_REPORT_SAMPLES` at the decomposition capacity. Requests
-above the capacity are clamped at run time.
+At level 0 the buffer keeps the whole bank (2048 samples per half). From
+level 1 on the batch is capped at `IOT_PROCESSING_MAX_SAMPLES` = 300 samples,
+so SRAM1 holds 2 × 300 × 4 B = 2,400 B of DMA buffer plus 600 B of tonic.
+Decomposition and features stream through each batch with a few words of
+state, so nothing else scales with the batch size. `IOT_REPORT_SAMPLES` is
+capped by a compile-time `#error`; larger run-time requests are clamped.
+Measured with the real link (level 2 + debug): SRAM0 14,512 / 16,380 B
+(1,868 B free), SRAM1 3,000 / 16,384 B. The GUI's **Plot memory** option shows
+the same breakdown after every Build.
 
 Why 32-bit raw samples: the differential decoder register accumulates
 `62 × |Δf| / fs` phase counts per refresh period (`vco_decoder.sv` computes
@@ -57,13 +51,14 @@ everything downstream — decomposition, features, UART — operates on the pack
 16-bit values only.
 
 After each transmission the CPU checks the JTAG-writable `iot_requested_samples`,
-`iot_requested_current_na`, `iot_requested_lambda`, `iot_requested_peak_th1` and
-`iot_requested_peak_th2`. On a change it calls `dma_stop_circular(0)`,
+`iot_requested_current_na`, `iot_requested_ses_shift_up`,
+`iot_requested_ses_shift_down` and `iot_requested_peak_delta_ns`. On a change
+it calls `dma_stop_circular(0)`,
 transmits remaining completed halves, reprograms the iDAC if the current
 changed (with a 10 ms settle wait), then reloads and restarts DMA with the new
-size. Feature parameters (λ, peak thresholds) are committed at the same DMA
-boundary, never mid-transaction, and the one-shot X packet announces the new
-values before the next F packet. Every batch is acquired and converted with
+size. Processing parameters (tonic windows, peak threshold) are committed at
+the same DMA boundary, never mid-transaction, and the one-shot X packet
+announces the new values before the next payload packet. Every batch is acquired and converted with
 one consistent current and
 size; metadata reports the active values. Two hardware details make the drain
 safe: the final window interrupt of a drained transaction coincides with the
@@ -81,9 +76,9 @@ silently leaving the DMA idle.
   a double-tap (two latched coarse reads straddling one refresh, so the
   reference integration equals a single sample's) and converts the completed
   half to conductance with the stored VCO LUT (`G_nS = I_nA × 10^6 / ΔµV`).
-  From level 1 on the converted half is copied to a stable SRAM1 snapshot
-  before the DMA can reuse the buffer, so decomposition, features and a
-  debug S/D pair all see the same input. The DMA window terminal count is
+  Conversion compacts the half in place; it stays untouched while the DMA
+  fills the other half (a whole batch duration, far longer than processing
+  and UART output), so no copy is made. The DMA window terminal count is
   zero-based but zero disables the interrupt, so firmware programs
   `win_du = samples - 1`; a one-sample report uses a two-word hardware half
   and keeps only its last sample (its cadence is therefore at most fs/2).
@@ -91,38 +86,36 @@ silently leaving the DMA idle.
   capture, and conversion range/zero-delta failures are flagged invalid;
   neither is reported as a valid numeric batch (see the packet status codes
   below).
-- **decompose** (`decompose.c`, level ≥ 1): fixed-point tonic/phasic
-  decomposition of the packed conductance, a port of the smoothness-prior
-  solvers of Blanca's tfg_blanca application. The tonic solves the
-  pentadiagonal system `(I + λ²·D2ᵀD2)·tonic = g` (cvxEDA-style second-
-  difference smoothness prior) in Q28 fixed point with 64-bit intermediates;
-  phasic = conductance − tonic. Before solving, the batch's affine baseline
-  (straight line through the first and last sample) is removed and added back
-  afterwards: it lies exactly in the nullspace of `D2ᵀD2`, so this preserves
-  the ramp/DC behaviour while keeping the large absolute conductance values
-  out of the fixed-point solver. The factorization (banded LU with the
-  inverted diagonal folded in, so the per-batch solve is division-free) is
-  cached and rebuilt only when λ or the batch size changes. λ = 0 passes the
-  signal through as tonic. Batches shorter than four samples or above the
-  factorization capacity are skipped and marked invalid.
-- **features** (`features.c`): the run-time settings symbols (requested λ and
-  peak thresholds, applied by `iot_update_settings` at DMA boundaries) exist
-  from level 1 on — the decomposition weight matters already at the
-  decomposition-only level, while the thresholds exist so a JTAG write never
-  fails but stay inert until the feature level. From level 2 on the file
-  also computes, per decomposed batch,
-  a) phasic peak detection (port of tfg_blanca's peak.c: derivative sign
-  changes → statistical filter at th1/100 σ of the ±`IOT_PEAK_W1` window →
-  binary prominence filter against the nearest raw minimum within
-  `IOT_PEAK_AMP` samples), reporting the peak rate (mHz) and the mean phasic
-  height at the detected peaks (nS, the same definition as
-  `phasic_peak_amplitude_S` in `sw/classification/features/gui_eda_to_features.py`);
-  b) the average tonic slope: mean of the sample-to-sample tonic
-  differences divided by the sampling period, sent in 0.01 nS/s.
-  Exactly one F result is emitted per completed batch. Batches the
-  decomposition skipped (fewer than four samples or above the capacity), or
-  whose acquisition was invalid or overwritten, produce an F with a nonzero
-  status and zero values instead of a plausible-looking zero-feature result.
+- **decompose** (`decompose.c`, level ≥ 1): the tonic is an exponential
+  moving mean of the conductance — simple exponential smoothing, the
+  algorithm of the SES_filter IP's `ses_stage.sv`, computed in C:
+  `tonic += (g − tonic) >> shift`, i.e. weight 2^−shift, a window of about
+  2^shift samples. `shift` is `IOT_SES_SHIFT_UP` while the signal is above
+  the tonic and `IOT_SES_SHIFT_DOWN` while it is below: equal values give the
+  plain moving mean; a slower rise than fall makes the tonic follow the
+  baseline instead of being pulled up by every skin-conductance response.
+  Phasic = conductance − tonic. The tonic is kept in Q16 fixed point (uint32,
+  no dead band up to shift 15, no 64-bit maths or division). The filter state
+  carries over between batches, so the tonic is continuous; it starts at the
+  first sample (no ramp from 0) and restarts the same way after an invalid
+  batch. The per-sample tonic is stored only when a D packet is sent.
+- **features** (`features.c`): the run-time settings symbols (requested tonic
+  windows and peak threshold, applied by `iot_update_settings` at DMA
+  boundaries) exist from level 1 on; the threshold exists so a JTAG write
+  never fails but stays inert until the feature level. From level 2 on every
+  phasic sample also feeds a valley/peak detector with hysteresis Δ
+  (`IOT_PEAK_DELTA_NS`): while looking for a valley it follows the minimum;
+  once the phasic rises Δ above it, it follows the maximum; once the phasic
+  falls Δ below that maximum the peak is confirmed and its valley-to-peak rise
+  is added up. Per batch the device reports, without any division:
+  a) the number of confirmed peaks, b) the sum of their rises (nS), and
+  c) the tonic change over the batch (tonic at its end minus tonic at the end
+  of the previous batch, nS). The receiver derives the peak rate, mean peak
+  amplitude and tonic slope. The detector state also carries over, so a peak
+  straddling a batch boundary is counted once, in the batch where its fall
+  confirms it. Exactly one F result is emitted per completed batch; batches
+  whose acquisition was invalid or overwritten produce an F with a nonzero
+  status and zero values (and restart the tonic and the detector).
 - **transmit** (`transmit.c`): GPIO 0 goes high before the first byte of every
   transmission and drops after the last one. Each batch sends
   `C,<mode>,<current_code>,<fs_hz>,<report_samples>,<diag...>` and then the
@@ -134,17 +127,20 @@ silently leaving the DMA idle.
     (level 0; `count` = acquisition samples).
   - `D,@1,...,<count>,<t0_nS>,<p0_nS>,...` (level 1; `count` = 2× the
     decomposed sample count, interleaved tonic (uint16 nS) and phasic
-    (signed nS)).
-  - `F,@2,<batch_id>,<end_ms>,<fs_hz>,<current_code>,<sample_count>,<status>,<value_count>[,<rate_mHz>,<amplitude_nS>,<slope_cns>]`
+    (signed nS, recomputed as conductance − tonic)).
+  - `F,@3,<batch_id>,<end_ms>,<fs_hz>,<current_code>,<sample_count>,<status>,<value_count>[,<peak_count>,<amplitude_sum_nS>,<tonic_delta_nS>]`
     (level 2). `sample_count` is the acquisition length, not the number of
-    feature values. Status 0 carries the three signed feature values;
-    status 1–4 carry `value_count = 0` and no values (1 too short, 2 over
-    capacity, 3 invalid processing/input, 4 capture overwritten). A valid
-    no-peak batch has rate and amplitude zero but can have a nonzero slope.
+    feature values. Status 0 carries the three values (the tonic delta is
+    signed); status 3 (invalid processing/input) and 4 (capture overwritten)
+    carry `value_count = 0` and no values. Codes 1 (too short) and 2 (over
+    capacity) are no longer produced. Receivers derive rate = peak_count ×
+    fs / sample_count, mean amplitude = amplitude_sum / peak_count (0 without
+    peaks) and slope = tonic_delta × fs / sample_count.
 
-  The one-shot settings identifier is `X,@1,<level>,<lambda>` at level 1 or
-  `X,@1,<level>,<lambda>,<th1>,<th2>` at level 2; it is sent at startup and
-  after an applied change, before the next payload, in both transmit modes.
+  The one-shot settings identifier is `X,@2,<level>,<shift_up>,<shift_down>`
+  at level 1 or `X,@2,<level>,<shift_up>,<shift_down>,<peak_delta_nS>` at
+  level 2; it is sent at startup and after an applied change, before the next
+  payload, in both transmit modes.
   `IOT_FEATURES_DEBUG 0` suppresses the predecessor payload (S at level 1,
   D at level 2) while keeping C and X; `1` emits the predecessor and the
   selected payload from the same batch (S,D or D,F). The `C` packet also
@@ -154,7 +150,7 @@ silently leaving the DMA idle.
   no runtime sanity checks.
 - **trade-offs** (`tradeoffs.py`, host side): estimates RAM budget and
   per-batch compute time for the three chain configurations (acquisition
-  only, + banded decomposition, + the three features) against CPU clock
+  only, + decomposition, + the features) against CPU clock
   and sampling frequency, and writes
   memory/compute plots to a directory given as the first argument
   (default `/tmp/opencode/iot_tradeoffs`). Run with the project
@@ -195,9 +191,9 @@ in SRAM1) is generated for every `gui/*` project. The desktop GUI can build
 this application and parse its packets as batch conductance plus optional
 batch markers, the D decomposition packets (level 1: device tonic/phasic
 offered as workspace signals) and the F feature packets (level 2+: peak rate
-(mHz), peak amplitude (nS) and tonic slope (0.01 nS/s) plots are offered in
-the workspace signal table). Receivers must accept the versioned
-`F,@2`/`X,@1` forms; an unversioned F is legacy data with no capture identity.
+(Hz), mean peak amplitude (nS) and tonic slope (nS/s), derived from the F
+sums, are offered in the workspace signal table). Receivers accept the
+versioned `F,@3`/`X,@2` forms only.
 
 ## Sampling-rate changes and DMA window behavior
 
@@ -220,7 +216,8 @@ hardware half and keeps only the last word, so its report cadence is at most
 fs/2 and the timestamp gaps are intentional.
 
 Measured on the current board with the synthetic input at `fs = 10 Hz`
-(10 MHz core clock):
+(10 MHz core clock), **with the previous decomposition** (banded
+`(I + λ²·D2ᵀD2)` solve and statistical peak filters, since replaced):
 
 | Level | Batch | Processing | Transmission (normal mode) |
 |---|---|---|---|
@@ -228,10 +225,11 @@ Measured on the current board with the synthetic input at `fs = 10 Hz`
 | 1 + decomposition | 256 samples | 3.48 M cycles (348 ms) | 1.02 M cycles (102 ms) |
 | 2 + features | 256 samples | 3.79 M cycles (379 ms) | 0.04 M cycles (4.4 ms) |
 
-The processing time is roughly linear in the batch size because the banded
-solve is O(N); at 256 samples it stays well below the 25.6 s acquisition
-period at 10 Hz. Transmission dominates only in debug mode, where the D packet
-carries two values per sample.
+The exponential smoothing and the peak detector only add a few shifts,
+additions and comparisons per sample to the acquisition cost; they have not
+been re-measured on the board yet (`iot_processing_cycles` /
+`iot_transmit_cycles` hold the values over JTAG). Transmission dominates only
+in debug mode, where the D packet carries two values per sample.
 
 ## GUI controls (`gui.json`)
 
@@ -244,11 +242,11 @@ selector (hardware P−N only) and no P/N voltage stream for movement
 screening. The PROCESSING section (iot only) selects the processing mode —
 'Acquisition' (`IOT_PROCESSING_LEVEL 0`: C and S packets, batches up to 2048
 samples), 'Decomposition' (level 1: D packets with the device's own
-tonic/phasic components, batches up to 256 samples) or 'Feature extraction'
+tonic/phasic components, batches up to 300 samples) or 'Feature extraction'
 (level 2: F packets). 'Distance' and 'Inference' are listed but not
 implemented yet; Build refuses them. A Debug checkbox also sends the previous
-stage's packet. Only the parameters of the selected stages are shown (λ from
-Decomposition on, peak thresholds from Feature extraction on);
-Build writes them into `iot_config.h` and Apply writes the λ/thresholds to
-the running firmware between DMA transactions. See `sw/gui/README.md` for
-the full group list.
+stage's packet. Only the parameters of the selected stages are shown (the
+rising and falling tonic windows from Decomposition on, the peak threshold Δ
+from Feature extraction on); Build writes them into `iot_config.h` and Apply
+writes them to the running firmware between DMA transactions. See
+`sw/gui/README.md` for the full group list.

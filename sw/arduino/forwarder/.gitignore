@@ -1,0 +1,10 @@
+.venv/
+.tools/
+.arduino/
+.build/
+__pycache__/
+*.pyc
+shared_key.hex
+shared_key.hex.tmp
+firmware/ble_forwarder/secrets.h
+firmware/ble_forwarder/secrets.h.tmp

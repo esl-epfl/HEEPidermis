@@ -12,10 +12,10 @@ acquisition deadline. This script draws that trade-off for the three chain
 configurations we care about:
 
     1. acquisition only
-    2. acquisition + tonic/phasic decomposition (banded solve, refactorized
-       whenever the batch size or lambda changes)
-    3. acquisition + decomposition + the three features (phasic peak
-       detection, peak rate + average amplitude, tonic slope)
+    2. acquisition + tonic/phasic decomposition (exponential moving mean,
+       streamed sample by sample)
+    3. acquisition + decomposition + the features (valley/peak tracker with
+       peak count and summed amplitude, tonic change)
 
 All cost numbers are engineering estimates of the fixed-point ports (see the
 constants below); they are deliberately kept in one place so measured
@@ -58,7 +58,7 @@ STACK_MARGIN = 2 * 1024        # stack + heap margin reserved by the linker
 RAW_BYTES_PER_SAMPLE = 4       # DMA stores 32-bit VCO counter words
 CPU_HZ = (10e6,)               # CPU clocks compared by the plots (10 MHz only)
 FS_HZ = 10                     # fixed sampling frequency (Hz)
-DECOMP_MAX = 256               # IOT_DECOMP_MAX_SAMPLES: factorization sized here
+PROCESSING_MAX = 300           # IOT_PROCESSING_MAX_SAMPLES: batch cap with processing
 UART_BITS_PER_CHAR = 10        # 8N1 framing on the wire
 UART_OVERSAMPLE = 20           # baud = SYS_FCLK_HZ / 20 (iot_config.h)
 VCO_MIN_PERIOD_CYCLES = 100    # sampling period >= 100 MCU cycles (iot_config.h)
@@ -75,42 +75,39 @@ STAGES = {
                                                        # reference, LUT division
                             data=lambda n: 0),   # the DMA buffer is sized in
                                                  # max_batch(), not here
-    "decomposition (banded)": dict(          # option 0: refactorize on change
-        fixed=900,                          # per-batch call + b rebuild checks
-        per_sample=70,                      # forward/back substitution (mul+shift)
-        factorize_per_sample=420,           # one-off: banded LU with 64-bit div
-        # factorization: l1/l2/u1/u2 i32 (16n) + inverted diagonal i64 (8n);
-        # tonic u16 (2n) + phasic i32 (4n); two i64 solve vectors (16n).
-        data=lambda n: 16 * n + 8 * n + 2 * n + 4 * n + 16 * n),
-    "peaks (detection)": dict(               # derivative, sign, candidates,
-        fixed=100, per_sample=60,            # statistical + prominence filters
-        data=lambda n: 4 * n + 1 * n + 2 * n),  # fd i32, sign i8, cand u16
-    "peaks (rate+amplitude)": dict(          # accumulators over detected peaks
-        fixed=50, per_sample=6,
-        data=lambda n: 0),                   # the candidate array doubles as
-                                             # the filtered maxima list
-    "tonic slope": dict(                     # mean of sample-to-sample deltas
-        fixed=30, per_sample=8,
-        data=lambda n: 0),                   # accumulated in registers
+    "decomposition (SES)": dict(             # tonic += (g - tonic) >> shift
+        fixed=40,                            # per-batch call, restart check
+        per_sample=14,                       # compare, shift, add, round, store
+        data=lambda n: 2 * n),               # uint16 tonic (only for D packets)
+    "peaks (valley/peak tracker)": dict(     # hysteresis state machine
+        fixed=20, per_sample=10,
+        data=lambda n: 0),                   # a few words of state
+    "peaks (count+amplitude sum)": dict(     # updated on each confirmed peak
+        fixed=10, per_sample=1,
+        data=lambda n: 0),
+    "tonic change": dict(                    # end of batch minus previous end
+        fixed=10, per_sample=0,
+        data=lambda n: 0),
 }
 
 # The three chain configurations the plots compare, as stage lists.
 CONFIGS = (
     ("Acquisition only", ("acquire+convert",)),
-    ("Acq + decomposition (banded)", ("acquire+convert", "decomposition (banded)")),
-    ("Acq + decomp + features", ("acquire+convert", "decomposition (banded)",
-                                 "peaks (detection)", "peaks (rate+amplitude)",
-                                 "tonic slope")),
+    ("Acq + decomposition (SES)", ("acquire+convert", "decomposition (SES)")),
+    ("Acq + decomp + features", ("acquire+convert", "decomposition (SES)",
+                                 "peaks (valley/peak tracker)",
+                                 "peaks (count+amplitude sum)", "tonic change")),
 )
 
-# Code footprints (bytes of .text + .rodata + .data attributed to each stage).
-# Estimates until the first firmware builds; update from sw/build/main.map.
+# Code footprints (bytes of .text + .rodata + .data attributed to each stage),
+# from the GUI's "Plot memory" breakdown of a level-2 debug build (LTO inlines
+# the peak tracker into the decomposition loop, so the split is approximate).
 CODE_BYTES = {
-    "acquire+convert": 2600,             # main + acquisition + LUT + UART base
-    "decomposition (banded)": 1400,
-    "peaks (detection)": 1100,
-    "peaks (rate+amplitude)": 150,
-    "tonic slope": 120,
+    "acquire+convert": 3580,             # main + acquisition + LUT + UART base
+    "decomposition (SES)": 300,
+    "peaks (valley/peak tracker)": 120,
+    "peaks (count+amplitude sum)": 40,
+    "tonic change": 40,
 }
 # UART payload per batch (characters): C packet (~45) + S packet (7/sample)
 # + payload packet — D (45 + 13/sample: 6-char tonic field, 7-char signed
@@ -123,7 +120,7 @@ CODE_BYTES = {
 def uart_chars(config, n, debug_mode=True):
     if len(config) == 1:
         return 47 + 7 * n                    # C + S as today
-    if "peaks (detection)" not in config:
+    if "peaks (valley/peak tracker)" not in config:
         # Decomposition-only level: the D packet is the payload.
         return (87 + 20 * n) if debug_mode else (45 + 13 * n)
     return (47 + 7 * n + 30) if debug_mode else 30
@@ -136,7 +133,7 @@ def config_memory(stages):
     data lives in SRAM1 next to the DMA double buffer.
     """
     code = sum(CODE_BYTES[s] for s in stages)
-    data = sum(STAGES[s]["data"](DECOMP_MAX) for s in stages)
+    data = sum(STAGES[s]["data"](PROCESSING_MAX) for s in stages)
     return code, data
 
 
@@ -145,29 +142,21 @@ def max_batch(stages):
 
     The DMA double buffer gets whatever SRAM1 is left after the processing
     data: it holds 2 x RAW_BYTES_PER_SAMPLE x N bytes, so the bank decides N.
-    Configurations with decomposition are additionally capped at the
-    compiled factorization size: larger batches fall back to
-    acquisition-only behavior (the decomposition stage skips them), so the
-    plotted window is the range in which the full chain actually runs.
-    Acquisition only has no processing data, so it keeps the whole bank
-    (2048 samples per half).
+    Configurations with processing are additionally capped at
+    IOT_PROCESSING_MAX_SAMPLES. Acquisition only has no processing data, so
+    it keeps the whole bank (2048 samples per half).
     """
     code, data = config_memory(stages)
     assert code + STACK_MARGIN <= SRAM0_BYTES, "code must fit SRAM0"
     memory_limit = (SRAM1_BYTES - data) // (2 * RAW_BYTES_PER_SAMPLE)
     if any("decomposition" in s for s in stages):
-        memory_limit = min(memory_limit, DECOMP_MAX)
+        memory_limit = min(memory_limit, PROCESSING_MAX)
     return max(0, memory_limit)
 
 
 def batch_cycles(stages, n):
     """Estimated CPU cycles to process one batch (steady state)."""
     return sum(STAGES[s]["fixed"] + STAGES[s]["per_sample"] * n for s in stages)
-
-
-def factorize_cycles(stages, n=DECOMP_MAX):
-    """One-off cost paid after a lambda or batch-size change."""
-    return sum(STAGES[s].get("factorize_per_sample", 0) * n for s in stages)
 
 
 def min_batch(stages, cpu_hz, fs_hz, debug_mode=True):
@@ -181,7 +170,7 @@ def min_batch(stages, cpu_hz, fs_hz, debug_mode=True):
     per = sum(STAGES[s]["per_sample"] for s in stages)
     if len(stages) == 1:
         payload_fixed, payload_per = 0, 0
-    elif "peaks (detection)" not in stages:
+    elif "peaks (valley/peak tracker)" not in stages:
         payload_fixed, payload_per = 45, 13
     else:
         payload_fixed, payload_per = 30, 0
@@ -279,7 +268,7 @@ def plot_compute_time(out_dir=None, fs_values=(FS_HZ,)):
     # squeeze=False keeps axes a 2-D array even with the single 10 MHz entry
     figure, axes = plt.subplots(1, len(CPU_HZ), figsize=(7.5, 4.2),
                                 sharey=True, squeeze=False)
-    sizes = list(range(4, DECOMP_MAX + 1, 4))
+    sizes = list(range(4, PROCESSING_MAX + 1, 4))
     for axis, cpu in zip(axes[0], CPU_HZ):
         bottoms = [0.0] * len(sizes)
         for stage, color in zip(stages, STAGE_COLORS):
@@ -305,7 +294,7 @@ def plot_compute_time(out_dir=None, fs_values=(FS_HZ,)):
     axes[0][0].set_ylabel("Compute time (ms)")
     axes[0][0].legend(fontsize=7, loc="upper left")
     figure.suptitle("Per-batch compute time, stages stacked "
-                    "(acquisition + decomposition + the three features; "
+                    "(acquisition + decomposition + the features; "
                     f"dotted = batch deadline N/fs at fs = {FS_HZ:g} Hz)",
                     fontsize=9)
     figure.subplots_adjust(left=0.05, right=0.99, top=0.84, bottom=0.13, wspace=0.08)
@@ -331,10 +320,6 @@ def main(out_dir=None):
         maximum = max_batch(stages)
         print(f"  {name:32s} {maximum:5d} samples: "
               f"{maximum / FS_HZ:.1f} s of buffering")
-    print("\nOne-off factorization cost (%d samples):" % DECOMP_MAX)
-    for cpu in CPU_HZ:
-        cycles = factorize_cycles(stages, DECOMP_MAX)
-        print(f"  at {cpu / 1e6:g} MHz: {cycles / cpu * 1e3:.1f} ms")
     print("\nPlots written to:")
     for path in paths:
         print(" ", path)

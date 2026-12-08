@@ -208,6 +208,7 @@ class MotionDetector:
 
     A simultaneous step or a correlated trailing window with comparable channel
     amplitudes marks the current sample. Steps hold the exclusion for one window.
+    Only acquisitions that measure P and N (raw, dLC) are screened.
     Acquisition boundaries reset the detector; repeated dLC timestamps add no
     evidence. No raw values or acquisition validity are modified.
     """
@@ -230,7 +231,9 @@ class MotionDetector:
             self.previous = None
             self.window_artifact = False
             self.key = sample.acquisition_key
-        if not self.enabled or not sample.valid:
+        # gui/iot batches carry conductance only: the GUI derives N as P - I/g,
+        # so P and N always move together and say nothing about movement.
+        if not self.enabled or not sample.valid or sample.source == "batch":
             return False
         t, p, n = sample.time_s, sample.p_uv, sample.n_uv
         if self.previous and t - self.previous[0] > max(3.0, 2.5 / sample.sample_hz):
@@ -327,7 +330,7 @@ def read_recording(path, default_current_ua=0.52):
                     buffer_loss=bool(buffer_loss))
                 if (sample.time_s is None or sample.p_uv is None or sample.n_uv is None or sample.current_ua is None or
                     sample.time_s < 0 or sample.current_ua <= 0 or sample.sample_hz <= 0 or sample.supply_hz <= 0 or
-                    sample.stored_bytes < 0 or sample.source not in ("raw", "dlc") or
+                    sample.stored_bytes < 0 or sample.source not in ("raw", "dlc", "batch") or
                     valid not in (0, 1) or artifact not in (0, 1) or settling not in (0, 1) or buffer_loss not in (0, 1) or
                     sample.current_code is not None and not 0 <= sample.current_code <= 255 or
                     sample.dlc_byte is not None and not 0 <= sample.dlc_byte <= 255 or

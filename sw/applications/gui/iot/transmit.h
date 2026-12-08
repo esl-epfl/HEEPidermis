@@ -20,21 +20,26 @@ void iot_transmit_info(void);
 void iot_transmit_batch(const uint16_t *conductance_nS);
 
 #if IOT_PROCESSING_LEVEL >= 1
-// One-shot processing identifier: "X,@1,<level>,<lambda>[,<th1>,<th2>]" before the
-// next data packet after any run-time parameter was applied at a DMA
-// boundary. Same GPIO 0 framing as the other packets.
+// One-shot processing identifier:
+// "X,@2,<level>,<shift_up>,<shift_down>[,<peak_delta_nS>]" (the threshold
+// from level 2 on), sent at startup and before the next data packet after
+// any run-time parameter was applied at a DMA boundary. Same GPIO 0 framing
+// as the other packets.
 void iot_transmit_feature_info(void);
+#endif
 
+#if IOT_STORE_TONIC
 // Per-batch decomposition: "D,@1,<id>,<end_ms>,<fs>,<cur>,<count>" followed
 // by count interleaved "<tonic_nS>,<phasic_nS>" values (count is twice the
-// decomposed sample count; phasic is signed). Same @1 header and GPIO 0
-// framing as the S batch packet.
-void iot_transmit_decomposition(void);
+// decomposed sample count; phasic = conductance - tonic, signed). Same @1
+// header and GPIO 0 framing as the S batch packet.
+void iot_transmit_decomposition(const uint16_t *conductance_nS);
 #endif
 
 #if IOT_PROCESSING_LEVEL >= 2
-// Per-batch F,@2: capture header, sample count, status, value count, values.
-// Invalid results have zero values; amplitude and slope are signed.
+// Per-batch F,@3: capture header, sample count, status, value count, then
+// for valid batches <peak_count>,<amplitude_sum_nS>,<tonic_delta_nS>.
+// Invalid results have zero values; the tonic delta is signed.
 void iot_transmit_features(void);
 #endif // IOT_PROCESSING_LEVEL >= 2
 

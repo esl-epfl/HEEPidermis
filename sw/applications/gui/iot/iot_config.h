@@ -35,27 +35,27 @@
 // 0 = selected payload only (S/D/F); 1 = immediate predecessor then selected
 // payload (S / S,D / D,F). Metadata is independent of this selection.
 #define IOT_FEATURES_DEBUG 1
-// Decomposition smoothing weight lambda (cvxEDA-style (I + lambda^2 D2^T D2)
-// tonic solver). Startup value only: the GUI updates it at run time through
-// the iot_requested_lambda JTAG symbol, applied between DMA transactions.
-#define IOT_LAMBDA 200
-// Largest batch the decomposition factorization is built for; batches above
-// this skip decomposition and feature extraction (their arrays would not
-// fit the RAM budget next to the DMA buffer).
-#define IOT_DECOMP_MAX_SAMPLES 256
-// Phasic peak detector defaults (port of tfg_blanca's peak.c). TH1 is the
-// statistical threshold in hundredths of a standard deviation (200 = 2.0
-// sigma above the window mean); TH2 is the binary prominence threshold in
-// nS against the neighbouring detected minimum. Startup values only: the
-// GUI updates them at run time through iot_requested_peak_th1 and
-// iot_requested_peak_th2, applied between DMA transactions.
-#define IOT_PEAK_TH1 200
-#define IOT_PEAK_TH2 7
-// Half-window of the statistical filter, in samples. Compile-time only.
-#define IOT_PEAK_W1 5
-// Maximum distance in samples to search for the neighbouring minimum of the
-// prominence filter. Compile-time only.
-#define IOT_PEAK_AMP 10
+// Tonic = exponential moving mean of the conductance (simple exponential
+// smoothing, the algorithm of the SES_filter IP's ses_stage, done in C):
+// tonic += (g - tonic) / 2^shift, so the window is 2^shift samples (time
+// constant 2^shift / IOT_FS_HZ seconds; 7 = 12.8 s at 10 Hz). Two shifts make
+// it optionally asymmetric: SHIFT_UP applies while the signal is above the
+// tonic, SHIFT_DOWN while it is below. Equal shifts = plain moving mean; a
+// larger UP than DOWN makes the tonic follow the baseline (valleys) instead
+// of being pulled up by each skin-conductance response. Range 0..15
+// (0 = the tonic is the signal itself). Startup values only: the GUI updates
+// them at run time through iot_requested_ses_shift_up / _down, applied
+// between DMA transactions.
+#define IOT_SES_SHIFT_UP 3
+#define IOT_SES_SHIFT_DOWN 3
+// Phasic peak detector threshold in nS (level 2): a peak counts when the
+// phasic rises at least this much above the preceding valley and then falls
+// at least this much below the peak (hysteresis, no arrays). Minimum 1.
+// Startup value only: the GUI updates it at run time through
+// iot_requested_peak_delta_ns, applied between DMA transactions.
+#define IOT_PEAK_DELTA_NS 7
+// Largest batch (samples per DMA half) when processing is enabled.
+#define IOT_PROCESSING_MAX_SAMPLES 300
 
 // Calibration defaults (same meaning as in gui/demo).
 #define IDAC_LSB_NA 40
@@ -70,20 +70,25 @@
 #define IOT_MAX_SAMPLES (IOT_BANK_BYTES / (2 * 4)) // raw samples are 32-bit
 
 // Static objects in this section land in SRAM1 (the .gsr_dlc_buffer linker
-// output section, NOLOAD): the DMA double buffer at level 0, and at level >= 1
-// the processing arrays too, because SRAM0 only holds firmware code and the
-// small runtime state. NOLOAD arrays must be written before being read.
+// output section, NOLOAD): the DMA double buffer, and the tonic array when a
+// D packet is sent. SRAM0 only holds firmware code and the small runtime
+// state. NOLOAD arrays must be written before being read.
 #define IOT_SRAM1 __attribute__((section(".gsr_dlc_buffer"), aligned(8)))
 
 // Samples the DMA double buffer can hold per half. Acquisition only (level 0)
-// reserves SRAM1 entirely for samples, exactly as before; from level 1 on the
-// processing arrays share the bank, so the buffer shrinks to the
-// decomposition capacity (larger batches would skip processing anyway).
+// reserves SRAM1 entirely for samples; with processing the batch (= feature
+// window) is capped at IOT_PROCESSING_MAX_SAMPLES.
 #if IOT_PROCESSING_LEVEL >= 1
-#define IOT_BUFFER_SAMPLES IOT_DECOMP_MAX_SAMPLES
+#define IOT_BUFFER_SAMPLES IOT_PROCESSING_MAX_SAMPLES
 #else
 #define IOT_BUFFER_SAMPLES IOT_MAX_SAMPLES
 #endif
+
+// The D packet (tonic/phasic per sample) is sent at level 1, and at level 2
+// only in debug mode; only then is the per-sample tonic stored (uint16 in
+// SRAM1). The phasic is recomputed as conductance - tonic when transmitting.
+#define IOT_STORE_TONIC (IOT_PROCESSING_LEVEL == 1 || \
+                         (IOT_PROCESSING_LEVEL == 2 && IOT_FEATURES_DEBUG))
 
 #if IOT_FS_HZ < 1
 #error "IOT_FS_HZ must be at least 1 Hz"
@@ -113,25 +118,28 @@
 #define IOT_CURRENT_SETTLE_CYCLES (SYS_FCLK_HZ / 100)
 
 #if IOT_PROCESSING_LEVEL >= 1
-#if IOT_DECOMP_MAX_SAMPLES < 4 || IOT_DECOMP_MAX_SAMPLES > IOT_MAX_SAMPLES
-#error "IOT_DECOMP_MAX_SAMPLES must be between 4 and IOT_MAX_SAMPLES"
+#if IOT_PROCESSING_MAX_SAMPLES < 1 || IOT_PROCESSING_MAX_SAMPLES > IOT_MAX_SAMPLES
+#error "IOT_PROCESSING_MAX_SAMPLES must be between 1 and IOT_MAX_SAMPLES"
 #endif
-#if IOT_REPORT_SAMPLES > IOT_DECOMP_MAX_SAMPLES
-#error "IOT_REPORT_SAMPLES must not exceed IOT_DECOMP_MAX_SAMPLES when processing is enabled"
+#if IOT_REPORT_SAMPLES > IOT_PROCESSING_MAX_SAMPLES
+#error "IOT_REPORT_SAMPLES must not exceed IOT_PROCESSING_MAX_SAMPLES when processing is enabled"
 #endif
-// SRAM1 budget: the DMA double buffer (8 bytes per sample: two 32-bit halves)
-// and the processing arrays must share the bank with nothing else. Worst-case
-// processing storage is 53 bytes per sample (factorization 24 with the
-// inverted diagonal, substitution scratch 16, tonic+phasic 6, feature
-// detector scratch 7 — the last only from level 2); keeping the worst case
-// at every level leaves the level-1 build extra margin. Keep a small margin
-// for alignment and the runtime symbols.
-#if (8 + 53 + 2) * IOT_DECOMP_MAX_SAMPLES > IOT_BANK_BYTES - 256
-#error "DMA, stable conductance snapshot and processing arrays must fit SRAM1 (63 bytes/sample plus 256-byte margin)"
+#if IOT_SES_SHIFT_UP < 0 || IOT_SES_SHIFT_UP > 15 || IOT_SES_SHIFT_DOWN < 0 || IOT_SES_SHIFT_DOWN > 15
+#error "IOT_SES_SHIFT_UP/DOWN must be 0..15"
+#endif
+#if IOT_PEAK_DELTA_NS < 1
+#error "IOT_PEAK_DELTA_NS must be at least 1 nS"
+#endif
+// SRAM1 budget: the DMA double buffer (8 bytes per sample: two 32-bit
+// halves) plus the optional uint16 tonic (2 bytes per sample).
+#if (8 + 2) * IOT_PROCESSING_MAX_SAMPLES > IOT_BANK_BYTES
+#error "DMA buffer and tonic array must fit SRAM1 (10 bytes per sample)"
 #endif
 #endif
 
-// F,@2 status codes. Nonzero status means no feature values on the wire.
+// F,@3 status codes. Nonzero status means no feature values on the wire.
+// TOO_SHORT and CAPACITY are no longer produced (any batch length works);
+// they keep their numbers so the codes stay unambiguous.
 #define IOT_STATUS_VALID 0U
 #define IOT_STATUS_TOO_SHORT 1U
 #define IOT_STATUS_CAPACITY 2U
