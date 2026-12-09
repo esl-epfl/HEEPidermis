@@ -35,7 +35,7 @@ from tkinter import filedialog, messagebox, ttk
 import traceback
 import time
 
-from .common.plots import TimePlot, TimeViewport, Trace
+from .common.plots import blend, TimePlot, TimeViewport, Trace
 from .common import features
 from .common.session import read_session, write_session
 from .common.timing import AlignedSnapshot
@@ -84,6 +84,8 @@ class SignalRow:
     color: str = ""  # Assigned on creation; as distinct as possible per row.
     alpha: float = 1.0
     zorder: int = 0
+    # Marker rows keep each event's own color until the user picks one.
+    color_set: bool = False
     hidden: bool = False  # Display-only: hidden rows stay configured and saved.
     comparison: str = COMPARISON_CHOICES[0]
     source_a: str = ""
@@ -1267,6 +1269,7 @@ class Workspace:
             widgets["source_b"].grid_remove()
             widgets["params"].grid_remove()
             return
+        self._update_color_swatch(widgets)
         # Restore editable states (comboboxes are readonly by construction).
         for key in ("axis", "y_scale", "transform", "amplify"):
             widgets[key].configure(state="readonly")
@@ -1527,6 +1530,7 @@ class Workspace:
     def _device_changed(self, widgets, key):
         row = widgets["row"]
         row.device = key
+        row.color_set = False
         widgets["device"].set(source_name(key))
         row.signal = self._default_signal(row)
         self._apply_range_default(row)
@@ -1539,7 +1543,6 @@ class Workspace:
             if not row.color:
                 row.color = _next_color(existing.color for existing in self.signal_rows
                                         if existing is not row)
-                widgets["color"].configure(background=row.color, activebackground=row.color)
             widgets["color"].configure(state="disabled" if row.hidden else "normal")
         self._update_range_widgets(widgets)
         self._update_signal_values(widgets)
@@ -1569,7 +1572,9 @@ class Workspace:
         except (TypeError, ValueError):
             return
         if name == "color":
-            widgets["color"].configure(background=row.color, activebackground=row.color)
+            row.color_set = True
+        if name in ("color", "signal"):
+            self._update_color_swatch(widgets)
         if name == "signal":
             # NRMSE/correlation defaults follow the chosen metric.
             self._apply_range_default(row)
@@ -1611,12 +1616,26 @@ class Workspace:
         row = widgets["row"]
 
         def pick(color):
-            row.color = color
-            widgets["color"].configure(background=color, activebackground=color)
+            self._value_changed(widgets, "color", color)
+
+        def automatic():
+            row.color_set = False
+            self._update_color_swatch(widgets)
             self._state_changed()
 
         # Same discrete matrix as the annotation menu (no RGB color chooser).
-        self._open_color_palette(widgets["color"], pick)
+        self._open_color_palette(widgets["color"], pick,
+                                 automatic if self._is_marker_row(row) else None)
+
+    def _update_color_swatch(self, widgets):
+        """Show the row color; "A" marks event rows using their own colors."""
+        row = widgets["row"]
+        if row.device == "annotations":
+            return
+        automatic = self._is_marker_row(row) and not row.color_set
+        color = UI_SURFACE if automatic else row.color
+        widgets["color"].configure(text="A" if automatic else "", foreground=UI_TEXT,
+                                   background=color, activebackground=color)
 
     def _toggle_row_hidden(self, widgets):
         """Hide a row from the plots without removing or unconfiguring it."""
@@ -1705,9 +1724,10 @@ class Workspace:
             self._push_annotation_lines()
             self._navigate()
 
-    def _open_color_palette(self, button, on_pick):
+    def _open_color_palette(self, button, on_pick, on_auto=None):
         """Open the discrete color matrix above ``button``; ``on_pick(color)``
-        fires when one swatch is clicked. Esc or an outside click closes it."""
+        fires when one swatch is clicked. Esc or an outside click closes it.
+        ``on_auto`` adds an "Auto" button that returns to the default colors."""
         popover = tk.Toplevel(self.root)
         # Built while hidden and shown in one step: mapping the window after
         # every swatch exists avoids the matrix visibly popping in corner by
@@ -1721,6 +1741,10 @@ class Workspace:
                       cursor="hand2", activebackground=color, bd=0,
                       command=lambda c=color: (on_pick(c), popover.destroy())
                       ).grid(row=index // 6, column=index % 6, padx=1, pady=1)
+        if on_auto is not None:
+            ttk.Button(grid, text="Auto", command=lambda: (on_auto(), popover.destroy())
+                       ).grid(row=(len(ANNOTATION_PALETTE) + 5) // 6, column=0,
+                              columnspan=6, sticky="ew")
         popover.bind("<Escape>", lambda _e: popover.destroy())
         # Any press that is not on a color button (i.e. outside the matrix)
         # dismisses the picker.
@@ -2483,7 +2507,9 @@ class Workspace:
         # z-order layers every event line against the signal traces.
         marker_zorder = min((row.zorder for row in self.signal_rows
                              if self._is_marker_row(row)), default=0)
-        for panel in self.panels.values():
+        marker_rows = {(row.device, row.signal): row
+                       for row in self.signal_rows if not row.hidden}
+        for device, panel in self.panels.items():
             method = getattr(panel, "get_markers", None)
             if method is None:
                 continue
@@ -2493,6 +2519,9 @@ class Workspace:
                 color = marker[2] if len(marker) > 2 else "white"
                 if not color.startswith("#"):
                     color = MARKER_COLORS.get(color, "#ffffff")
+                row = marker_rows.get((device, marker[3])) if len(marker) > 3 else None
+                if row is not None:
+                    color = blend(row.color if row.color_set else color, row.alpha)
                 markers.append((marker[0], marker[1], color, marker_zorder))
         # Dense views aggregate nearby markers; the full event history stays in
         # the recording. Bound Tk work regardless of session length/zoom.
@@ -2516,7 +2545,58 @@ class Workspace:
                if row.device == "annotations" and not row.hidden})
         if annotation_lines:
             built.append({"annotation_lines": annotation_lines})
+        feature_map = self._compute_feature_map(series)
+        if feature_map:
+            built.append({"feature_map": feature_map})
         return built, merged[::max(1, (len(merged) + 399) // 400)]
+
+    def _compute_feature_map(self, series):
+        """Feature-map payload for the canvas at the bottom of the plot column.
+
+        Points come from the HEEPidermis F@4 packets (per-window tonic and
+        coastline ratios, already in ×); the highlighted point is the window
+        under the viewport cursor (the latest window when the cursor follows
+        live). The decision boundary comes from a loaded classification model
+        on exactly those two features. None hides the map.
+        """
+        x = series.get("heepidermis:tonic_ratio")
+        y = series.get("heepidermis:coastline_ratio")
+        if not x or not y or not x.get("times") or len(x["times"]) != len(y["times"]):
+            return None
+        window_low, window_high = self.viewport.start, self.viewport.start + self.viewport.span
+        # Windows inside a Discard region are excluded: they are neither drawn
+        # nor counted for the map limits.
+        discards = [(a.time, a.end) for a in self.annotations
+                    if a.category == "Discard" and a.end is not None]
+
+        def usable(index):
+            time_s, tx, ty = x["times"][index], x["values"][index], y["values"][index]
+            return (tx is not None and ty is not None
+                    and math.isfinite(tx) and math.isfinite(ty)
+                    and not any(first <= time_s <= last for first, last in discards))
+
+        valid = [i for i in range(len(x["times"])) if usable(i)]
+        visible = [i for i in valid if window_low <= x["times"][i] <= window_high]
+        if len(visible) > 600:  # bound Tk work on long visible histories
+            visible = visible[::(len(visible) + 599) // 600]
+        points = [(float(x["values"][i]), float(y["values"][i])) for i in visible]
+        # Highlighted window: windows are stamped at their end, so the one
+        # containing the cursor is the first usable window ending at or after
+        # it; the latest window when the cursor follows live or lies beyond
+        # the data.
+        current = None
+        if valid:
+            cursor = self.viewport.cursor
+            index = valid[-1]
+            if cursor is not None:
+                after = [i for i in valid if x["times"][i] >= cursor]
+                index = after[0] if after else valid[-1]
+            current = (float(x["values"][index]), float(y["values"][index]))
+        boundary = None
+        panel = self.panels.get("classification")
+        if panel is not None:
+            boundary = panel.decision_boundary()
+        return {"points": points, "current": current, "boundary": boundary}
 
     def _render_frame(self, built, invalid):
         # Keep the frame so a row removal/hide can re-render it instantly
@@ -2524,6 +2604,12 @@ class Workspace:
         # next background computation.
         self._last_frame = (built, invalid)
         markers = [marker for trace in built for marker in trace.get("event_markers", [])]
+        feature_map = next((trace["feature_map"] for trace in built
+                            if "feature_map" in trace), None)
+        # The map lives in the HEEPidermis panel's PROCESSING section.
+        panel = self.panels.get("heepidermis")
+        if panel is not None and hasattr(panel, "show_feature_map"):
+            panel.show_feature_map(feature_map)
         annotation_lines = {}
         kept = []
         for trace in built:
@@ -2749,7 +2835,10 @@ class Workspace:
         try:
             configuration = self._configuration_bundle()
             recordings = {key: panel.recording_snapshot() for key, panel in self.panels.items()}
-            recordings = {key: data for key, data in recordings.items() if data["count"]}
+            # A device that only sent computed packets (D/F, no raw samples)
+            # still has series worth saving: keep it with zero native rows.
+            recordings = {key: data for key, data in recordings.items()
+                          if data["count"] or getattr(self.panels[key], "has_device_signals", lambda: False)()}
             if not recordings:
                 messagebox.showinfo(parent=self.root, title="Save workspace CSV", message="No recorded samples to save yet.")
                 return
@@ -3009,7 +3098,11 @@ class Workspace:
             if "workspace_kind" in header:
                 if not self._can_load_workspace():
                     return
-                from .sdk.heepidermis.recording import read_recording as read_heepidermis
+                from .sdk.heepidermis.recording import read_recording as read_heepidermis_samples
+
+                def read_heepidermis(path):
+                    # A workspace may hold only device-computed (D/F) series.
+                    return read_heepidermis_samples(path, allow_empty=True)
                 from .sdk.biopac.recording import load_recording as read_biopac
                 from .sdk.shimmer.recording import load_recording as read_shimmer
                 from .sdk.tests.recording import read_recording as read_tests

@@ -1,13 +1,14 @@
 """Independent Python reference for the IoT decomposition and features C code.
 
-The C code (decompose.c + features.c, level 2 with the tonic stored) is built
-as a shared library and fed long random conductance streams split into random
-batches, with random tonic windows, peak thresholds and occasional invalid
-batches. It must match, exactly:
-  - a Python model of the documented algorithm (Q16 exponential smoothing
-    with rise/fall shifts, valley/peak detector with hysteresis), and, within
-    1 nS, a floating-point exponential moving mean (independent of the Q16
-    fixed point).
+The C code (decompose.c + features.c, level 2 with the decomposition packet
+enabled) is built as a shared library and fed long random conductance streams
+split into random batches, with random tonic windows, peak thresholds,
+feature histories and occasional invalid batches. It must match, exactly, a
+plain-integer Python model of the documented algorithm (Q16 exponential
+smoothing with rise/fall shifts, valley/peak detector with hysteresis,
+coastline and tonic ratios against the mean of the previous N windows), and
+its tonic must stay within 1 nS of a floating-point exponential moving mean
+(independent of the Q16 fixed point).
 """
 import ctypes
 from pathlib import Path
@@ -22,34 +23,46 @@ from .test_iot_firmware import IOT_DIR, patched_config
 
 
 class Features(ctypes.Structure):
-    _fields_ = [("status", ctypes.c_uint32), ("peak_count", ctypes.c_uint32),
-                ("amplitude_sum", ctypes.c_uint32), ("tonic_delta", ctypes.c_int32)]
+    _fields_ = [("status", ctypes.c_uint32), ("tonic_ratio", ctypes.c_uint32),
+                ("coast_ratio", ctypes.c_uint32), ("tonic", ctypes.c_uint32),
+                ("coast", ctypes.c_uint32)]
 
 
 class Reference:
     """Plain-integer model of the documented gui/iot processing."""
 
-    def __init__(self):
+    def __init__(self, history_n):
         self.tonic_q16 = None  # None = restart at the next sample
-        self.tracking = False
-        self.rising = False
+        self.tracking = self.rising = False
         self.valley = self.peak = 0
         self.peak_at = 0  # index of the followed maximum, relative to this batch
+        self.settings(history_n)
+
+    def settings(self, history_n):
+        """A settings commit: the feature history and the coastline restart."""
+        self.history_n = history_n
+        self.history = []       # (tonic, coast) of previous windows, newest last
+        self.previous = None    # last sample of the previous window
+
+    def invalid(self):
+        self.tonic_q16 = None
+        self.tracking = False
+        self.previous = None
 
     def batch(self, x, up, down, delta):
-        """Return (tonic list, peak_count, amplitude_sum, tonic_delta, peak indices)."""
+        """Return (tonic list, peak indices, features dict)."""
+        x = [int(value) for value in x]
         if self.tonic_q16 is None:
-            self.tonic_q16 = int(x[0]) << 16
-        before = (self.tonic_q16 + 0x8000) >> 16
-        tonic, count, total, indices = [], 0, 0, []
+            self.tonic_q16 = x[0] << 16
+        tonic, indices = [], []
         for position, value in enumerate(x):
-            signal = int(value) << 16
+            signal = value << 16
             if signal > self.tonic_q16:
                 self.tonic_q16 += (signal - self.tonic_q16) >> up
             else:
                 self.tonic_q16 -= (self.tonic_q16 - signal) >> down
             tonic.append((self.tonic_q16 + 0x8000) >> 16)
-            phasic = int(value) - tonic[-1]
+            phasic = value - tonic[-1]
             if not self.tracking:
                 self.valley, self.rising, self.tracking = phasic, False, True
             elif not self.rising:
@@ -60,17 +73,25 @@ class Reference:
             elif phasic > self.peak:
                 self.peak, self.peak_at = phasic, position
             elif self.peak - phasic >= delta:
-                count += 1
-                total += self.peak - self.valley
                 indices.append(self.peak_at)
                 self.rising, self.valley = False, phasic
         if self.rising:
             self.peak_at -= len(x)  # still rising: re-base on the next batch
-        return tonic, count, total, tonic[-1] - before, indices
+        previous = x[0] if self.previous is None else self.previous
+        coast = sum(abs(b - a) for a, b in zip([previous] + x[:-1], x))
+        self.previous = x[-1]
+        level = tonic[-1]
 
-    def invalid(self):
-        self.tonic_q16 = None
-        self.tracking = False
+        def ratio(current, column):
+            past = [entry[column] for entry in self.history]
+            if not past:
+                return 1000
+            return min(1000 * (len(past) * current + 1) // (sum(past) + 1), 0xffffffff)
+
+        features = dict(tonic=level, coast=coast, tonic_ratio=ratio(level, 0),
+                        coast_ratio=ratio(coast, 1))
+        self.history = (self.history + [(level, coast)])[-self.history_n:]
+        return tonic, indices, features
 
 
 def float_ema(x, up, down, start):
@@ -85,10 +106,10 @@ def float_ema(x, up, down, start):
 
 @unittest.skipUnless(shutil.which("gcc"), "host GCC required")
 class IoTReferenceTests(unittest.TestCase):
-    def test_smoothing_and_peaks_against_reference(self):
+    def test_processing_against_reference(self):
         with tempfile.TemporaryDirectory(prefix="iot-reference-", dir="/tmp/opencode") as d:
             directory = Path(d)
-            for name in ("decompose.c", "decompose.h", "features.c", "features.h"):
+            for name in ("decompose.c", "decompose.h", "features.c", "features.h", "div64.h"):
                 shutil.copy(IOT_DIR / name, directory / name)
             (directory / "iot_config.h").write_text(patched_config(2, debug=1))
             lib = directory / "processing.so"
@@ -99,25 +120,29 @@ class IoTReferenceTests(unittest.TestCase):
             fw = ctypes.CDLL(str(lib))
             u16p = ctypes.POINTER(ctypes.c_uint16)
             fw.iot_decompose.argtypes = [u16p, ctypes.c_uint32]
-            fw.iot_extract_features.argtypes = [ctypes.c_uint32]
+            fw.iot_extract_features.argtypes = [u16p, ctypes.c_uint32]
             fw.iot_decomposition_tonic.restype = u16p
-            fw.iot_feature_peak_indices.restype = ctypes.POINTER(ctypes.c_int32)
-            peaks_seen = straddling = 0
-            up_symbol = ctypes.c_uint32.in_dll(fw, "iot_requested_ses_shift_up")
-            down_symbol = ctypes.c_uint32.in_dll(fw, "iot_requested_ses_shift_down")
-            delta_symbol = ctypes.c_uint32.in_dll(fw, "iot_requested_peak_delta_ns")
+            fw.iot_decomposition_peak_indices.restype = ctypes.POINTER(ctypes.c_int32)
+            symbols = {name: ctypes.c_uint32.in_dll(fw, "iot_requested_" + name)
+                       for name in ("ses_shift_up", "ses_shift_down", "peak_delta_ns", "history_n")}
             result = Features.in_dll(fw, "iot_features")
             rng = np.random.RandomState(2026)
-            reference = Reference()
-            batches = worst = 0
+            reference = None
+            batches = worst = peaks_seen = straddling = ratios_checked = 0
             restart_tonic = None  # float model state; like the C state it
             # carries over between streams and only restarts after an invalid batch
             for stream in range(40):
                 up, down = int(rng.randint(0, 16)), int(rng.randint(0, 16))
                 delta = int(rng.choice([1, 5, 20, 200]))
+                history_n = int(rng.randint(1, 9))
                 # Same path as a GUI request: write the symbols, then commit.
-                up_symbol.value, down_symbol.value, delta_symbol.value = up, down, delta
+                for name, value in zip(symbols, (up, down, delta, history_n)):
+                    symbols[name].value = value
                 fw.iot_feature_settings_apply()
+                if reference is None:
+                    reference = Reference(history_n)
+                else:
+                    reference.settings(history_n)
                 # Slow baseline + random SCR-like bumps + noise, uint16 nS.
                 n_total = int(rng.randint(50, 1500))
                 t = np.arange(n_total)
@@ -135,7 +160,7 @@ class IoTReferenceTests(unittest.TestCase):
                     position += n
                     if rng.rand() < 0.05:  # invalid batch: nothing processed
                         fw.iot_decompose(x.ctypes.data_as(u16p), 0)
-                        fw.iot_extract_features(0)
+                        fw.iot_extract_features(x.ctypes.data_as(u16p), 0)
                         reference.invalid()
                         self.assertEqual(result.status, 3)
                         restart_tonic = None
@@ -144,15 +169,19 @@ class IoTReferenceTests(unittest.TestCase):
                         if restart_tonic is None:
                             restart_tonic = float(x[0])
                         fw.iot_decompose(x.ctypes.data_as(u16p), n)
-                        fw.iot_extract_features(n)
+                        fw.iot_extract_features(x.ctypes.data_as(u16p), n)
                         tonic = np.ctypeslib.as_array(fw.iot_decomposition_tonic(), (n,)).astype(int)
-                        ref_tonic, count, total, change, indices = reference.batch(x, up, down, delta)
+                        ref_tonic, indices, features = reference.batch(x, up, down, delta)
                         np.testing.assert_array_equal(tonic, ref_tonic)
-                        self.assertEqual((result.status, result.peak_count, result.amplitude_sum,
-                                          result.tonic_delta), (0, count, total, change))
-                        self.assertEqual(fw.iot_feature_peak_indices()[:count], indices)
+                        count = fw.iot_decomposition_peak_count()
+                        self.assertEqual(fw.iot_decomposition_peak_indices()[:count], indices)
+                        self.assertEqual(
+                            (result.status, result.tonic, result.coast, result.tonic_ratio, result.coast_ratio),
+                            (0, features["tonic"], features["coast"], features["tonic_ratio"],
+                             features["coast_ratio"]))
                         peaks_seen += count
                         straddling += sum(index < 0 for index in indices)
+                        ratios_checked += features["coast_ratio"] != 1000
                         # Independent of the fixed point: a float moving mean
                         # over the same samples stays within 1 nS.
                         exact = float_ema(x, up, down, restart_tonic)
@@ -161,9 +190,11 @@ class IoTReferenceTests(unittest.TestCase):
                         self.assertLess(error, 1.0)
                         restart_tonic = exact[-1]
                         batches += 1
-            # The random streams must actually exercise the markers, including
-            # peaks whose maximum lies in an earlier batch.
+            # The random streams must actually exercise the peaks (including
+            # maxima in an earlier batch) and nontrivial ratios.
             self.assertGreater(peaks_seen, 100)
             self.assertGreater(straddling, 0)
+            self.assertGreater(ratios_checked, 100)
             print("IoT reference: %d batches, %d peaks (%d straddling a batch boundary), "
-                  "worst tonic error vs float %.3f nS" % (batches, peaks_seen, straddling, worst))
+                  "%d nontrivial coastline ratios, worst tonic error vs float %.3f nS"
+                  % (batches, peaks_seen, straddling, ratios_checked, worst))

@@ -4,7 +4,7 @@ This document describes the packets sent by HEEPidermis firmware to the GUI:
 the transmission modes, packet fields, and rules for reconstructing the signal.
 P and N are the two VCO channels; the measured voltage drop is P minus N.
 
-## Authoritative gui/iot contract (revision 2)
+## Authoritative gui/iot contract (revision 3)
 
 This section supersedes older gui/iot descriptions below; demo packets retain
 their layouts. All packets are newline-terminated ASCII decimal fields.
@@ -19,29 +19,31 @@ their layouts. All packets are newline-terminated ASCII decimal fields.
 
 C metadata is emitted per batch in both modes. Settings are announced at
 startup and after an applied change, before payload selection, as
-`X,@2,level,shift_up,shift_down` (level 1) or
-`X,@2,level,shift_up,shift_down,peak_delta` (level 2). The shifts (0–15) set
+`X,@3,level,shift_up,shift_down,peak_delta,history_n`. The shifts (0–15) set
 the tonic windows, 2^shift samples, while rising/falling; peak_delta is in nS;
-all are uint32. Demo `X,cycle_count,buffer_events` has no version marker.
-Demo D has a numeric second field, never `@1`.
+history_n is the number of previous windows the level-2 ratios compare with
+(1–8); all are uint32. Demo `X,cycle_count,buffer_events` has no version
+marker. Demo D has a numeric second field, never `@1`.
 
 ```
 S,@1,batch_id,end_ms,fs_hz,current_code,value_count,g0,...
-D,@1,batch_id,end_ms,fs_hz,current_code,value_count,t0,p0,...
-F,@3,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,peak_count,amplitude_sum,tonic_delta]
+D,@2,batch_id,end_ms,fs_hz,current_code,value_count,t0,p0,...[,peak_count,i0,...]
+F,@4,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,tonic_ratio_milli,coast_ratio_milli,tonic_ns,coast_ns]
 ```
 
-- S/D layouts are unchanged. S values and D tonic are uint16 nS; D phasic
-  is int32 nS (conductance minus saturated tonic). S value_count equals
+- S layout is unchanged. S values and D tonic are uint16 nS; D phasic is
+  int32 nS (conductance minus saturated tonic). S value_count equals
   acquisition samples; D value_count is twice the processed sample count.
   An invalid/skipped S or D has value_count 0 and no values: it is not an
-  empty successful batch. C supplies its acquisition count.
-- F is explicitly **@3** (raw per-batch sums; it replaced `F,@2` and the
-  unversioned three-value F, which receivers no longer accept). sample_count
-  is the acquisition length, not the number of feature values. All header
-  numbers except end_ms are uint32; end_ms is uint64 milliseconds since
-  device timer startup, truncated from capture cycles at DMA completion ISR
-  (interrupt latency applies), never processing/transmission/arrival time.
+  empty successful batch. C supplies its acquisition count. A valid D also
+  carries the batch's confirmed phasic peaks: their count, then one signed
+  batch-relative sample index per peak maximum (negative = an earlier batch).
+- F is explicitly **@4** (per-window device features; it replaced `F,@3`'s
+  raw peak sums, which receivers no longer accept). sample_count is the
+  acquisition length, not the number of feature values. All header numbers
+  except end_ms are uint32; end_ms is uint64 milliseconds since device timer
+  startup, truncated from capture cycles at DMA completion ISR (interrupt
+  latency applies), never processing/transmission/arrival time.
 - batch_id increments per observed DMA completion, wraps modulo 2^32, resets
   on boot and continues across settings changes. Missing IDs are gaps, not
   zero results. Receivers start a new timing segment after restart. Debug
@@ -52,9 +54,12 @@ F,@3,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,peak_co
   conversion failure), **4 capture overwritten**; 1 (too short) and 2 (over
   capacity) are reserved from earlier firmware and no longer produced.
   Nonzero status requires value_count=0 and no feature values. Status 0
-  requires value_count=3: uint32 peak count, uint32 sum of the peaks'
-  valley-to-peak rises (nS), int32 tonic change over the batch (nS). A valid
-  no-peak batch has count/sum zero; its tonic change can still be nonzero.
+  requires value_count=4: uint32 tonic ratio and uint32 coastline ratio, both
+  in thousandths (1000 = unchanged) against the mean of the previous
+  history_n windows, then the raw window values they were computed from —
+  uint16 tonic (nS) and uint32 coastline (nS, the window's sum of
+  |g[i] − g[i−1]|). The ratio history restarts whenever the processing
+  settings change or a batch is invalid.
 - Exactly one F result is emitted for each batch handled at level 2, even
   when processing is skipped. DMA completions lost before the CPU handles
   them are represented by ID gaps; firmware cannot reconstruct their data.
@@ -66,10 +71,15 @@ F,@3,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,peak_co
   ranges. Unknown versions/statuses are not valid feature results. Legacy
   unversioned F may be accepted only as legacy data without capture identity.
 
-Feature rate uses N/fs seconds; slope uses (N-1)/fs seconds between endpoints.
-The integer detector uses carried derivative signs, a local mean/std filter,
-and nearest raw minima prominence; it is not a classifier. See the firmware
-README for fixed-point approximation and hardware diagnostic procedures.
+Ratios compare each window with the mean of the previous history_n windows as
+1000·(k·current + 1)/(sum + 1) (k = history_n, the +1 keeps an all-zero
+coastline at 1000). The first window after a restart reports 1000/1000. The
+tonic is the device's dual-rate exponential mean (SES, Q16 fixed point); the
+coastline is continuous across batches except across restarts and invalid
+batches. These are the classifier's features: the GUI plots them directly and
+its live inference classifies them as-is (no host re-extraction) when a model
+trained on them is loaded. See the firmware README for fixed-point
+approximation and hardware diagnostic procedures.
 
 ## 1. Transmission modes
 
@@ -137,9 +147,9 @@ are present. Field positions start at 1, immediately after the type letter.
 | `X` | dLC buffer-loss notification | `cycle_count, buffer_events` |
 | `C` | Batch metadata (gui/iot) | `mode, current_code, fs_hz, report_samples[, p_cycles, n_cycles, p_hz, n_hz]` |
 | `S` | Conductance batch (gui/iot) | `@1,batch_id,end_ms,fs_hz,current_code,count,g0_nS,...` (legacy value-only lines also accepted) |
-| `D` | Decomposition batch (gui/iot, level 1) | `@1,batch_id,end_ms,fs_hz,current_code,count,t0_nS,p0_nS,...` — interleaved tonic/phasic, count = 2× samples |
-| `F` | Batch features (gui/iot, level 2) | `@3,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,peak_count,amplitude_sum,tonic_delta]` |
-| `X` | Processing settings identifier (gui/iot) | `@2,level,shift_up,shift_down[,peak_delta]` — startup/change announcement |
+| `D` | Decomposition batch (gui/iot, level 1) | `@2,batch_id,end_ms,fs_hz,current_code,count,t0_nS,p0_nS,...[,peak_count,i0,...]` — interleaved tonic/phasic, count = 2× samples, then the batch's confirmed peaks |
+| `F` | Window features (gui/iot, level 2) | `@4,batch_id,end_ms,fs_hz,current_code,sample_count,status,value_count[,tonic_ratio_milli,coast_ratio_milli,tonic_ns,coast_ns]` |
+| `X` | Processing settings identifier (gui/iot) | `@3,level,shift_up,shift_down,peak_delta,history_n` — startup/change announcement |
 
 ## 3. Packet fields
 
@@ -321,45 +331,53 @@ placed back to back, so lost batches are not visible.
 
 One packet per decomposed batch. In debug transmit mode it follows the `S`
 packet of the same batch; in payload-only mode the `D` header is the only
-timing source. The header is the same `@1` format as `S`, but `count` is the
-number of component values that follow — **twice** the decomposed sample
-count, because tonic and phasic are interleaved (oldest sample first, each
-pair `tonic_nS,phasic_nS`):
+timing source. The header is the same `@1` capture format as `S`, but `count`
+is the number of component values that follow — **twice** the decomposed
+sample count, because tonic and phasic are interleaved (oldest sample first,
+each pair `tonic_nS,phasic_nS`). A valid batch then carries the batch's
+confirmed phasic peaks: their count, then one signed batch-relative sample
+index per peak maximum (negative = the maximum lies in an earlier batch):
 
 ```text
-D,@1,batch_id,end_ms,fs_hz,current_code,count,t0_nS,p0_nS,t1_nS,p1_nS,...\n
+D,@2,batch_id,end_ms,fs_hz,current_code,count,t0_nS,p0_nS,t1_nS,p1_nS,...,peak_count,i0,...
 ```
 
 Tonic is the device's exponential moving mean of the conductance in nS
 (2^shift-sample windows, see `X`), in the same 0–65535 range as `S`;
 phasic = conductance − tonic is signed decimal
-(e.g. `-42`). Skipped/invalid decomposition has count 0 and no components.
-The GUI stamps each valid pair like an
+(e.g. `-42`). Skipped/invalid decomposition has count 0 and no components
+(and no peaks). The GUI stamps each valid pair like an
 `S` sample of the same batch and offers the components as the **Device tonic
-component** / **Device phasic component** signals.
+component** / **Device phasic component** signals; the peak indices become
+**Device peaks** markers on the same time axis.
 
 BLE line length: a worst-case D line is approximately 64 + 13·N characters
 (about 4 kB at N=300), and the longest S line (N=2048) about 12.4 kB. The
 Arduino forwarder (FW 1.2) and its `protocol.py` accept lines up to 13312 bytes;
 the direct UART serialization is streamed and has no fixed line buffer.
 
-### F — Batch features (gui/iot, processing level 2)
+### F — Window features (gui/iot, processing level 2)
 
-Use the authoritative `F,@3` header/status/count contract above. Exactly one
+Use the authoritative `F,@4` header/status/count contract above. Exactly one
 result per handled batch, valid or invalid, follows D in debug mode; normal
 mode emits F alone after metadata. Both modes use capture end, never receipt
-time. Only status 0 has the following three payload values, raw sums so the
-device needs no division:
+time. Only status 0 has the following four payload values — the classifier's
+features, computed by the device itself:
 
 | Position | Entry | Meaning / units |
 |---|---|---|
-| 1 | `peak_count` | Phasic peaks confirmed in this batch. A peak counts when the phasic rises at least `peak_delta` nS above the preceding valley and then falls at least `peak_delta` below the peak; it is counted in the batch where that fall happens. |
-| 2 | `amplitude_sum` | Sum of those peaks' valley-to-peak rises, nS. |
-| 3 | `tonic_delta` | Tonic at the end of this batch minus tonic at the end of the previous one (or at this batch's first sample after a restart), nS. Signed. |
+| 1 | `tonic_ratio_milli` | Tonic at the window's end divided by the mean of the previous `history_n` windows' tonics, in thousandths (1000 = unchanged; saturated uint32). |
+| 2 | `coast_ratio_milli` | The same ratio for the coastline — the window's sum of \|g[i] − g[i−1]\| in nS — against the mean of the previous windows' coastlines. |
+| 3 | `tonic_ns` | Tonic at the end of this window, nS (uint16). |
+| 4 | `coast_ns` | Coastline over this window, nS (uint32). |
 
-The GUI derives peak rate = peak_count · fs_hz / sample_count (Hz), mean peak
-amplitude = amplitude_sum / peak_count (0 without peaks, nS) and tonic slope =
-tonic_delta · fs_hz / sample_count (nS/s).
+The history restarts whenever the processing settings change or a batch is
+invalid; the first window after a restart reports 1000/1000. The GUI plots
+the ratios directly (units ×, 1 = unchanged) and, when a classification model
+trained on these two features is loaded, classifies them as-is: the device
+computed the features, the GUI only runs the SVM. At levels 0/1 the GUI
+performs the missing steps itself (raw samples or the D decomposition, using
+a host mirror of the firmware's own code).
 
 ### X — Processing settings identifier (gui/iot, processing level ≥ 1)
 
@@ -367,12 +385,11 @@ One-shot packet sent at startup and before the first data packet computed with
 new processing settings after a live (JTAG) parameter change, so the GUI can
 attribute the following values to the right settings. Unrelated to the demo's
 dLC buffer-loss `X` packet. The values mirror the applied configuration: the
-rising and falling tonic window shifts (window 2^shift samples) always; from
-level 2 on also the peak threshold (nS):
+rising and falling tonic window shifts (window 2^shift samples), the peak
+threshold (nS), and the number of windows the level-2 ratios compare with:
 
 ```text
-X,@2,1,<shift_up>,<shift_down>               (level 1)
-X,@2,2,<shift_up>,<shift_down>,<peak_delta>  (level 2)
+X,@3,<level>,<shift_up>,<shift_down>,<peak_delta>,<history_n>
 ```
 
 ## 4. How a dLC event byte is formed

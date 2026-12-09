@@ -22,8 +22,8 @@ def make_gui(**extra):
         applied_mode=0, applied_dlc=False, applied_sampling_hz=0.0,
         applied_supply_hz=0.0, applied_current_ua=0.0,
         batch_markers=[], recorded=[], samples=[],
-        feature_times=[], feature_rate_hz=[], feature_amplitude_ns=[],
-        feature_slope_ns_s=[], applied_feature_config=None,
+        feature_times=[], feature_tonic_ratio=[], feature_coast_ratio=[],
+        feature_tonic_ns=[], feature_coast_ns=[], applied_feature_config=None,
         decomp_times=[], decomp_tonic_ns=[], decomp_phasic_ns=[],
         feature_ids=[], decomp_ids=[],
         iot_debug_stamps={}, iot_feature_last_id=None,
@@ -246,8 +246,9 @@ class BatchMarkerSnapshotTests(unittest.TestCase):
         panel.dlc_interpolation = SimpleNamespace(get=lambda: "ZOH")
         panel.compare_dlc = SimpleNamespace(get=lambda: False)
         panel.batch_markers = [1.0, 2.0]
-        panel.feature_times, panel.feature_rate_hz = [], []
-        panel.feature_amplitude_ns, panel.feature_slope_ns_s = [], []
+        panel.feature_times = []
+        panel.feature_tonic_ratio, panel.feature_coast_ratio = [], []
+        panel.feature_tonic_ns, panel.feature_coast_ns = [], []
         panel.loaded_recording = None
         return panel
 
@@ -255,7 +256,7 @@ class BatchMarkerSnapshotTests(unittest.TestCase):
         panel = self.panel()
         # The workspace passes the split signal names of the requested rows.
         shown = panel.plot_snapshot(("batch_marker",))
-        self.assertEqual([(t, label) for t, label, _color in shown.get_markers(0.5, 1.5)], [(1.0, "batch")])
+        self.assertEqual([(t, label) for t, label, _color, _signal in shown.get_markers(0.5, 1.5)], [(1.0, "batch")])
         hidden = panel.plot_snapshot(())
         self.assertEqual(hidden.get_markers(0.0, 10.0), [])
 
@@ -263,7 +264,7 @@ class BatchMarkerSnapshotTests(unittest.TestCase):
         panel = self.panel()
         shown = panel.plot_snapshot(("batch_marker",))
         panel.batch_markers.append(3.0)
-        self.assertEqual([t for t, _label, _color in shown.get_markers(0.0, 10.0)], [1.0, 2.0])
+        self.assertEqual([t for t, _label, _color, _signal in shown.get_markers(0.0, 10.0)], [1.0, 2.0])
 
 
 class AlignedSnapshotTests(unittest.TestCase):
@@ -283,13 +284,14 @@ class AlignedSnapshotTests(unittest.TestCase):
         panel.dlc_interpolation = SimpleNamespace(get=lambda: "ZOH")
         panel.compare_dlc = SimpleNamespace(get=lambda: False)
         panel.batch_markers = [0.2]
-        panel.feature_times, panel.feature_rate_hz = [], []
-        panel.feature_amplitude_ns, panel.feature_slope_ns_s = [], []
+        panel.feature_times = []
+        panel.feature_tonic_ratio, panel.feature_coast_ratio = [], []
+        panel.feature_tonic_ns, panel.feature_coast_ns = [], []
         panel.loaded_recording = None
         panel.first_sample_clock = 1000.0  # device clock origin vs. workspace's
         snapshot = panel.plot_snapshot(("batch_marker",))
         aligned = AlignedSnapshot(snapshot, 500.0)  # origin offset: 1000 − 500
-        self.assertEqual([t for t, _label, _color in aligned.get_markers(0.0, 1000.0)],
+        self.assertEqual([t for t, _label, _color, _signal in aligned.get_markers(0.0, 1000.0)],
                          [500.2])
         series = aligned.get_series(0.0, 1000.0)
         self.assertEqual(series["conductance_uS"]["times"], [500.1])
@@ -381,30 +383,31 @@ class ControlGroupTests(unittest.TestCase):
 class FeaturePacketTests(unittest.TestCase):
     """gui/iot F feature packets and X one-shot feature identifiers."""
 
-    def test_feature_sums_are_converted_to_natural_units(self):
+    def test_feature_ratios_and_window_values_are_stored(self):
         gui = make_gui(first_sample_clock=None)
-        # 20 samples at 10 Hz (2 s): 3 peaks with rises summing to 450 nS and
-        # a tonic change of -30 nS -> 1.5 peaks/s, 150 nS mean, -15 nS/s.
+        # Ratios arrive in thousandths (1000 = unchanged) next to the raw
+        # window values (nS) they were computed from.
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "F,@3,1,2000,10,8,20,0,6,3,450,-30,2,9,15", 102.0))
-        self.assertEqual(gui.feature_rate_hz, [1.5])
-        self.assertEqual(gui.feature_amplitude_ns, [150.0])
-        self.assertEqual(gui.feature_slope_ns_s, [-15.0])
+            gui, "F,@4,1,2000,10,8,20,0,4,1250,830,9000,450", 102.0))
+        self.assertEqual(gui.feature_tonic_ratio, [1.25])
+        self.assertEqual(gui.feature_coast_ratio, [0.83])
+        self.assertEqual(gui.feature_tonic_ns, [9000.0])
+        self.assertEqual(gui.feature_coast_ns, [450.0])
 
     def test_device_peaks_become_markers_on_the_batch_samples(self):
         gui = make_gui(first_sample_clock=None)
-        # Batch 7 (10 samples at 10 Hz) is placed by its S packet; its F
-        # reports peaks at sample 3 and at the last sample of batch 6.
-        values = ",".join("500" for _ in range(10))
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, f"S,@1,7,1000,10,4,10,{values}", 101.0))
+        # Batch 7 (10 samples at 10 Hz) is placed by its D packet; it reports
+        # peaks at sample 3 and at the last sample of the previous batch
+        # (index -1). The stamps walk back from the batch end (1.0 s) in
+        # 0.1 s steps, like the plotted samples.
+        values = ",".join("500,0" for _ in range(10))
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "F,@3,7,1000,10,4,10,0,5,2,300,0,3,-1", 101.1))
-        sample_times = [kwargs["elapsed_s"] for _args, kwargs in gui.recorded]
-        self.assertAlmostEqual(gui.device_peak_times[1], sample_times[3])
-        self.assertAlmostEqual(gui.device_peak_times[0], sample_times[0] - (sample_times[1] - sample_times[0]))
+            gui, f"D,@2,7,1000,10,4,20,{values},2,3,-1", 101.0))
+        self.assertAlmostEqual(gui.device_peak_times[0], 0.0)  # index -1
+        self.assertAlmostEqual(gui.device_peak_times[1], 0.4)  # index 3
         # A batch without peaks adds no markers.
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, f"F,@3,8,2000,10,4,10,0,3,0,0,0", 102.0))
+            gui, f"D,@2,8,2000,10,4,20,{values},0", 102.0))
         self.assertEqual(len(gui.device_peak_times), 2)
 
     def test_device_peak_markers_only_when_requested(self):
@@ -415,32 +418,33 @@ class FeaturePacketTests(unittest.TestCase):
                                 batch_markers=[1.0], device_peak_times=[0.5, 1.5]).items():
             setattr(panel, name, value)
         shown = panel.plot_snapshot(("device_peak_marker",)).get_markers(0.0, 10.0)
-        self.assertEqual([(t, label) for t, label, _color in shown], [(0.5, "peak"), (1.5, "peak")])
+        self.assertEqual([(t, label) for t, label, _color, _signal in shown], [(0.5, "peak"), (1.5, "peak")])
         both = panel.plot_snapshot(("device_peak_marker", "batch_marker")).get_markers(1.0, 2.0)
-        self.assertEqual(sorted(label for _t, label, _c in both), ["batch", "peak"])
+        self.assertEqual(sorted(label for _t, label, _c, _signal in both), ["batch", "peak"])
         self.assertEqual(panel.plot_snapshot(()).get_markers(0.0, 10.0), [])
 
-    def test_batch_without_peaks_has_zero_amplitude(self):
+    def test_flat_window_keeps_its_raw_values(self):
         gui = make_gui(first_sample_clock=None)
+        # A constant window: ratios 1 (1000 milli), coastline 0 nS.
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "F,@3,1,1000,10,8,10,0,3,0,0,4", 101.0))
-        self.assertEqual(gui.feature_rate_hz, [0.0])
-        self.assertEqual(gui.feature_amplitude_ns, [0.0])
-        self.assertEqual(gui.feature_slope_ns_s, [4.0])
+            gui, "F,@4,1,1000,10,8,10,0,4,1000,1000,1000,0", 101.0))
+        self.assertEqual(gui.feature_coast_ns, [0.0])
+        self.assertEqual(gui.feature_coast_ratio, [1.0])
 
     def test_feature_identifier_packet_is_one_shot_metadata(self):
         gui = make_gui(first_sample_clock=100.0)
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "X,@2,2,9,6,10", 100.1))
-        self.assertEqual(gui.applied_feature_config, (9, 6, 10))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "X,@3,2,9,6,10,8", 100.1))
+        self.assertEqual(gui.applied_feature_config, (9, 6, 10, 8))
         self.assertEqual(gui.feature_times, [])  # no feature values from X
 
     def test_malformed_feature_packets_are_consumed_and_dropped(self):
         # Like the other packet handlers: bad lines are logged and swallowed,
         # they never reach the CSV or the plots.
         gui = make_gui(first_sample_clock=100.0)
-        for bad in ("F,625,405,7200",                       # legacy, unversioned
-                    "F,@2,1,1000,10,8,10,0,3,625,405,7200",  # previous format
-                    "F,@3,1,1000,10,8,10,0,3,11,405,0"):     # more peaks than samples
+        for bad in ("F,625,405,7200",                          # legacy, unversioned
+                    "F,@3,1,1000,10,8,10,0,3,625,405,7200",    # previous format
+                    "F,@4,1,1000,10,8,10,0,3,625,405,7200",    # three values
+                    "F,@4,1,1000,10,8,10,0,4,625,405,72000,-1"):  # bad tonic
             self.assertTrue(VCOGui._handle_acquisition_line(gui, bad, 101.0))
         # A three-field X is the demo dLC buffer-loss packet: the gui/iot
         # handler declines it so the dLC handler still sees it.
@@ -457,7 +461,7 @@ class DecompositionPacketTests(unittest.TestCase):
         # represent one sample, so the batch covers 0.3 s and the per-sample
         # stamps walk backwards from the batch end in 0.1 s steps.
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "D,@1,7,1000,10,8,6,1000,-50,1001,30,1000,0", 100.6))
+            gui, "D,@2,7,1000,10,8,6,1000,-50,1001,30,1000,0,0", 100.6))
         # First batch anchors device time to the arrival clock: end = 0.3 s
         # elapsed (arrival minus the 0.3 s batch), stamps walk back in 0.1 s
         # steps.
@@ -476,7 +480,7 @@ class DecompositionPacketTests(unittest.TestCase):
             VCOGui._handle_acquisition_line(
                 gui, f"S,@1,{index},{(index + 1) * 1000},10,8,1,1000", 100.0 + index)
         VCOGui._handle_acquisition_line(gui, "S,@1,0,1000,10,8,2,1000,1000", 140.0)
-        VCOGui._handle_acquisition_line(gui, "D,@1,0,1000,10,8,4,990,10,991,9", 140.01)
+        VCOGui._handle_acquisition_line(gui, "D,@2,0,1000,10,8,4,990,10,991,9,0", 140.01)
         s_times = [kwargs["elapsed_s"] for _args, kwargs in gui.recorded[-2:]]
         for d_time, s_time in zip(gui.decomp_times, s_times):
             self.assertAlmostEqual(d_time, s_time)
@@ -485,12 +489,12 @@ class DecompositionPacketTests(unittest.TestCase):
     def test_skipped_decomposition_batch_is_observed_without_components(self):
         """A count-0 D packet is real capture identity, not empty success."""
         gui = make_gui(first_sample_clock=None)
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "D,@1,7,1000,10,8,0", 100.5))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "D,@2,7,1000,10,8,0,0", 100.5))
         self.assertEqual(gui.decomp_times, [])
         # The next batch follows at its device time, contiguous with the
         # skipped one (no gap, no double-wide 0-value window).
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "D,@1,8,1100,10,8,2,500,10", 100.8))
+            gui, "D,@2,8,1100,10,8,2,500,10,0", 100.8))
         self.assertEqual(len(gui.decomp_times), 1)
         self.assertAlmostEqual(gui.decomp_times[0], 0.1)
         self.assertEqual(gui.segment_id, 5)  # id 7 was observed: no gap
@@ -501,31 +505,31 @@ class DecompositionPacketTests(unittest.TestCase):
         # is legal and must not be rejected.
         gui = make_gui(first_sample_clock=None)
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "D,@1,9,300,10,8,2,500,-2000000", 100.5))
+            gui, "D,@2,9,300,10,8,2,500,-2000000,0", 100.5))
         self.assertEqual(gui.decomp_phasic_ns, [-2000000.0])
         # But out-of-range values in either lane are rejected: the packet
         # is consumed (logged and dropped), never plotted.
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "D,@1,10,400,10,8,2,-1,0", 100.6))
+            gui, "D,@2,10,400,10,8,2,-1,0,0", 100.6))
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "D,@1,11,500,10,8,2,70000,0", 100.7))
+            gui, "D,@2,11,500,10,8,2,70000,0,0", 100.7))
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "D,@1,12,600,10,8,2,500,4000000000", 100.8))
+            gui, "D,@2,12,600,10,8,2,500,4000000000,0", 100.8))
         self.assertEqual(len(gui.decomp_times), 1)
 
     def test_decomposition_batch_size_change_keeps_sample_spacing(self):
         gui = make_gui(first_sample_clock=None)
         # Two 2-sample batches (0.2 s each) then a 4-sample batch: stamps must
         # always step 1/rate, never 2/rate, regardless of the batch length.
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "D,@1,1,200,10,8,4,500,0,500,0", 100.5))
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "D,@1,2,400,10,8,4,500,0,500,0", 100.8))
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "D,@1,3,800,10,8,8,500,0,500,0,500,0,500,0", 101.2))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "D,@2,1,200,10,8,4,500,0,500,0,0", 100.5))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "D,@2,2,400,10,8,4,500,0,500,0,0", 100.8))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "D,@2,3,800,10,8,8,500,0,500,0,500,0,500,0,0", 101.2))
         self.assertEqual([round(t, 6) for t in gui.decomp_times],
                          [round(t, 6) for t in (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)])
 
     def test_late_or_duplicate_batch_does_not_duplicate_samples(self):
         gui = make_gui(first_sample_clock=None)
-        line = "D,@1,7,1000,10,8,2,500,10"
+        line = "D,@2,7,1000,10,8,2,500,10,0"
         self.assertTrue(VCOGui._handle_acquisition_line(gui, line, 100.5))
         # Same batch id again: the clock recognises it as a duplicate and
         # place() returns None -> dropped without touching the series.
@@ -535,18 +539,22 @@ class DecompositionPacketTests(unittest.TestCase):
 
     def test_malformed_decomposition_packets_are_consumed_and_dropped(self):
         gui = make_gui(first_sample_clock=100.0)
-        for bad in ("D,@1,7,1000,10,8,2,500",                # count mismatch
-                    "D,@1,7,1000,10,8,3,500,10,600",         # odd count
-                    "D,@1,7,1000,10,300,2,500,10",           # current code > 255
-                    "D,@1,7,1000,10,8,2,500,4000000000",     # phasic beyond int32
-                    "D,@1,7,-1,10,8,2,500,10"):              # negative end_ms
+        for bad in ("D,@2,7,1000,10,8,2,500",                # peak count missing
+                    "D,@2,7,1000,10,8,2,500,10",             # peak indices missing
+                    "D,@2,7,1000,10,8,3,500,10,600,0",       # odd count
+                    "D,@2,7,1000,10,8,2,500,10,1",           # one index missing
+                    "D,@2,7,1000,10,8,2,500,10,2,0",         # two indices declared
+                    "D,@2,7,1000,10,8,2,500,10,1,1",         # index past the batch
+                    "D,@2,7,1000,10,300,2,500,10,0",         # current code > 255
+                    "D,@2,7,1000,10,8,2,500,4000000000,0",   # phasic beyond int32
+                    "D,@2,7,-1,10,8,2,500,10,0"):            # negative end_ms
             self.assertTrue(VCOGui._handle_acquisition_line(gui, bad, 101.0))
         self.assertEqual(gui.decomp_times, [])
 
     def test_decomposition_identifier_announces_tonic_windows(self):
         gui = make_gui(first_sample_clock=100.0)
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "X,@2,1,7,7", 100.1))
-        self.assertEqual(gui.applied_feature_config, (7, 7, None))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "X,@3,1,7,7,10,4", 100.1))
+        self.assertEqual(gui.applied_feature_config, (7, 7, 10, 4))
         self.assertEqual(gui.decomp_times, [])  # no values from X
 
     def test_demo_dlc_event_lines_are_not_claimed_as_decomposition(self):
@@ -567,16 +575,17 @@ class DecompositionPacketTests(unittest.TestCase):
 
     def test_versioned_settings_identifier_announces_level_and_values(self):
         gui = make_gui(first_sample_clock=100.0)
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "X,@2,1,7,7", 100.1))
-        self.assertEqual(gui.applied_feature_config, (7, 7, None))
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "X,@2,2,9,5,15", 100.2))
-        self.assertEqual(gui.applied_feature_config, (9, 5, 15))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "X,@3,1,7,7,10,2", 100.1))
+        self.assertEqual(gui.applied_feature_config, (7, 7, 10, 2))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "X,@3,2,9,5,15,8", 100.2))
+        self.assertEqual(gui.applied_feature_config, (9, 5, 15, 8))
         self.assertEqual(gui.decomp_times, [])  # settings, never values
         # Malformed versioned identifiers are consumed and dropped.
-        for bad in ("X,@2,1,7", "X,@2,3,7,7", "X,@2,0,7,7", "X,@2,2,7,7,0",
-                    "X,@2,1,16,7", "X,@2,1,7,-1"):
+        for bad in ("X,@3,1,7", "X,@3,3,7,7,10,2", "X,@3,0,7,7,10,2",
+                    "X,@3,2,7,7,0,2", "X,@3,1,16,7,10,2", "X,@3,1,7,-1,10,2",
+                    "X,@3,1,7,7,10,0", "X,@3,1,7,7,10,9", "X,@3,1,7,7,10,2,9"):
             self.assertTrue(VCOGui._handle_acquisition_line(gui, bad, 100.3))
-        self.assertEqual(gui.applied_feature_config, (9, 5, 15))
+        self.assertEqual(gui.applied_feature_config, (9, 5, 15, 8))
 
 
 class VersionedFeaturePacketTests(unittest.TestCase):
@@ -588,18 +597,20 @@ class VersionedFeaturePacketTests(unittest.TestCase):
         # receiver clock: the first batch (1 s of samples) ends where it
         # arrives, elapsed 1.0 s.
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "F,@3,42,5000,10,8,10,0,5,2,810,72,2,6", 100.5))
+            gui, "F,@4,42,5000,10,8,10,0,4,1250,1830,9000,450", 100.5))
         self.assertEqual(gui.feature_times, [1.0])
-        self.assertEqual(gui.feature_rate_hz, [2.0])
-        self.assertEqual(gui.feature_amplitude_ns, [405.0])
-        self.assertEqual(gui.feature_slope_ns_s, [72.0])
+        self.assertEqual(gui.feature_tonic_ratio, [1.25])
+        self.assertEqual(gui.feature_coast_ratio, [1.83])
+        self.assertEqual(gui.feature_tonic_ns, [9000.0])
+        self.assertEqual(gui.feature_coast_ns, [450.0])
         self.assertEqual(gui.first_sample_clock, gui.iot_feature_clock.origin)
 
     def test_features_only_stream_keeps_device_sample_spacing(self):
         gui = make_gui(first_sample_clock=None)
         for batch_id, end_ms in ((1, 1000), (2, 2000), (3, 3000)):
             self.assertTrue(VCOGui._handle_acquisition_line(
-                gui, f"F,@3,{batch_id},{end_ms},10,8,10,0,4,1,50,1,5", 100 + 0.4 * batch_id))
+                gui, f"F,@4,{batch_id},{end_ms},10,8,10,0,4,1000,1000,500,50",
+                100 + 0.4 * batch_id))
         # Arrivals are irregular (0.4 s apart, queueing behind each other);
         # the stamps follow the device capture times (1 s per 10-sample
         # batch at 10 Hz), so the feature pace stays physically correct.
@@ -609,12 +620,12 @@ class VersionedFeaturePacketTests(unittest.TestCase):
         gui = make_gui(first_sample_clock=100.0)
         for status in (1, 2, 3, 4):
             self.assertTrue(VCOGui._handle_acquisition_line(
-                gui, f"F,@3,4{status},5000,10,8,10,{status},0", 101.0))
+                gui, f"F,@4,4{status},5000,10,8,10,{status},0", 101.0))
         self.assertEqual(gui.feature_times, [])
-        self.assertEqual(gui.feature_rate_hz, [])
+        self.assertEqual(gui.feature_tonic_ratio, [])
         # A valid batch after the invalid ones still plots.
         self.assertTrue(VCOGui._handle_acquisition_line(
-            gui, "F,@3,50,5000,10,8,10,0,3,0,0,0", 101.1))
+            gui, "F,@4,50,5000,10,8,10,0,4,1000,1000,500,0", 101.1))
         self.assertEqual(len(gui.feature_times), 1)
 
     def test_debug_pair_uses_shared_batch_identity_despite_delay(self):
@@ -626,19 +637,19 @@ class VersionedFeaturePacketTests(unittest.TestCase):
         batch_end = gui.batch_markers[-1]
         # Batch 8 completes and its F overtakes batch 7's delayed F.
         self.assertTrue(VCOGui._handle_acquisition_line(gui, f"S,@1,8,2000,10,4,10,{values}", 100.9))
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "F,@3,8,2000,10,4,10,0,4,1,50,1,5", 100.95))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "F,@4,8,2000,10,4,10,0,4,1000,1000,50,5", 100.95))
         # Batch 7's F finally arrives: it must take batch 7's stamp (device
         # time 1.0 s), not its late arrival time.
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "F,@3,7,1000,10,4,10,0,5,2,810,72,2,6", 101.4))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "F,@4,7,1000,10,4,10,0,4,1200,810,9000,450", 101.4))
         stamps = sorted(gui.feature_times)
         self.assertEqual([round(t, 6) for t in stamps],
                          [round(t, 6) for t in sorted([batch_end, gui.batch_markers[-1]])])
         delayed_index = gui.feature_times.index(stamps[0])
-        self.assertEqual(gui.feature_rate_hz[delayed_index], 2.0)
+        self.assertEqual(gui.feature_coast_ratio[delayed_index], 0.81)
 
     def test_duplicate_feature_packet_is_plotted_once(self):
         gui = make_gui(first_sample_clock=None)
-        line = "F,@3,42,5000,10,8,10,0,5,2,810,72,2,6"
+        line = "F,@4,42,5000,10,8,10,0,4,1250,1830,9000,450"
         self.assertTrue(VCOGui._handle_acquisition_line(gui, line, 100.5))
         self.assertTrue(VCOGui._handle_acquisition_line(gui, line, 100.7))
         self.assertEqual(len(gui.feature_times), 1)
@@ -647,10 +658,10 @@ class VersionedFeaturePacketTests(unittest.TestCase):
         gui = make_gui()
         values = ",".join("500" for _ in range(10))
         self.assertTrue(VCOGui._handle_acquisition_line(gui, f"S,@1,90,30000,10,4,10,{values}", 100.5))
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "F,@3,90,30000,10,4,10,0,4,1,50,1,5", 100.6))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "F,@4,90,30000,10,4,10,0,4,1000,1000,50,5", 100.6))
         # Firmware restarts: batch ids reset and the clock re-anchors.
         self.assertTrue(VCOGui._handle_acquisition_line(gui, f"S,@1,0,1000,10,4,10,{values}", 105.0))
-        self.assertTrue(VCOGui._handle_acquisition_line(gui, "F,@3,0,1000,10,4,10,0,5,2,120,1,2,6", 105.1))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "F,@4,0,1000,10,4,10,0,4,1100,1020,9000,450", 105.1))
         self.assertEqual(len(gui.feature_times), 2)
         # The restarted batch's stamp sits after the restart, not at a stale
         # pre-reboot stamp.
@@ -684,9 +695,10 @@ class DOnlyFOnlyStreamTests(unittest.TestCase):
         panel.loaded_recording = None
         panel.first_sample_clock = 100.0
         panel.feature_times = list(feature_times)
-        panel.feature_rate_hz = [1.0] * len(panel.feature_times)
-        panel.feature_amplitude_ns = [2.0] * len(panel.feature_times)
-        panel.feature_slope_ns_s = [3.0] * len(panel.feature_times)
+        panel.feature_tonic_ratio = [1.0] * len(panel.feature_times)
+        panel.feature_coast_ratio = [2.0] * len(panel.feature_times)
+        panel.feature_tonic_ns = [3.0] * len(panel.feature_times)
+        panel.feature_coast_ns = [4.0] * len(panel.feature_times)
         panel.decomp_times = list(decomp_times)
         panel.decomp_tonic_ns = [500.0] * len(panel.decomp_times)
         panel.decomp_phasic_ns = [10.0] * len(panel.decomp_times)
@@ -695,7 +707,8 @@ class DOnlyFOnlyStreamTests(unittest.TestCase):
     def test_f_only_stream_is_visible_and_advances_the_timeline(self):
         panel = self.panel_with(feature_times=[1.0, 2.0])
         series = panel.plot_snapshot(()).get_series(0.0, 10.0)
-        self.assertEqual(series["peak_rate_hz"]["times"], [1.0, 2.0])
+        self.assertEqual(series["tonic_ratio"]["times"], [1.0, 2.0])
+        self.assertEqual(series["coastline_ratio"]["values"], [2.0, 2.0])
         snapshot = panel.plot_snapshot(())
         self.assertEqual(snapshot.latest, 2.0)  # navigation follows the features
         # The revision tuple carries the feature/decomp counts (positions 1
@@ -713,6 +726,34 @@ class DOnlyFOnlyStreamTests(unittest.TestCase):
         # No conductance is invented from the D packet: the desktop trace of
         # that signal stays empty (device results stay distinct).
         self.assertEqual(series["conductance_uS"]["values"], [])
+
+
+class DeviceOnlySaveTests(unittest.TestCase):
+    """A D/F-only stream (no raw S samples) must still save and reload."""
+
+    def test_workspace_round_trip_without_raw_samples(self):
+        import tempfile
+        from gui.common.session import read_session, write_session
+        from gui.sdk.heepidermis.recording import read_recording
+
+        panel_obj = VCOGui.__new__(VCOGui)
+        panel_obj.samples, panel_obj.offset_uv = [], 0
+        panel_obj.feature_times, panel_obj.decomp_times = [1.0, 2.0], []
+        panel_obj._configuration_snapshot = lambda: {}
+        self.assertTrue(panel_obj.has_device_signals())
+        snapshot = panel_obj.recording_snapshot()
+        self.assertEqual(snapshot["count"], 0)
+        signals = [{"device": "heepidermis", "signal": "tonic_ratio", "unit": "",
+                    "data": {"times": [1.0, 2.0], "values": [1.2, 1.1], "segments": [0, 0]}}]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "device_only.csv"
+            write_session(path, {"version": 1, "workspace": {}}, {"heepidermis": snapshot},
+                          signals, [], True)
+            _directory, _config, _files, extra = read_session(
+                path, {"heepidermis": lambda name: read_recording(name, allow_empty=True)})
+            self.assertEqual(extra["device_signals"]["heepidermis"]["tonic_ratio"]["values"],
+                             [1.2, 1.1])
+            _directory.cleanup()
 
 
 class SerialCapturePathTests(unittest.TestCase):
@@ -735,21 +776,21 @@ class SerialCapturePathTests(unittest.TestCase):
         # Debug pair (S then F of batch 1) plus a payload-only D stream and
         # the versioned settings identifier. In preview mode nothing is
         # written to disk; the parser state must simply exist and advance.
-        capture.feed("X,@2,1,7,7", 100.0)
+        capture.feed("X,@3,1,7,7,10,2", 100.0)
         capture.feed("S,@1,1,1000,10,4,3,1000,1000,1000", 100.5)
-        capture.feed("F,@3,1,1000,10,4,3,0,6,3,405,0,0,1,2", 100.6)
-        capture.feed("D,@1,2,1100,10,4,2,1000,-5", 100.7)
-        self.assertEqual(capture.applied_feature_config, (7, 7, None))
+        capture.feed("F,@4,1,1000,10,4,3,0,4,1250,830,9000,450", 100.6)
+        capture.feed("D,@2,2,1100,10,4,2,1000,-5,0", 100.7)
+        self.assertEqual(capture.applied_feature_config, (7, 7, 10, 2))
         # SerialCapture keeps only the latest two samples by design (the CSV
         # is the durable record); all three S samples were parsed.
         self.assertEqual(len(capture.samples), 2)
         self.assertEqual(len(capture.feature_times), 1)
         self.assertEqual(len(capture.decomp_times), 1)
-        self.assertEqual(capture.feature_rate_hz, [10.0])
+        self.assertEqual(capture.feature_coast_ns, [450.0])
         # The demo dLC buffer-loss X is still declined by the batch parser
         # and consumed by the dLC handler instead of raising.
         capture.feed("X,123456,64", 100.8)
-        self.assertEqual(capture.applied_feature_config, (7, 7, None))
+        self.assertEqual(capture.applied_feature_config, (7, 7, 10, 2))
 
 
 class SectionStateTests(unittest.TestCase):

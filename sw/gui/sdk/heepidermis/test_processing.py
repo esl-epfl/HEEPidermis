@@ -178,11 +178,11 @@ class DLCInterpolationTests(unittest.TestCase):
 
         width, time_bits = Value("1"), Value("6")
         gui = SimpleNamespace(dlc_width=width, dlc_time_bits=time_bits,
-                              use_dlc=Value(True))
-        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 0, 6))
+                              use_dlc=Value(True), dlc_hysteresis=Value(False))
+        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 0, 6, False))
         self.assertEqual(time_bits.get(), "6")
         width.set("128")
-        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 7, 6))
+        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 7, 6, False))
         self.assertEqual(time_bits.get(), "6")
 
     def test_uart_legend_only_describes_selected_mode(self):

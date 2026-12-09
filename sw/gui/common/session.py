@@ -23,7 +23,8 @@ ANNOTATION_COLUMNS = ("annotation_color", "annotation_description", "annotation_
 # Computed on the device and absent from the native sample columns, so they are
 # restored from their exported signal rows.
 DEVICE_SIGNALS = ("device_tonic_ns", "device_phasic_ns",
-                  "peak_rate_hz", "peak_amplitude_ns", "tonic_slope_ns_s")
+                  "tonic_ratio", "coastline_ratio", "window_tonic_ns",
+                  "window_coastline_ns")
 
 
 def metadata_path(path):

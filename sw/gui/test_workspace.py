@@ -745,6 +745,90 @@ class RenderFrameTests(unittest.TestCase):
         self.assertEqual([(3.0, 1.0)], spline_points([(3.0, 1.0)]))  # Too short.
 
 
+class FeatureMapTests(unittest.TestCase):
+    """The 2-D ratio map at the bottom of the plot column."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        with patch.object(app, "WORKSPACE_CONFIG",
+                          Path(self.temporary.name) / "ws.json"):
+            self.workspace = app.Workspace(self.root)
+
+    @staticmethod
+    def series(times, tonics, coasts):
+        return {"heepidermis:tonic_ratio": {"times": times, "values": tonics},
+                "heepidermis:coastline_ratio": {"times": times, "values": coasts}}
+
+    def test_points_come_from_the_ratio_series(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        payload = ws._compute_feature_map(self.series([1.0, 2.0, 31.0], [1.0, 1.2, 1.4],
+                                                      [1.0, 0.8, 1.1]))
+        # The point at 31 s is outside the viewport window.
+        self.assertEqual(payload["points"], [(1.0, 1.0), (1.2, 0.8)])
+
+    def test_cursor_selects_the_current_window(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        ws.viewport.cursor = 1.9
+        payload = ws._compute_feature_map(self.series([1.0, 2.0], [1.0, 1.2], [1.0, 0.8]))
+        self.assertEqual(payload["current"], (1.2, 0.8))
+        ws.viewport.cursor = None  # Live mode: the latest window.
+        payload = ws._compute_feature_map(self.series([1.0, 2.0], [1.0, 1.2], [1.0, 0.8]))
+        self.assertEqual(payload["current"], (1.2, 0.8))
+
+    def test_current_marker_survives_ints_and_out_of_range_cursors(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        series = self.series([1.0, 2.0, 3.0], [1, 2, 3], [1.5, 2.5, 3.5])  # ints too
+        ws.viewport.cursor = 2.5   # inside the window ending at 3 s
+        self.assertEqual(ws._compute_feature_map(series)["current"], (3.0, 3.5))
+        ws.viewport.cursor = 99.0  # beyond the data: the latest window
+        self.assertEqual(ws._compute_feature_map(series)["current"], (3.0, 3.5))
+        ws.viewport.cursor = -5.0  # before the data: the first window (ends after it)
+        self.assertEqual(ws._compute_feature_map(series)["current"], (1.0, 1.5))
+
+    def test_discard_regions_are_not_plotted(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        ws.viewport.cursor = None
+        ws.annotations = [SimpleNamespace(category="Discard", time=1.5, end=2.5),
+                          SimpleNamespace(category="Marker", time=3.0, end=None)]
+        payload = ws._compute_feature_map(self.series([1.0, 2.0, 3.0], [1.0, 9.0, 1.2],
+                                                      [1.0, 9.0, 1.1]))
+        self.assertEqual(payload["points"], [(1.0, 1.0), (1.2, 1.1)])  # 2 s dropped
+
+    def test_boundary_comes_from_the_classification_model(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        ws.panels["classification"] = SimpleNamespace(
+            decision_boundary=lambda: (-1.0, 1.0, 0.0))
+        payload = ws._compute_feature_map(self.series([1.0], [1.2], [0.8]))
+        self.assertEqual(payload["boundary"], (-1.0, 1.0, 0.0))
+        ws.panels["classification"] = SimpleNamespace(decision_boundary=lambda: None)
+        self.assertIsNone(ws._compute_feature_map(self.series([1.0], [1.2], [0.8]))["boundary"])
+
+    def test_missing_ratio_series_hides_the_map(self):
+        ws = self.workspace
+        self.assertIsNone(ws._compute_feature_map({}))
+        self.assertIsNone(ws._compute_feature_map(
+            {"heepidermis:tonic_ratio": {"times": [1.0], "values": [1.0]}}))
+
+    def test_render_frame_hands_the_payload_to_the_heepidermis_panel(self):
+        ws = self.workspace
+        shown = []
+        ws.panels["heepidermis"] = SimpleNamespace(show_feature_map=shown.append)
+        payload = {"points": [(1.0, 1.0)], "current": (1.0, 1.0), "boundary": None}
+        ws._render_frame([{"feature_map": payload}], [])
+        ws._render_frame([{"row_key": (1, False), "times": [0.], "values": [1.],
+                           "name": "x"}], [])
+        self.assertEqual(shown, [payload, None])  # shown, then hidden
+
+
 class MovingMeanTests(unittest.TestCase):
     """The signal-table MA column smooths display values only."""
 

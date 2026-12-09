@@ -37,19 +37,19 @@ def classification_modules():
         if str(ROOT) not in sys_path():
             sys_path().insert(0, str(ROOT))
         from sw.classification.classification.features_to_classification import (
-            classify_features, leave_one_person_out, load_model, save_model, train_svm)
+            classify_features, leave_one_person_out, load_model, plane_margins, save_model, train_svm)
         from sw.classification.conversion.data_to_conductance_S import (
             data_to_conductance_S, normalized_conductance)
         from sw.classification.datasets.io import load_dataset
         from sw.classification.features.extract import (
             extract_features, extraction_options, feature_unit)
         from sw.classification.features.features import (
-            FEATURE_NAMES, GUI_DECOMPOSITION_FEATURES, MIST_LINEAR_FEATURES)
+            DEVICE_RATIO_FEATURES, FEATURE_NAMES, GUI_DECOMPOSITION_FEATURES, MIST_LINEAR_FEATURES)
         from sw.classification.plots import _merged_spans, display_transform
         from sw.classification.tools.timeseries import Timeseries
         from sw.classification.tools.ts_params import (
             TSP_ADAPTIVE_SIGMAS, TSP_ADAPTIVE_THRESHOLD, TSP_DECISION, TSP_MAGNITUDE,
-            TSP_UNITS, TSP_WINDOW_S)
+            TSP_PROCESSING, TSP_SUBJECT, TSP_UNITS, TSP_VALID, TSP_WINDOW_S)
         _MODULES = SimpleNamespace(
             classify_features=classify_features, load_model=load_model,
             train_svm=train_svm, save_model=save_model, leave_one_person_out=leave_one_person_out,
@@ -59,10 +59,13 @@ def classification_modules():
             extract_features=extract_features, extraction_options=extraction_options,
             feature_unit=feature_unit,
             gui_features=GUI_DECOMPOSITION_FEATURES, setz_features=FEATURE_NAMES,
+            device_features=DEVICE_RATIO_FEATURES,
             mist_features=MIST_LINEAR_FEATURES,
             merged_spans=_merged_spans, display_transform=display_transform,
+            plane_margins=plane_margins,
             timeseries=Timeseries, tsp_magnitude=TSP_MAGNITUDE, tsp_units=TSP_UNITS,
             tsp_window=TSP_WINDOW_S, tsp_decision=TSP_DECISION,
+            tsp_subject=TSP_SUBJECT, tsp_valid=TSP_VALID, tsp_processing=TSP_PROCESSING,
             tsp_adaptive_threshold=TSP_ADAPTIVE_THRESHOLD, tsp_adaptive_sigmas=TSP_ADAPTIVE_SIGMAS)
     return _MODULES
 
@@ -116,37 +119,9 @@ def positive_spans(times, raw_margins, window_s, threshold=0.):
     return mods.merged_spans(spans)
 
 
-def compute_outputs(model, threshold, times, values, unit,
-                    window_s=None, step_s=None, sample_rate_Hz=None,
-                    adaptive_window_s=None, adaptive_sigmas=1.):
-    """One full live inference from a source series snapshot.
-
-    Returns a plain dict with the device's signals (display units) and the
-    POSITIVE spans, or raises
-    on unusable input. ``threshold`` overrides the model's stored threshold
-    (inference-time operating point, as in sw/classification main.py).
-    ``window_s``/``step_s``/``sample_rate_Hz``, when given, override the
-    windowing the model was trained with (its stored feature options);
-    overrides the extractor does not accept are ignored (the GUI-decomposition
-    features, for example, always analyze at the recording's own rate).
-    ``adaptive_window_s`` (seconds) enables the adaptive threshold: each
-    window is POSITIVE above the mean + ``adaptive_sigmas`` std of the
-    trailing window's raw margins instead of the constant ``threshold``.
-    """
-    mods = classification_modules()
-    threshold = float(threshold)
-    processing = dict(model["feature_options"])
-    names = tuple(model["feature_names"])
-    overrides = {"window_s": window_s, "step_s": step_s,
-                 "sample_rate_Hz": sample_rate_Hz}
-    overrides = {key: value for key, value in overrides.items()
-                 if value is not None and key in processing}
-    options = mods.extraction_options(processing, names)
-    options.update(overrides)
-    conductance = mods.data_to_conductance_S(input_timeseries("live", times, values, unit))
-    if processing.get("input_units") == "normalized":
-        conductance = mods.normalized_conductance(conductance)
-    features = mods.extract_features(conductance, names, **options)
+def _classify_and_format(mods, model, names, processing, overrides, features,
+                         threshold, adaptive_window_s, adaptive_sigmas):
+    """classify_features + the display dict every inference path returns."""
     # classify_features rejects feature settings that differ from the fitted
     # model; the windowing overrides are deliberate inference-time tuning, so
     # classify against a view of the model that records them.
@@ -190,12 +165,107 @@ def compute_outputs(model, threshold, times, values, unit,
     }
 
 
+def device_feature_series(series_map, names):
+    """The device's own feature windows from a snapshot's series, or None.
+
+    ``series_map`` is a device snapshot's get_series() result; when it
+    carries every requested feature (the gui/iot panel publishes
+    ``tonic_ratio`` and ``coastline_ratio`` per F packet), the paired
+    (times, values) series are returned for compute_outputs_from_features.
+    """
+    out = {}
+    for name in names:
+        data = series_map.get(name)
+        if (not data or not data.get("times")
+                or len(data.get("values", ())) != len(data["times"])):
+            return None
+        out[name] = (data["times"], data["values"])
+    return out
+
+
+def compute_outputs(model, threshold, times, values, unit,
+                    window_s=None, step_s=None, sample_rate_Hz=None,
+                    adaptive_window_s=None, adaptive_sigmas=1.):
+    """One full live inference from a source series snapshot.
+
+    Returns a plain dict with the device's signals (display units) and the
+    POSITIVE spans, or raises
+    on unusable input. ``threshold`` overrides the model's stored threshold
+    (inference-time operating point, as in sw/classification main.py).
+    ``window_s``/``step_s``/``sample_rate_Hz``, when given, override the
+    windowing the model was trained with (its stored feature options);
+    overrides the extractor does not accept are ignored (the GUI-decomposition
+    features, for example, always analyze at the recording's own rate).
+    ``adaptive_window_s`` (seconds) enables the adaptive threshold: each
+    window is POSITIVE above the mean + ``adaptive_sigmas`` std of the
+    trailing window's raw margins instead of the constant ``threshold``.
+    """
+    mods = classification_modules()
+    threshold = float(threshold)
+    processing = dict(model["feature_options"])
+    names = tuple(model["feature_names"])
+    overrides = {"window_s": window_s, "step_s": step_s,
+                 "sample_rate_Hz": sample_rate_Hz}
+    overrides = {key: value for key, value in overrides.items()
+                 if value is not None and key in processing}
+    options = mods.extraction_options(processing, names)
+    options.update(overrides)
+    conductance = mods.data_to_conductance_S(input_timeseries("live", times, values, unit))
+    if processing.get("input_units") == "normalized":
+        conductance = mods.normalized_conductance(conductance)
+    features = mods.extract_features(conductance, names, **options)
+    return _classify_and_format(mods, model, names, processing, overrides, features,
+                                threshold, adaptive_window_s, adaptive_sigmas)
+
+
+def compute_outputs_from_features(model, threshold, feature_series,
+                                  adaptive_window_s=None, adaptive_sigmas=1.):
+    """Classify the device's own features (no extraction on the host).
+
+    ``feature_series`` maps the model's feature names to (times, values)
+    series straight from the device's F packets: the device computed the
+    features, the GUI only runs the SVM. Windows the device reported as
+    invalid (no values) become NaN and are skipped, like everywhere else.
+    """
+    mods = classification_modules()
+    threshold = float(threshold)
+    names = tuple(model["feature_names"])
+    missing = [name for name in names if name not in feature_series]
+    if missing:
+        raise ValueError(f"Device features missing: {missing}")
+    first = feature_series[names[0]]
+    times = np.asarray(first[0], dtype=float)
+    if not len(times):
+        raise ValueError("The device has not reported any feature windows yet.")
+    processing = dict(model["feature_options"])
+    features = {}
+    for name in names:
+        feature_times, values = feature_series[name]
+        if len(feature_times) != len(times) or not np.array_equal(
+                np.asarray(feature_times, dtype=float), times):
+            raise ValueError("The device feature windows are not time-aligned.")
+        data = np.asarray(values, dtype=float)
+        ts = mods.timeseries(name, data, times)
+        ts.params[mods.tsp_subject] = "device"
+        ts.params[mods.tsp_processing] = processing
+        ts.params[mods.tsp_window] = float(processing.get("batch_samples", 0)) / float(
+            processing.get("fs_hz", 1) or 1)
+        valid = mods.timeseries(name, np.isfinite(data), times)
+        valid.params[mods.tsp_magnitude], valid.params[mods.tsp_units] = "validity", "1"
+        ts.params[mods.tsp_valid] = valid
+        features[name] = ts
+    return _classify_and_format(mods, model, names, processing, {}, features,
+                                threshold, adaptive_window_s, adaptive_sigmas)
+
+
 # ------------------------------------------------------------------ training
 
 def feature_sets_catalogue():
     """Named training feature lists, newest/most-aligned option first."""
     mods = classification_modules()
     return (
+        ("Device ratios (2) · HEEPidermis firmware features",
+         ("tonic_ratio", "coastline_ratio")),
         ("GUI decomposition (3) · same solver as the Features rows",
          tuple(mods.gui_features)),
         ("MIST linear (5) · Setz et al. 2010", tuple(mods.mist_features)),
@@ -204,9 +274,11 @@ def feature_sets_catalogue():
 
 
 def _extractor_kind(names):
-    """Which extractor a feature list selects ('gui', 'setz' or None)."""
+    """Which extractor a feature list selects ('device', 'gui', 'setz' or None)."""
     mods = classification_modules()
     names = set(names)
+    if names <= set(mods.device_features):
+        return "device"
     if names <= set(mods.gui_features):
         return "gui"
     if names <= set(mods.setz_features):
@@ -236,21 +308,30 @@ def model_summary(model):
         kind = _extractor_kind(names)
     except Exception:
         pass
-    if kind == "gui":
+    if kind == "device":
+        lines.append("Features computed by the HEEPidermis device itself (processing level 2); "
+                     "the host mirrors its firmware code only when the device sends raw samples")
+    elif kind == "gui":
         lines.append(f"Decomposition: GUI smoothness prior, λ {options.get('smoothing', '?')} · "
                      f"peak prominence {options.get('prominence_uS', '?')} µS "
                      "(identical to the workspace Features rows)")
     elif kind == "setz":
         lines.append("Extraction: Setz 2010 pipeline decomposition "
                      "(4 Hz resample, 5 Hz low-pass, 0.05 Hz high-pass)")
-    windowing = (f"Windows: {options.get('window_s', '?')} s every {options.get('step_s', '?')} s"
-                 + (f" · min coverage {options.get('min_coverage'):.0%}"
-                    if isinstance(options.get("min_coverage"), (int, float)) else "")
-                 + (f" · max gap {options.get('max_gap_s')} s"
-                    if "max_gap_s" in options else "")
-                 + (f" · input {options.get('input_units', 'S')}"
-                    if options.get("input_units") not in (None, "S") else ""))
-    lines.append(windowing)
+    if kind == "device":
+        lines.append(f"Windows: device batches of {options.get('batch_samples', '?')} samples "
+                     f"({float(options.get('batch_samples', 0)) / float(options.get('fs_hz', 1)):.1f} s)"
+                     f" · history {options.get('history_n', '?')} windows · SES shifts "
+                     f"{options.get('shift_up', '?')}/{options.get('shift_down', '?')}")
+    else:
+        windowing = (f"Windows: {options.get('window_s', '?')} s every {options.get('step_s', '?')} s"
+                     + (f" · min coverage {options.get('min_coverage'):.0%}"
+                        if isinstance(options.get('min_coverage'), (int, float)) else "")
+                     + (f" · max gap {options.get('max_gap_s')} s"
+                        if "max_gap_s" in options else "")
+                     + (f" · input {options.get('input_units', 'S')}"
+                        if options.get("input_units") not in (None, "S") else ""))
+        lines.append(windowing)
     return "\n".join(lines)
 
 

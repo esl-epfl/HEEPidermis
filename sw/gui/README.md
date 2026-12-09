@@ -154,7 +154,23 @@ stored in the workspace JSON sidecar and restored on load.
 ### Classification device (live SVM inference)
 
 The Classification device runs the `sw/classification` pipeline live on any
-device signal — it adds no hardware, it computes. Enable it like a device and
+device signal — it adds no hardware, it computes. It is **stage-aware**: it
+performs only the steps the device does not already provide.
+
+* Device reports **features** (gui/iot at level 2, F packets): a model
+  trained on the device's ratio features classifies them as-is — no host
+  extraction at all. The device's announced processing configuration (X
+  packet) must match the model's training settings; a mismatch is reported
+  instead of classified.
+* Device reports its **decomposition** (level 1, D packets): the GUI
+  reconstructs the conductance as tonic + phasic and runs the model's
+  extractor over it (for device-ratio models that is a host mirror of the
+  firmware's own C, bit-identical to the device).
+* Device sends **raw samples** (level 0, or any other device): the GUI
+  converts the source signal and extracts the model's features itself, as
+  always.
+
+Enable it like a device and
 it starts from the pipeline's current trained model
 (`sw/classification/outputs/svm.joblib`): kernel, feature list and trained
 settings fill the pane immediately. Use **Load…** to pick a different
@@ -196,7 +212,8 @@ ones the SVM decides on.
 The **Training** section can refit the SVM from a prepared dataset folder
 (the `sw/classification` `datasets/training` `.pkl`/`ann_*.pkl` pairs, made
 with `raw_to_timeseries.py`). Every training-affecting parameter is exposed:
-feature set (GUI decomposition, MIST linear, all 16 Setz statistics), window
+feature set (**Device ratios** — the gui/iot firmware's own features, **GUI
+decomposition**, MIST linear, all 16 Setz statistics), window
 size/step, minimum coverage, maximum gap, decomposition λ and peak
 prominence, conductance normalization (Setz extractor only), SVM kernel and
 C; the decision threshold is taken from the threshold field. **Retrain SVM**
@@ -205,20 +222,21 @@ accuracy) on a background thread and saves the result to
 `sw/classification/outputs/svm_retrained.joblib`, which is then loaded; the
 pipeline's own `svm.joblib` is never overwritten from the GUI. The training
 fields are stored with the workspace so a retrain reproduces the same fit.
+(Device-ratio models for the current firmware configuration are pre-trained
+by `sw/classification/tools/train_device_ratios.py`.)
 
 Press the device's **Connect** (or the shared **Start**): a background worker
-extracts the model's features (the extractor is chosen from the model's
-stored feature names, so Setz and GUI-decomposition models both work) from
-the latest source data and classifies every
-window, re-computing whenever new samples arrive. Because windows are long
-(60 s window, 15 s step by default — the model's extraction settings, tunable
-in the pane), the first margin appears only after enough covered source data
-exists, and each decision updates at the window-step pace.
+performs the missing steps for the chosen source (see the stage list above)
+and classifies every window, re-computing whenever new data arrives. Because
+windows can be long (the model's extraction settings, tunable in the pane for
+host-extracted features), the first margin appears only after enough covered
+source data exists, and each decision updates at the window-step pace.
 
 The device adds these signals to the SIGNALS table:
 
-* **one signal per model feature** — the live feature values in display units
-  (e.g. µS, peaks/min), window-end timestamps;
+* **one signal per model feature** — the live feature values in display
+  units (µS, peaks/min, or × for the device's ratio features),
+  window-end timestamps;
 * **SVM margin** — the raw decision function per window;
 * **Margin threshold** — the operating point per window (the constant cut,
   or the adaptive mean + N·std cut when an adaptive window is set), so the
@@ -256,7 +274,10 @@ button flips to **Show** to bring it back (a hidden row is restored hidden
 after **Load CSV…**). The table starts with a permanent **annotations** row
 (source `annotations`, signal `markers`): it cannot be removed (**X** is
 disabled) and has no color cell — it exists so the **Hide**/**Show** toggle
-can silence or restore every annotation marker at once. Per row you choose the
+can silence or restore every annotation marker at once. Event-marker rows
+(Tests groups, batch marker, device phasic peak) use their color and alpha
+cells too: the color cell shows **A** while each event keeps its own color;
+pick a color to override it, or **Auto** to go back. Per row you choose the
 source, one of its
 signals, the stack row (each stack row is one plot; all share the time axis),
 the y-axis side (Left/Right), the y-axis **Range** — `Auto` fits the visible
@@ -504,17 +525,27 @@ as an optional heepidermis signal, overlaid like the Tests panel's event
 markers.
 
 With `IOT_PROCESSING_LEVEL >= 1` the firmware also decomposes every batch
-(`D` packets: device tonic/phasic), and at level 2 ends it with an `F,@3`
-feature packet carrying the batch's peak count, the sum of the peaks'
-valley-to-peak rises (nS) and the tonic change (nS). The GUI divides these
-into **Phasic peak rate** (Hz), **Phasic peak amplitude** (mean rise, nS) and
-**Tonic slope** (nS/s), offered in the signal table, one point per batch,
-stamped at the batch end. At startup and after a live processing-parameter
-change the one-shot identifier `X,@2,<level>,<shift_up>,<shift_down>[,<peak_delta>]`
+(`D` packets: device tonic/phasic plus the batch's confirmed peak indices),
+and at level 2 ends it with an `F,@4` feature packet carrying the classifier's
+two features — the tonic and the coastline, each as a ratio in thousandths
+against the mean of the previous `history_n` windows (1000 = unchanged) —
+next to the raw window values (tonic nS, coastline nS) they were computed
+from. The GUI plots **Tonic ratio** and **Coastline ratio** (both ×, one
+point per window, stamped at the window end) plus the raw **Window tonic** /
+**Window coastline** values, and the peak indices become **Device peaks**
+markers. At startup and after a live processing-parameter change the one-shot
+identifier `X,@3,<level>,<shift_up>,<shift_down>,<peak_delta>,<history_n>`
 precedes the next payload packet and is logged in the console. With
 `IOT_FEATURES_DEBUG 0` the device sends only `F` (and `X`) packets: the raw
 conductance, `C`/`S` packets and batch markers disappear, and the feature
 stamps fall back to the arrival clock.
+
+When a classification model trained on the device's two ratio features is
+loaded, the workspace also shows the **feature map** at the bottom of the
+plot column (tonic ratio × coastline ratio, cursor-highlighted current
+window, the model's decision boundary and its POSITIVE half shaded) and the
+Classification device classifies the device's features as-is: the device
+computed the features, the GUI only runs the SVM.
 
 ### Per-application controls (gui.json)
 

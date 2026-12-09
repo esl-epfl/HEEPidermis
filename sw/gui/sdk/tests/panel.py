@@ -717,10 +717,13 @@ class TestsPanel:
                                           for e in selected], "labels": [e.label for e in selected],
                                "segments": [e.run_id for e in selected], "kind": "events"}}
 
+        # Each marker names its signal row, so the workspace can style it.
+        signal_of_group = {group: name for name, group in MARKER_SIGNALS}
+
         def markers(low, high):
             if not shown:
                 return []
-            return [(e.time_s, e.label, e.hex_color())
+            return [(e.time_s, e.label, e.hex_color(), signal_of_group[marker_group(e.label, e.color)])
                     for e in events[bisect.bisect_left(times, low):bisect.bisect_right(times, high)]
                     if e.details.get("workspace_marker", True) and marker_group(e.label, e.color) in shown]
 

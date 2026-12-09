@@ -272,7 +272,7 @@ class MotionDetector:
         return self.window_artifact
 
 
-def read_recording(path, default_current_ua=0.52):
+def read_recording(path, default_current_ua=0.52, allow_empty=False):
     """Read session and exported GUI CSVs, validating before replacing history."""
     samples = []
     with open(path, newline="", encoding="utf-8-sig") as stream:
@@ -348,6 +348,8 @@ def read_recording(path, default_current_ua=0.52):
             except (ValueError, TypeError) as error:
                 raise ValueError(f"CSV row {line}: {error}") from error
     if not samples:
+        if allow_empty:  # workspace saved from a D/F-only stream (no raw S samples)
+            return samples
         raise ValueError("Recording contains no samples")
     # Old files did not store rate; infer it without including pauses.
     if "sample_rate_Hz" not in (reader.fieldnames or ()):

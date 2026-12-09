@@ -100,22 +100,30 @@ silently leaving the DMA idle.
   first sample (no ramp from 0) and restarts the same way after an invalid
   batch. The per-sample tonic is stored only when a D packet is sent.
 - **features** (`features.c`): the run-time settings symbols (requested tonic
-  windows and peak threshold, applied by `iot_update_settings` at DMA
-  boundaries) exist from level 1 on; the threshold exists so a JTAG write
-  never fails but stays inert until the feature level. From level 2 on every
-  phasic sample also feeds a valley/peak detector with hysteresis Δ
-  (`IOT_PEAK_DELTA_NS`): while looking for a valley it follows the minimum;
-  once the phasic rises Δ above it, it follows the maximum; once the phasic
-  falls Δ below that maximum the peak is confirmed and its valley-to-peak rise
-  is added up. Per batch the device reports, without any division:
-  a) the number of confirmed peaks, b) the sum of their rises (nS), and
-  c) the tonic change over the batch (tonic at its end minus tonic at the end
-  of the previous batch, nS). The receiver derives the peak rate, mean peak
-  amplitude and tonic slope. The detector state also carries over, so a peak
-  straddling a batch boundary is counted once, in the batch where its fall
-  confirms it. Exactly one F result is emitted per completed batch; batches
+  windows, peak threshold and feature history, applied by
+  `iot_update_settings` at DMA boundaries) exist from level 1 on; the
+  threshold exists so a JTAG write never fails but stays inert until the
+  feature level. From level 2 on every phasic sample also feeds a valley/peak
+  detector with hysteresis Δ (`IOT_PEAK_DELTA_NS`): while looking for a valley
+  it follows the minimum; once the phasic rises Δ above it, it follows the
+  maximum; once the phasic falls Δ below that maximum the peak is confirmed
+  and its valley-to-peak rise is added up; the peak's batch-relative sample
+  index is recorded for the D packet. Per window the device also computes the
+  classifier's two features, each as a ratio against the mean of the previous
+  `IOT_FEATURE_HISTORY` windows (thousandths, 1000 = unchanged): the tonic at
+  the window's end, and the window's **coastline** — the sum of |g[i] − g[i−1]|
+  in nS, a motion/integration-free complexity measure. The ratio is
+  1000·(k·current + 1)/(sum + 1), so an all-zero coastline still reads 1000.
+  The history (circular buffers of the last k tonics and coastlines) restarts
+  whenever the processing settings change or a batch is invalid; the first
+  window after a restart reports 1000/1000.
+  Exactly one F result is emitted per completed batch; batches
   whose acquisition was invalid or overwritten produce an F with a nonzero
-  status and zero values (and restart the tonic and the detector).
+  status and zero values (and restart the tonic, the detector and the
+  history). These two ratios are the features the classifier is trained on
+  (`sw/classification/features/device_features.py` runs this exact C on the
+  host to train); the coastline/peak detector chain is diagnostic, not part
+  of the feature vector.
 - **transmit** (`transmit.c`): GPIO 0 goes high before the first byte of every
   transmission and drops after the last one. Each batch sends
   `C,<mode>,<current_code>,<fs_hz>,<report_samples>,<diag...>` and then the
@@ -125,21 +133,26 @@ silently leaving the DMA idle.
   batches are lost. The payload layouts are:
   - `S,@1,<batch_id>,<end_ms>,<fs_hz>,<current_code>,<count>,<g0_nS>,...`
     (level 0; `count` = acquisition samples).
-  - `D,@1,...,<count>,<t0_nS>,<p0_nS>,...` (level 1; `count` = 2× the
-    decomposed sample count, interleaved tonic (uint16 nS) and phasic
-    (signed nS, recomputed as conductance − tonic)).
-  - `F,@3,<batch_id>,<end_ms>,<fs_hz>,<current_code>,<sample_count>,<status>,<value_count>[,<peak_count>,<amplitude_sum_nS>,<tonic_delta_nS>]`
+  - `D,@2,...,<count>,<t0_nS>,<p0_nS>,...,<peak_count>,<i0>,...` (level 1;
+    `count` = 2× the decomposed sample count, interleaved tonic (uint16 nS)
+    and phasic (signed nS, recomputed as conductance − tonic); then the
+    batch's confirmed peaks: their count and one signed batch-relative
+    sample index per peak maximum, negative = an earlier batch).
+  - `F,@4,<batch_id>,<end_ms>,<fs_hz>,<current_code>,<sample_count>,<status>,<value_count>[,<tonic_ratio_milli>,<coast_ratio_milli>,<tonic_ns>,<coast_ns>]`
     (level 2). `sample_count` is the acquisition length, not the number of
-    feature values. Status 0 carries the three values (the tonic delta is
-    signed); status 3 (invalid processing/input) and 4 (capture overwritten)
-    carry `value_count = 0` and no values. Codes 1 (too short) and 2 (over
-    capacity) are no longer produced. Receivers derive rate = peak_count ×
-    fs / sample_count, mean amplitude = amplitude_sum / peak_count (0 without
-    peaks) and slope = tonic_delta × fs / sample_count.
+    feature values. Status 0 carries the four values: the tonic and coastline
+    ratios in thousandths (1000 = unchanged) against the mean of the previous
+    `history_n` windows, then the raw window values they were computed from
+    (uint16 tonic nS, uint32 coastline nS = the window's sum of
+    |g[i] − g[i−1]|). Status 3 (invalid processing/input) and 4 (capture
+    overwritten) carry `value_count = 0` and no values. Codes 1 (too short)
+    and 2 (over capacity) are no longer produced. The ratio history restarts
+    whenever the processing settings change or a batch is invalid; the first
+    window after a restart reports 1000/1000.
 
-  The one-shot settings identifier is `X,@2,<level>,<shift_up>,<shift_down>`
-  at level 1 or `X,@2,<level>,<shift_up>,<shift_down>,<peak_delta_nS>` at
-  level 2; it is sent at startup and after an applied change, before the next
+  The one-shot settings identifier is
+  `X,@3,<level>,<shift_up>,<shift_down>,<peak_delta_nS>,<history_n>`;
+  it is sent at startup and after an applied change, before the next
   payload, in both transmit modes.
   `IOT_FEATURES_DEBUG 0` suppresses the predecessor payload (S at level 1,
   D at level 2) while keeping C and X; `1` emits the predecessor and the
@@ -190,10 +203,10 @@ The GSR linker config (small heap/stack, no debug memory, `.gsr_dlc_buffer`
 in SRAM1) is generated for every `gui/*` project. The desktop GUI can build
 this application and parse its packets as batch conductance plus optional
 batch markers, the D decomposition packets (level 1: device tonic/phasic
-offered as workspace signals) and the F feature packets (level 2+: peak rate
-(Hz), mean peak amplitude (nS) and tonic slope (nS/s), derived from the F
-sums, are offered in the workspace signal table). Receivers accept the
-versioned `F,@3`/`X,@2` forms only.
+offered as workspace signals, plus the peaks as markers) and the F feature
+packets (level 2+: the device's own tonic and coastline ratios, in ×, offered
+in the workspace signal table and drawn in the feature map at the bottom of
+the plot column). Receivers accept the versioned `F,@4`/`X,@3` forms only.
 
 ## Sampling-rate changes and DMA window behavior
 

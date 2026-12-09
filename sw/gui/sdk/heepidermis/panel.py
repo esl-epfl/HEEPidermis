@@ -29,6 +29,7 @@ from tkinter import filedialog, ttk
 
 from ...common.batch import (Batch, BatchClock, parse_batch, parse_feature_batch, sample_times,
                              FEATURE_STATUS_NAMES)
+from ...common.feature_map import FeatureMap
 from ...common.theme import (UI_BACKGROUND, UI_SURFACE, UI_SURFACE_RAISED, UI_PLOT,
                               UI_BORDER, UI_BORDER_ACTIVE, UI_TEXT, UI_MUTED,
                               UI_ACCENT, UI_ACCENT_DARK, UI_WARNING,
@@ -1159,15 +1160,17 @@ class VCOGui:
         self.prefix_n_hz_count: list[int] = [0]
         self.first_sample_clock: float | None = None
         self.batch_markers: list[float] = []  # arrival time of each batch info packet
-        # gui/iot device peak markers (F packets): time of each detected
+        # gui/iot device peak markers (D packets): time of each detected
         # phasic peak maximum, kept sorted.
         self.device_peak_times: list[float] = []
-        # gui/iot feature packets: one F triple per decomposed batch, plus
-        # the last configuration the device announced with an X packet.
+        # gui/iot feature packets: one F result per window (the two ratios
+        # to the previous N windows and the raw window values), plus the last
+        # configuration the device announced with an X packet.
         self.feature_times: list[float] = []
-        self.feature_rate_hz: list[float] = []
-        self.feature_amplitude_ns: list[float] = []
-        self.feature_slope_ns_s: list[float] = []
+        self.feature_tonic_ratio: list[float] = []
+        self.feature_coast_ratio: list[float] = []
+        self.feature_tonic_ns: list[float] = []
+        self.feature_coast_ns: list[float] = []
         self.feature_ids: list[int | None] = []
         # gui/iot decomposition packets (level 1): one tonic/phasic pair per
         # acquired sample, timestamped like the S samples of the same batch.
@@ -1175,11 +1178,11 @@ class VCOGui:
         self.decomp_tonic_ns: list[float] = []
         self.decomp_phasic_ns: list[float] = []
         self.decomp_ids: list[int] = []  # batch of each pair
-        # Last X announcement: (tonic shift up, shift down, peak delta nS or
-        # None at the decomposition level).
-        self.applied_feature_config: tuple[int, int, int | None] | None = None
+        # Last X announcement: (tonic shift up, shift down, peak delta nS,
+        # feature history N).
+        self.applied_feature_config: tuple[int, int, int, int] | None = None
         # Debug-pair alignment: batch_id -> placed batch-end time, filled by
-        # the S and D handlers of each batch; the F,@3 handler reuses the
+        # the S and D handlers of each batch; the F,@4 handler reuses the
         # stamp of its shared batch identity, however late it arrives.
         self.iot_debug_stamps: dict[int, float] = {}
         self.iot_feature_last_id: int | None = None  # duplicate-F suppression
@@ -1422,7 +1425,7 @@ class VCOGui:
             missing_current = "injected_current_uA" not in (csv.DictReader(stream).fieldnames or ())
         data = SimpleNamespace(samples=samples, times=[sample.time_s for sample in samples],
             history=RecordingHistory(), memory_used=0, memory_entries=[],
-            segment_id=max(sample.segment for sample in samples) + 1,
+            segment_id=max((sample.segment for sample in samples), default=-1) + 1,
             offset_uv=settings.get("voltage_offset_mv", 0.) * 1000,
             motion_detector=MotionDetector(settings.get("motion_enabled", True),
                 settings.get("motion_window", 2.), settings.get("motion_threshold_mv", 1.) * 1000,
@@ -1442,7 +1445,8 @@ class VCOGui:
             if sample.stored_bytes:
                 data.memory_used += sample.stored_bytes
                 data.memory_entries.append((sample.time_s, sample.stored_bytes, sample.source, sample.segment))
-        data.history.change(samples[-1].time_s, "paused")
+        if samples:
+            data.history.change(samples[-1].time_s, "paused")
         return data, saved, uart, missing_current
 
     def load_prepared_recording(self, filename, prepared):
@@ -1471,8 +1475,7 @@ class VCOGui:
         self._update_dlc_options_visibility()
         self._analysis_changed()
         self.follow_latest = self.cursor_follows_live = False
-        self.view_start = samples[0].time_s
-        self.cursor_time = samples[0].time_s
+        self.view_start = self.cursor_time = samples[0].time_s if samples else 0.0
         self._update_capacity()
         self._update_rate_estimate()
         self._draw_capacity_bar()
@@ -1484,7 +1487,7 @@ class VCOGui:
         configuration_note = " and its saved configuration" if recording_configuration is not None else " (no configuration sidecar found)"
         uart_note = f" Raw UART: {len(recording_uart)} lines." if recording_uart else " No raw UART sidecar was found."
         self._log(f"Loaded {len(samples)} samples{configuration_note}.{uart_note} Processing controls recompute this recording; Save CSV exports the result.")
-        if missing_current:
+        if missing_current and samples:
             self._log(f"Legacy file has no injected current; using the selected {samples[0].current_ua:g} µA for this import.")
         return filename
 
@@ -1884,6 +1887,13 @@ class VCOGui:
             else:
                 widgets[0].grid(row=row, column=0, columnspan=2, sticky="ew", pady=(4, 2))
         self.processing_note.grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
+        # Feature map below the parameters: the classifier's two features, fed
+        # by the workspace (cursor window, decision boundary); hidden until
+        # the device reports ratio features.
+        self.feature_map = FeatureMap(feature_section, "tonic ratio (×)", "coastline ratio (×)",
+                                      height=230)
+        self.feature_map.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 2))
+        self.feature_map.grid_remove()
         self.processing_debug_check = debug_check
         self.iot_processing.trace_add("write", self._iot_processing_changed)
         self._iot_processing_changed()
@@ -2306,9 +2316,10 @@ class VCOGui:
         self.batch_markers = []
         self.device_peak_times = []
         self.feature_times = []
-        self.feature_rate_hz = []
-        self.feature_amplitude_ns = []
-        self.feature_slope_ns_s = []
+        self.feature_tonic_ratio = []
+        self.feature_coast_ratio = []
+        self.feature_tonic_ns = []
+        self.feature_coast_ns = []
         self.decomp_times = []
         self.decomp_tonic_ns = []
         self.decomp_phasic_ns = []
@@ -2320,7 +2331,6 @@ class VCOGui:
                 delattr(self, name)
         self.iot_debug_stamps = {}
         self.iot_debug_spans = {}
-        self.iot_decomp_spans = {}
         self.iot_feature_last_id = None
         self.applied_feature_config = None
         self.iot_p_uv = 0
@@ -2451,6 +2461,15 @@ class VCOGui:
 
     SERIES_NAMES = ("p_mv", "n_mv", "conductance_uS")
 
+    def show_feature_map(self, payload) -> None:
+        """Draw the workspace's feature-map payload in the PROCESSING section
+        (None hides it). Called by the workspace after every frame."""
+        if payload is None:
+            self.feature_map.grid_remove()
+            return
+        self.feature_map.grid()
+        self.feature_map.set_frame(payload["points"], payload["current"], payload["boundary"])
+
     def plot_snapshot(self, requested=()):
         if getattr(self, "preview", False):
             self._trim_preview()
@@ -2459,7 +2478,8 @@ class VCOGui:
              "offset_uv", "filter_size", "SERIES_NAMES")})
         # Feature series default to empty: preview/offline panels and test
         # stubs may not track the gui/iot feature packets at all.
-        for name in ("feature_times", "feature_rate_hz", "feature_amplitude_ns", "feature_slope_ns_s",
+        for name in ("feature_times", "feature_tonic_ratio", "feature_coast_ratio",
+                     "feature_tonic_ns", "feature_coast_ns",
                      "decomp_times", "decomp_tonic_ns", "decomp_phasic_ns",
                      "feature_ids", "decomp_ids"):
             # Copied so that later packets cannot change this snapshot.
@@ -2472,17 +2492,18 @@ class VCOGui:
         # hidden rows request nothing and get no markers. Both lists are
         # sorted, so each window is two bisections.
         requested = set(requested)
-        marker_lists = [(tuple(times), label, color) for name, times, label, color in (
+        marker_lists = [(name, tuple(times), label, color) for name, times, label, color in (
             ("batch_marker", self.batch_markers, "batch", "blue"),
             ("device_peak_marker", getattr(self, "device_peak_times", ()), "peak", "orange"))
             if name in requested]
 
         def get_markers(low, high):
             found = []
-            for times, label, color in marker_lists:
+            for name, times, label, color in marker_lists:
                 first = bisect.bisect_left(times, low)
                 last = bisect.bisect_right(times, high)
-                found.extend((time, label, color) for time in times[first:last])
+                # The signal name lets the workspace apply that row's style.
+                found.extend((time, label, color, name) for time in times[first:last])
             return found
 
         return SimpleNamespace(get_series=partial(VCOGui.get_series, data),
@@ -2555,9 +2576,10 @@ class VCOGui:
             series[name] = {"times": window_times, "values": values, "segments": segments}
         # gui/iot feature packets: one value per F packet, already timestamped
         # (batch end in debug mode, arrival clock in features-only mode).
-        for name, values in (("peak_rate_hz", self.feature_rate_hz),
-                             ("peak_amplitude_ns", self.feature_amplitude_ns),
-                             ("tonic_slope_ns_s", self.feature_slope_ns_s)):
+        for name, values in (("tonic_ratio", self.feature_tonic_ratio),
+                             ("coastline_ratio", self.feature_coast_ratio),
+                             ("window_tonic_ns", self.feature_tonic_ns),
+                             ("window_coastline_ns", self.feature_coast_ns)):
             if values:
                 series[name] = {"times": list(self.feature_times),
                                 "values": list(values),
@@ -2617,9 +2639,12 @@ class VCOGui:
                                    "group": "peak"},
             # gui/iot feature packets (F, level >= 2): empty unless the
             # firmware runs with features, one point per decomposed batch.
-            "peak_rate_hz": {"label": "Phasic peak rate", "unit": "Hz"},
-            "peak_amplitude_ns": {"label": "Phasic peak amplitude", "unit": "nS"},
-            "tonic_slope_ns_s": {"label": "Tonic slope", "unit": "nS/s"},
+            # Ratios to the mean of the previous N windows (1 = unchanged),
+            # the classifier inputs, and the raw window values behind them.
+            "tonic_ratio": {"label": "Tonic ratio", "unit": "×"},
+            "coastline_ratio": {"label": "Coastline ratio", "unit": "×"},
+            "window_tonic_ns": {"label": "Window tonic", "unit": "nS"},
+            "window_coastline_ns": {"label": "Window coastline", "unit": "nS"},
             # gui/iot decomposition packets (D, level 1): one point per
             # acquired sample of the device's own tonic/phasic split.
             "device_tonic_ns": {"label": "Device tonic component", "unit": "nS"},
@@ -2996,9 +3021,10 @@ class VCOGui:
         """
         groups = (("decomp", {"device_tonic_ns": "decomp_tonic_ns",
                               "device_phasic_ns": "decomp_phasic_ns"}),
-                  ("feature", {"peak_rate_hz": "feature_rate_hz",
-                               "peak_amplitude_ns": "feature_amplitude_ns",
-                               "tonic_slope_ns_s": "feature_slope_ns_s"}))
+                  ("feature", {"tonic_ratio": "feature_tonic_ratio",
+                               "coastline_ratio": "feature_coast_ratio",
+                               "window_tonic_ns": "feature_tonic_ns",
+                               "window_coastline_ns": "feature_coast_ns"}))
         for prefix, names in groups:
             if not all(name in signals for name in names):
                 continue
@@ -3009,7 +3035,8 @@ class VCOGui:
             for name, attribute in names.items():
                 setattr(self, attribute, list(signals[name]["values"]))
 
-    def _append_feature_point(self, stamp, rate_hz, amplitude_ns, slope_ns_s, batch_id=None):
+    def _append_feature_point(self, stamp, tonic_ratio, coast_ratio, tonic_ns, coast_ns,
+                              batch_id=None):
         """Store one F result, keeping the parallel lists time-ordered.
 
         Debug pairs are normally in order, but a delayed F can arrive after
@@ -3019,60 +3046,61 @@ class VCOGui:
         position = bisect.bisect_right(self.feature_times, stamp)
         self.feature_times.insert(position, stamp)
         self.feature_ids.insert(position, batch_id)
-        self.feature_rate_hz.insert(position, rate_hz)
-        self.feature_amplitude_ns.insert(position, amplitude_ns)
-        self.feature_slope_ns_s.insert(position, slope_ns_s)
+        self.feature_tonic_ratio.insert(position, tonic_ratio)
+        self.feature_coast_ratio.insert(position, coast_ratio)
+        self.feature_tonic_ns.insert(position, tonic_ns)
+        self.feature_coast_ns.insert(position, coast_ns)
 
     def _handle_acquisition_line(self, line, received_at):
         # The gui/iot decomposition packet is the only "D" line claimed here:
-        # it always carries the @1 header, because the demo application's dLC
+        # it always carries the @2 header, because the demo application's dLC
         # event packets also start with "D," and are handled further down.
         if not (line.startswith(("A,", "R,", "C,", "S,", "F,", "X,"))
-                or line.startswith("D,@1")): return False
+                or line.startswith("D,@2")): return False
         if self.recording_state != "running": return True
         try:
             fields = line.split(",")
             if fields[0] == "X":
                 # One-shot gui/iot processing identifier, sent at startup and
                 # before the next data packet after a run-time parameter was
-                # applied: X,@2,level,shift_up,shift_down (level 1) or
-                # X,@2,level,shift_up,shift_down,peak_delta_ns (level 2). The
-                # tonic windows are 2^shift samples. Anything else (e.g. the
-                # demo application's dLC buffer-loss X) is declined so the dLC
-                # handler still sees it.
-                if len(fields) < 2 or fields[1] != "@2":
+                # applied: X,@3,level,shift_up,shift_down,peak_delta_ns,history_n.
+                # The tonic windows are 2^shift samples; history_n is the
+                # number of previous windows the feature ratios compare with.
+                # Anything else (e.g. the demo application's dLC buffer-loss
+                # X) is declined so the dLC handler still sees it.
+                if len(fields) < 2 or fields[1] != "@3":
                     return False
-                if len(fields) not in (5, 6):
+                if len(fields) != 7:
                     raise ValueError("Bad processing settings identifier")
-                level, shift_up, shift_down = map(int, fields[2:5])
-                if level not in (1, 2) or not 0 <= shift_up <= 15 or not 0 <= shift_down <= 15:
+                level, shift_up, shift_down, delta, history = map(int, fields[2:7])
+                if (level not in (1, 2) or not 0 <= shift_up <= 15 or not 0 <= shift_down <= 15
+                        or delta < 1 or not 1 <= history <= 8):
                     raise ValueError("Invalid processing settings identifier")
-                windows = f"tonic window rising 2^{shift_up} · falling 2^{shift_down} samples"
-                if len(fields) == 6:
-                    delta = int(fields[5])
-                    if delta < 1:
-                        raise ValueError("Invalid processing settings identifier")
-                    self.applied_feature_config = (shift_up, shift_down, delta)
-                    self._log(f"Device: feature settings (level {level}) · {windows} · peak Δ {delta} nS")
-                else:
-                    self.applied_feature_config = (shift_up, shift_down, None)
-                    self._log(f"Device: decomposition settings (level {level}) · {windows}")
+                self.applied_feature_config = (shift_up, shift_down, delta, history)
+                self._log(f"Device: processing settings (level {level}) · tonic window rising "
+                          f"2^{shift_up} · falling 2^{shift_down} samples · peak Δ {delta} nS"
+                          + (f" · feature history {history} windows" if level >= 2 else ""))
                 return True
             if fields[0] == "D":
-                # gui/iot decomposition packet (level 1): the same @1 header
-                # as S, followed by interleaved tonic (nS) / phasic (signed
-                # nS) values; the header count is twice the sample count.
+                # gui/iot decomposition packet: the same capture header as S,
+                # followed by interleaved tonic (nS) / phasic (signed nS)
+                # values (the header count is twice the sample count), then
+                # the number of phasic peaks and the batch-relative sample
+                # index of each peak's maximum (negative = earlier batch).
                 # Each sample keeps the timestamp the S path computes, from
                 # the D packet's own batch clock (in debug mode the D packet
                 # of a batch follows its S packet; in payload-only mode the D
                 # header is the only timing source).
-                if len(fields) < 7 or fields[1] != "@1":
+                if len(fields) < 8 or fields[1] != "@2":
                     raise ValueError("Bad decomposition packet")
                 batch_id, end_ms, rate, code, count = map(int, fields[2:7])
-                values = [int(value) for value in fields[7:]]
+                numbers = [int(value) for value in fields[7:]]
+                values, peak_part = numbers[:count], numbers[count:]
                 if (not 0 <= batch_id <= 0xffffffff or end_ms < 0 or rate <= 0
-                        or not 0 <= code <= 255 or count != len(values)
-                        or count % 2):
+                        or not 0 <= code <= 255 or count < 0 or count % 2
+                        or len(values) != count or not peak_part
+                        or len(peak_part) != 1 + peak_part[0]
+                        or any(index >= count // 2 for index in peak_part[1:])):
                     raise ValueError("Invalid decomposition packet")
                 if not all(0 <= values[i] <= 65535 if i % 2 == 0
                            else -0x80000000 <= values[i] <= 0x7fffffff
@@ -3113,14 +3141,6 @@ class VCOGui:
                     self.iot_debug_stamps = {}
                     self.iot_feature_last_id = None
                 self.iot_debug_stamps[batch_id] = end
-                # D without S (Feature extraction + debug): the following F
-                # places its peak markers with this batch's sample spacing.
-                if reanchored:
-                    self.iot_decomp_spans = {}
-                decomp_spans = self.__dict__.setdefault("iot_decomp_spans", {})
-                decomp_spans[batch_id] = (start, end)
-                for stale in list(decomp_spans)[:-64]:
-                    del decomp_spans[stale]
                 if len(self.iot_debug_stamps) > 64:
                     for stale in list(self.iot_debug_stamps)[:-64]:
                         del self.iot_debug_stamps[stale]
@@ -3135,16 +3155,22 @@ class VCOGui:
                     self.decomp_ids.append(batch_id)
                     self.decomp_tonic_ns.append(float(values[2 * index]))
                     self.decomp_phasic_ns.append(float(values[2 * index + 1]))
+                # Device peak markers, with the same sample spacing as the
+                # samples above (the last one sits at the batch end).
+                if samples:
+                    step = (end - start) / samples
+                    peak_times = self.__dict__.setdefault("device_peak_times", [])
+                    for index in peak_part[1:]:
+                        bisect.insort(peak_times, max(0.0, end - (samples - 1 - index) * step))
                 return True
             if fields[0] == "F":
-                # gui/iot per-batch features (level >= 2): one result per
-                # decomposed batch. Versioned F,@3 carries the same capture
-                # identity as the S/D packets of its batch (batch_id, end_ms,
-                # fs_hz, current_code) plus the acquisition length, the
-                # status, and — only for status 0 — the peak count, the sum
-                # of their rises (nS) and the tonic change (nS); the rate,
-                # mean amplitude and slope are derived here.
-                if len(fields) > 1 and fields[1] == "@3":
+                # gui/iot per-window features (level >= 2): one result per
+                # window. Versioned F,@4 carries the same capture identity as
+                # the S/D packets of its batch (batch_id, end_ms, fs_hz,
+                # current_code) plus the acquisition length, the status, and
+                # — only for status 0 — the tonic and coastline ratios to the
+                # previous N windows and the raw window values.
+                if len(fields) > 1 and fields[1] == "@4":
                     feature = parse_feature_batch(line)
                     if feature.status != 0:
                         # Invalid results are never plotted as features; the
@@ -3183,20 +3209,11 @@ class VCOGui:
                         if self.first_sample_clock is None:
                             self.first_sample_clock = self.iot_feature_clock.origin
                     self.iot_feature_last_id = feature.batch_id
-                    self._append_feature_point(stamp, feature.peak_rate_hz,
-                                               feature.peak_amplitude_ns,
-                                               feature.tonic_slope_ns_s, feature.batch_id)
-                    # Device peak markers: the batch-relative sample index of
-                    # each peak's maximum, placed with the same sample spacing
-                    # as the batch's plotted S/D samples when they exist.
-                    span = (self.__dict__.get("iot_debug_spans", {}).get(feature.batch_id)
-                            or self.__dict__.get("iot_decomp_spans", {}).get(feature.batch_id))
-                    step = ((span[1] - span[0]) / feature.sample_count) if span else None
-                    peak_times = self.__dict__.setdefault("device_peak_times", [])
-                    for peak_time in feature.peak_times(stamp, step):
-                        bisect.insort(peak_times, max(0.0, peak_time))
+                    self._append_feature_point(stamp, feature.tonic_ratio, feature.coast_ratio,
+                                               float(feature.tonic_ns), float(feature.coast_ns),
+                                               feature.batch_id)
                     return True
-                raise ValueError("Unsupported feature packet (expected F,@3)")
+                raise ValueError("Unsupported feature packet (expected F,@4)")
             if fields[0] == "C":
                 # gui/iot batch metadata: mode, current code, fs in Hz, samples
                 # per batch, optionally followed by the coarse-counter
@@ -3737,6 +3754,12 @@ class VCOGui:
                               for start, end, status in self.history.spans if end >= cutoff]
         self.history.start = max(self.history.start, cutoff)
         self.analysis_generation += 1
+
+    def has_device_signals(self) -> bool:
+        """True when the device sent decomposition/feature packets (D/F), even
+        with no raw S samples (levels 1-2 without debug): the workspace save
+        must keep those series instead of reporting nothing to save."""
+        return bool(self.feature_times or self.decomp_times)
 
     def recording_snapshot(self):
         """Native CSV rows frozen to the current sample count; no Tk work in the iterator."""
@@ -5042,9 +5065,10 @@ class SerialCapture(VCOGui):
         # runs the same tested parser on the reader thread, so every list and
         # clock the S/D/F/X handlers touch must exist here without Tk.
         self.feature_times = []
-        self.feature_rate_hz = []
-        self.feature_amplitude_ns = []
-        self.feature_slope_ns_s = []
+        self.feature_tonic_ratio = []
+        self.feature_coast_ratio = []
+        self.feature_tonic_ns = []
+        self.feature_coast_ns = []
         self.decomp_times = []
         self.decomp_tonic_ns = []
         self.decomp_phasic_ns = []

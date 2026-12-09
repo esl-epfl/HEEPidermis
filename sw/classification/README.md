@@ -46,7 +46,7 @@ Each stage lives in its own module and has a single Timeseries interface:
 | Stage | Module | Input | Output |
 | --- | --- | --- | --- |
 | Conversion | `conversion/data_to_conductance_S.py` | Timeseries, any magnitude/units declared in `params` | Timeseries, conductance in S |
-| Features | `features/extract.py` (dispatch) → `features/conductance_S_to_features.py` or `features/gui_eda_to_features.py` | Timeseries, conductance in S | dictionary `{name: Timeseries}`, one entry per feature |
+| Features | `features/extract.py` (dispatch) → `features/conductance_S_to_features.py`, `features/gui_eda_to_features.py` or `features/device_features.py` | Timeseries, conductance in S | dictionary `{name: Timeseries}`, one entry per feature |
 | Classification | `classification/features_to_classification.py` | feature dictionary + `ann_<name>` annotations | dictionary of Timeseries with class indices |
 
 Annotations are Timeseries objects named `ann_<recording name>`. Their data
@@ -150,6 +150,28 @@ rejected.
   `max_gap_s` (default 1 s) and at Discard boundaries, so no training window
   combines samples from separate acquisition segments. It always runs on
   conductance in siemens.
+- **Device features** (`DEVICE_RATIO_FEATURES`,
+  `features/device_features.py`): the gui/iot firmware's own per-window
+  features — `tonic_ratio` and `coastline_ratio`, each value compared with
+  the mean of the previous `history_n` windows (unit ×, 1 = unchanged). The
+  device computes these itself at processing level 2 and reports them in its
+  F packets; this extractor does not re-implement the algorithm but drives
+  the firmware's actual C code (`sw/applications/gui/iot/decompose.c` +
+  `features.c`) compiled once on the host through ctypes, so training and
+  offline analysis produce bit-exact the values the device computes live
+  (host GCC required). Windows are the device's fixed batches of
+  `batch_samples` samples, timestamped at the batch's last sample; excluded
+  time (NaN, Discard) belongs to no window, and segment changes or time gaps
+  larger than `max_gap_s` restart the device state like an invalid batch.
+  The extractor's options must match the device's live configuration
+  (`iot_config.h`: shifts, history, `IOT_REPORT_SAMPLES`); the GUI's live
+  inference checks the device's announced configuration against the model
+  and refuses to classify a mismatch.
+
+  Train these features with `tools/train_device_ratios.py` (LOPO over the
+  training subjects, held-out evaluation on the test subjects, models saved
+  to `models/`): the device is authoritative, so training adapts to the
+  device's features/units/windows, never the reverse.
 
 The SVM kernel and hyperparameters are set through
 `SVM_OPTIONS` in `main.py` (`linear`, `quadratic`, `poly` or `rbf`), and
@@ -265,19 +287,26 @@ together with the Timeseries feature dictionaries used for training, so the
 feature-space plot and the processing settings survive a reload.
 
 Saved `.joblib` models are also consumed live by the measurement GUI: the
-workspace's **Classification** device loads a model, converts any selected
-device signal with the same conversion chain (`data_to_conductance_S`,
-`normalized_conductance` when the model expects normalized input), extracts
-the model's features with the extractor that defines them (chosen from the
-stored feature names, so Setz and GUI-decomposition models both work) and
-`extraction_options`, and classifies each window with `classify_features`,
-a live-tunable inference-time threshold and an optional adaptive-threshold
-window. Changes here (features, thresholds, conversion) are therefore
-reflected in the GUI without GUI-side re-implementations; see
-`sw/gui/README.md` and `sw/gui/sdk/classification/`. The GUI can also refit
-the SVM itself (feature set, extraction options, kernel/C, with
-leave-one-person-out metrics) and saves such models to
-`outputs/svm_retrained.joblib`.
+workspace's **Classification** device is stage-aware — it performs only the
+steps the device does not already provide. When the gui/iot firmware runs at
+processing level 2 and reports its own features (F packets: the tonic and
+coastline ratios), a model trained on those features classifies them as-is:
+no host extraction at all. At level 1 (D decomposition packets) the GUI
+reconstructs the conductance as tonic + phasic and runs the model's extractor
+over it — for device-ratio models that is the host mirror of the firmware's
+own C, bit-identical to the device. With raw samples (level 0 or another
+device) it converts any selected device signal with the same conversion chain
+(`data_to_conductance_S`, `normalized_conductance` when the model expects
+normalized input), extracts the model's features with the extractor that
+defines them (chosen from the stored feature names, so Setz,
+GUI-decomposition and device-ratio models all work) and `extraction_options`,
+and classifies each window with `classify_features`, a live-tunable
+inference-time threshold and an optional adaptive-threshold window. Changes
+here (features, thresholds, conversion) are therefore reflected in the GUI
+without GUI-side re-implementations; see `sw/gui/README.md` and
+`sw/gui/sdk/classification/`. The GUI can also refit the SVM itself (feature
+set, extraction options, kernel/C, with leave-one-person-out metrics) and
+saves such models to `outputs/svm_retrained.joblib`.
 
 ## Inspecting recordings
 

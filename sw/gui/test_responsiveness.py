@@ -118,6 +118,12 @@ class DisplayTests(unittest.TestCase):
         panel.offset_uv, panel.filter_size, panel.analysis_generation = 0, 10, 0
         panel.memory_entries = [(float(i), 2, "raw", 0) for i in range(2000)]
         panel.history = he.RecordingHistory()
+        # Batch/feature/decomposition state the snapshot reads directly.
+        panel.batch_markers = []
+        for name in ("feature_times", "feature_tonic_ratio", "feature_coast_ratio",
+                     "feature_tonic_ns", "feature_coast_ns", "feature_ids",
+                     "decomp_times", "decomp_tonic_ns", "decomp_phasic_ns", "decomp_ids"):
+            setattr(panel, name, [])
         old = panel.plot_snapshot()
         expected = old.get_series(1800, 1900)["conductance_uS"]
         panel._trim_preview()
@@ -137,7 +143,10 @@ class DisplayTests(unittest.TestCase):
             prefix_delta=[0] + list(accumulate(s.delta_uv for s in samples)),
             prefix_current=[0] + list(accumulate(s.current_ua for s in samples)),
             offset_uv=0, filter_size=10, SERIES_NAMES=he.VCOGui.SERIES_NAMES,
-            analysis_generation=0)
+            analysis_generation=0, batch_markers=[],
+            feature_times=[], feature_tonic_ratio=[], feature_coast_ratio=[],
+            feature_tonic_ns=[], feature_coast_ns=[], feature_ids=[],
+            decomp_times=[], decomp_tonic_ns=[], decomp_phasic_ns=[], decomp_ids=[])
         snapshot = he.VCOGui.plot_snapshot(panel, {"conductance_uS"})
         series = snapshot.get_series(25, 50)
         self.assertLess(len(series["conductance_uS"]["times"]), 300)

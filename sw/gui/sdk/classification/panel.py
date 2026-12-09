@@ -618,9 +618,11 @@ class ClassificationPanel:
             if revision is not None and fingerprint == self._fingerprint:
                 return True
         data = None
+        series_map = {}
         try:
             if snapshot is not None:
-                data = (snapshot.get_series() or {}).get(signal)
+                series_map = snapshot.get_series() or {}
+                data = series_map.get(signal)
         except Exception as error:
             self._results.put(("status", f"Source series failed: {error}"))
             return True
@@ -635,11 +637,9 @@ class ClassificationPanel:
         if unchanged:
             return True
         try:
-            outputs = inference.compute_outputs(model, threshold, times, data["values"],
-                                                units.get(source, ""), window_s=window,
-                                                step_s=step, sample_rate_Hz=rate,
-                                                adaptive_window_s=adaptive_window_s,
-                                                adaptive_sigmas=sigmas)
+            outputs = self._stage_aware_outputs(
+                model, source, series_map, data, units, threshold,
+                adaptive_window_s, sigmas, window, step, rate)
         except ValueError as error:
             self._results.put(("status", f"Waiting: {error}"))
             return True
@@ -654,6 +654,59 @@ class ClassificationPanel:
         return True
 
     # ------------------------------------------------------------- poller
+
+    def _stage_aware_outputs(self, model, source, series_map, data, units, threshold,
+                             adaptive_window_s, adaptive_sigmas, window, step, rate):
+        """Whatever the device provides, the GUI only performs the missing steps.
+
+        - The device reported the features itself (processing level 2, F
+          packets): classify them directly — no host extraction at all.
+        - The device reported its decomposition (level 1, D packets): the
+          conductance is reconstructed as tonic + phasic (nS) and the model's
+          features are extracted from it with the host mirror of the
+          firmware's own code.
+        - Raw samples (level 0 or another device): extract the model's
+          features from the source series, as before.
+        """
+        try:
+            names = tuple(model["feature_names"])
+        except Exception:   # model stubs without a feature list: plain path
+            names = ()
+        device, _, signal = source.partition(":")
+        if names == inference.classification_modules().device_features:
+            # The X packet announces the device's processing configuration; a
+            # model trained on different settings classifies garbage, so the
+            # mismatch is an error, never a silent result.
+            config = getattr(self, "applied_feature_config", None)
+            processing = model["feature_options"]
+            if config is not None and tuple(config[0:2]) + (config[3],) != (
+                    processing.get("shift_up"), processing.get("shift_down"),
+                    processing.get("history_n")):
+                raise ValueError(
+                    f"the device runs SES shifts {config[0]}/{config[1]} with history "
+                    f"{config[3]}, but the model was trained with "
+                    f"{processing.get('shift_up')}/{processing.get('shift_down')} and "
+                    f"history {processing.get('history_n')}; retrain the model or set "
+                    "the device to the trained configuration")
+            device_features = inference.device_feature_series(series_map, names)
+            if device_features is not None:
+                return inference.compute_outputs_from_features(
+                    model, threshold, device_features,
+                    adaptive_window_s=adaptive_window_s, adaptive_sigmas=adaptive_sigmas)
+            if (device, signal) == ("heepidermis", "device_phasic_ns"):
+                tonic = series_map.get("device_tonic_ns")
+                if not tonic or tonic.get("times") != data.get("times"):
+                    raise ValueError("tonic and phasic series are not aligned; "
+                                     "reconstruction needs both D lanes")
+                values = [t + p for t, p in zip(tonic["values"], data["values"])]
+                return inference.compute_outputs(
+                    model, threshold, data["times"], values, "nS",
+                    adaptive_window_s=adaptive_window_s, adaptive_sigmas=adaptive_sigmas)
+        return inference.compute_outputs(model, threshold, data["times"], data["values"],
+                                         units.get(source, ""), window_s=window,
+                                         step_s=step, sample_rate_Hz=rate,
+                                         adaptive_window_s=adaptive_window_s,
+                                         adaptive_sigmas=adaptive_sigmas)
 
     def _poll(self):
         """Tk-thread pickup: apply worker results, refresh pane and status."""
@@ -694,6 +747,33 @@ class ClassificationPanel:
         self._poller = self.root.after(POLL_MS, self._poll)
 
     # ------------------------------------------------- signals & snapshots
+
+    def decision_boundary(self):
+        """(w_x, w_y, b) of the loaded model's boundary in feature space.
+
+        For the workspace's feature map: a 2-feature model on the device
+        ratio features draws its boundary as w_x*tonic + w_y*coast + b = 0
+        (units of the raw features, i.e. ×). The three evaluations through
+        the model's full preprocessing make this correct for any affine
+        pipeline (imputer, scaler, linear SVM); models on other features
+        (or non-linear kernels) return None — the map then shows points only.
+        """
+        with self._lock:
+            model = self._model
+        if model is None:
+            return None
+        names = tuple(model["feature_names"])
+        if names != ("tonic_ratio", "coastline_ratio"):
+            return None
+        try:
+            import numpy as np
+            mods = inference.classification_modules()
+            margins = [float(mods.plane_margins(model, names, np.array([x]), np.array([y]))[0])
+                       for x, y in ((0., 0.), (1., 0.), (0., 1.))]
+        except Exception:
+            return None
+        m00, m10, m01 = margins
+        return (m10 - m00, m01 - m00, m00)
 
     def signals(self):
         with self._lock:

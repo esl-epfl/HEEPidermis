@@ -6,6 +6,7 @@ in microsiemens in, device signals out.
 """
 
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -328,6 +329,164 @@ class TrainingTests(unittest.TestCase):
         # The stored options are exactly what live inference re-applies.
         self.assertEqual(gui_model["feature_options"]["smoothing"], 200.)
         self.assertEqual(gui_model["feature_options"]["prominence_uS"], .01)
+
+
+DEVICE_OPTIONS = dict(batch_samples=10, shift_up=3, shift_down=3, history_n=8,
+                      fs_hz=10., max_gap_s=.15, min_coverage=1.)
+
+
+def device_training_series(subject, step_uS):
+    """60 s of 2 µS conductance stepping to base+step at 30 s, in siemens."""
+    time = np.arange(600) / 10.
+    data = np.where(time < 30., 2e-6, (2. + step_uS) * 1e-6)
+    ts = Timeseries(subject, data, time)
+    ts.params[TSP_MAGNITUDE], ts.params[TSP_UNITS] = "conductance", "S"
+    ts.params[TSP_SUBJECT] = subject
+    return ts
+
+
+class DeviceStageTests(unittest.TestCase):
+    """Stage-aware inference: the GUI only performs the steps the device skips.
+
+    At processing level 2 the device reports the features themselves (F@4):
+    ``compute_outputs_from_features`` must classify them without extracting
+    anything on the host. At level 1 the GUI reconstructs g = tonic + phasic
+    from the D packets. The panel's ``_stage_aware_outputs`` picks the path
+    from the chosen source; ``decision_boundary`` exposes the model's line to
+    the workspace feature map.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from sw.classification.features.device_features import device_ratios_to_features
+            from sw.classification.features.features import COASTLINE_RATIO, TONIC_RATIO
+        except RuntimeError as error:  # no host GCC
+            raise unittest.SkipTest(f"host GCC unavailable: {error}") from error
+        cls.ratio_names = (TONIC_RATIO, COASTLINE_RATIO)
+        feature_sets, annotations = {}, {}
+        for subject, step in (("a", 0.2), ("b", 1.0)):
+            ts = device_training_series(subject, step)
+            feature_sets[subject] = device_ratios_to_features(ts, **DEVICE_OPTIONS)
+            annotations[subject] = annotations_from_intervals(
+                ts, [(0., 30., 0), (30., 60., 1)], CLASSES)
+        cls.model = train_svm(feature_sets, annotations, feature_names=cls.ratio_names)
+        # A live-like recording whose device features the host mirror computes.
+        live = device_training_series("live", 0.8)
+        cls.device_features = device_ratios_to_features(live, **DEVICE_OPTIONS)
+        cls.live_times, cls.live_values = (list(np.arange(600) / 10.),
+                                           list((2. + 0.4 * (np.arange(600) / 10. > 30.)) * 2.))
+
+    def device_series_map(self):
+        """Workspace-style series map carrying the device's F@4 results.
+
+        Keys are bare signal names: the worker resolves ``heepidermis:x`` to
+        ``x`` inside its device snapshot's get_series().
+        """
+        tonic = self.device_features[self.ratio_names[0]]
+        coast = self.device_features[self.ratio_names[1]]
+        return {
+            "tonic_ratio": {"times": list(np.asarray(tonic.time, dtype=float)),
+                            "values": list(np.asarray(tonic.data, dtype=float))},
+            "coastline_ratio": {"times": list(np.asarray(coast.time, dtype=float)),
+                                "values": list(np.asarray(coast.data, dtype=float))},
+            "device_tonic_ns": {"times": list(np.arange(600) / 10.),
+                                "values": [2000. + (0. if t < 30. else 800.)
+                                           for t in np.arange(600) / 10.]},
+            "device_phasic_ns": {"times": list(np.arange(600) / 10.),
+                                 "values": [0.0] * 600},
+        }
+
+    def test_compute_outputs_from_features_matches_direct_classification(self):
+        from sw.classification.classification.features_to_classification import classify_features
+        feature_series = {name: (list(np.asarray(ts.time, dtype=float)),
+                                 list(np.asarray(ts.data, dtype=float)))
+                          for name, ts in self.device_features.items()}
+        outputs = inference.compute_outputs_from_features(self.model, 0., feature_series)
+        direct = classify_features(self.model, self.device_features, 0.)
+        np.testing.assert_allclose(outputs["margin"]["values"],
+                                   direct.params[TSP_DECISION].data)
+        self.assertEqual(outputs["windows_valid"], len(outputs["window_times"]))
+        # Feature values pass through unconverted (already in ×).
+        np.testing.assert_allclose(
+            outputs["features"][self.ratio_names[0]]["values"],
+            np.asarray(self.device_features[self.ratio_names[0]].data, dtype=float))
+        self.assertEqual(outputs["features"][self.ratio_names[0]]["unit"], "×")
+
+    def test_invalid_device_windows_are_nan_and_skipped(self):
+        times = list(np.asarray(self.device_features[self.ratio_names[0]].time, dtype=float))
+        values = [1.0] * len(times)
+        values[2] = np.nan  # a window the device reported invalid
+        outputs = inference.compute_outputs_from_features(
+            self.model, 0., {name: (times, values) for name in self.ratio_names})
+        self.assertTrue(np.isnan(outputs["margin"]["values"][2]))
+        self.assertEqual(outputs["windows_valid"], len(times) - 1)
+
+    def test_stage_aware_paths(self):
+        from types import SimpleNamespace
+        from gui.sdk.classification.panel import ClassificationPanel
+        stub = SimpleNamespace(applied_feature_config=None)
+        series_map = self.device_series_map()
+        data = series_map["tonic_ratio"]
+        # Level 2: the source carries the device's ratio features -> classify
+        # them directly; the margins match compute_outputs_from_features.
+        direct = inference.compute_outputs_from_features(
+            self.model, 0., {name: (series_map[name]["times"], series_map[name]["values"])
+                             for name in self.ratio_names})
+        outputs = ClassificationPanel._stage_aware_outputs(
+            stub, self.model, "heepidermis:tonic_ratio", series_map, data,
+            {"heepidermis:tonic_ratio": "×"}, 0., None, 1., None, None, None)
+        np.testing.assert_allclose(outputs["margin"]["values"], direct["margin"]["values"])
+        # A device whose announced configuration differs from the training
+        # settings must never be classified silently.
+        shifted = SimpleNamespace(applied_feature_config=(4, 3, 7, 8))
+        with self.assertRaises(ValueError):
+            ClassificationPanel._stage_aware_outputs(
+                shifted, self.model, "heepidermis:tonic_ratio", series_map, data,
+                {"heepidermis:tonic_ratio": "×"}, 0., None, 1., None, None, None)
+        # The matching configuration classifies.
+        matching = SimpleNamespace(applied_feature_config=(3, 3, 7, 8))
+        outputs = ClassificationPanel._stage_aware_outputs(
+            matching, self.model, "heepidermis:tonic_ratio", series_map, data,
+            {"heepidermis:tonic_ratio": "×"}, 0., None, 1., None, None, None)
+        np.testing.assert_allclose(outputs["margin"]["values"], direct["margin"]["values"])
+        # Level 1: the phasic source reconstructs g = tonic + phasic (nS) and
+        # runs the model's own extractor over it.
+        data = series_map["device_phasic_ns"]
+        outputs = ClassificationPanel._stage_aware_outputs(
+            stub, self.model, "heepidermis:device_phasic_ns", series_map, data,
+            {"heepidermis:device_phasic_ns": "nS"}, 0., None, 1., None, None, None)
+        self.assertEqual(outputs["features"][self.ratio_names[0]]["unit"], "×")
+        self.assertGreater(outputs["windows_valid"], 0)
+        # Mismatched tonic/phasic times are rejected, not silently classified.
+        # (Without the device's own ratio series — otherwise the level-2 path
+        # takes precedence and the reconstruction is never needed.)
+        broken = {name: entry for name, entry in series_map.items()
+                  if name not in ("tonic_ratio", "coastline_ratio")}
+        broken["device_tonic_ns"] = {"times": [0., 1.], "values": [1., 2.]}
+        with self.assertRaises(ValueError):
+            ClassificationPanel._stage_aware_outputs(
+                stub, self.model, "heepidermis:device_phasic_ns", broken, data,
+                {"heepidermis:device_phasic_ns": "nS"}, 0., None, 1., None, None, None)
+
+    def test_decision_boundary_from_a_device_model(self):
+        from gui.sdk.classification.panel import ClassificationPanel
+        panel = ClassificationPanel.__new__(ClassificationPanel)
+        panel._lock, panel._model = threading.Lock(), self.model
+        wx, wy, b = panel.decision_boundary()
+        # The line must reproduce the model's margins at the probed points.
+        import numpy as np
+        mods = inference.classification_modules()
+        for x, y in ((0., 0.), (1., 0.), (0., 1.), (2., 3.)):
+            margin = float(mods.plane_margins(self.model, self.ratio_names,
+                                              np.array([x]), np.array([y]))[0])
+            self.assertAlmostEqual(wx * x + wy * y + b, margin, places=6)
+        # A model on other features draws no boundary.
+        other = dict(self.model, feature_names=NAMES)
+        panel._model = other
+        self.assertIsNone(panel.decision_boundary())
+        panel._model = None
+        self.assertIsNone(panel.decision_boundary())
 
 
 if __name__ == "__main__":

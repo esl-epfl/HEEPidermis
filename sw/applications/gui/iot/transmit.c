@@ -114,19 +114,22 @@ void iot_transmit_batch(const uint16_t *conductance_nS) {
 
 void iot_transmit_feature_info(void) {
     gpio_write(GPIO_TRANSMIT, true);
-    _writestr("X,@2");
+    _writestr("X,@3");
     field(IOT_PROCESSING_LEVEL);
     field(iot_decompose_shift_up());   // tonic window 2^n samples while rising
     field(iot_decompose_shift_down()); // tonic window 2^n samples while falling
-#if IOT_PROCESSING_LEVEL >= 2
-    field(iot_feature_peak_delta());   // peak hysteresis threshold, nS
-#endif
+    field(iot_decompose_peak_delta()); // peak hysteresis threshold, nS
+    field(iot_feature_history_n());    // feature history, windows
     _writestr("\n");
     while (!(mmio_region_read32(mmio_region_from_addr((uintptr_t)UART_START_ADDRESS),
                                 UART_STATUS_REG_OFFSET) & UART_STATUS_TXEMPTY)) {
     }
     gpio_write(GPIO_TRANSMIT, false);
 }
+
+#endif // IOT_PROCESSING_LEVEL >= 1
+
+#if IOT_STORE_TONIC
 
 // Signed decimal without printf: emit the sign before the magnitude.
 static void signed_field(int32_t value) {
@@ -138,16 +141,14 @@ static void signed_field(int32_t value) {
     }
 }
 
-#endif // IOT_PROCESSING_LEVEL >= 1
-
-#if IOT_STORE_TONIC
-
 void iot_transmit_decomposition(const uint16_t *conductance_nS) {
     gpio_write(GPIO_TRANSMIT, true);
-    // Same self-contained @1 header as the S batch packet; count is the
-    // number of component values that follow, twice the decomposed sample
-    // count because tonic and phasic are interleaved.
-    _writestr("D,@1");
+    // Same capture header as the S batch packet; count is the number of
+    // component values that follow, twice the decomposed sample count
+    // because tonic and phasic are interleaved. The peaks follow: their
+    // number, then the batch-relative sample index of each maximum (signed:
+    // negative = in an earlier batch).
+    _writestr("D,@2");
     field(iot_batch_id);
     _writestr(",");
     timestamp_ms(iot_batch_end_cycles);
@@ -160,6 +161,12 @@ void iot_transmit_decomposition(const uint16_t *conductance_nS) {
         field(tonic[i]); // nS, fits the S packet's 0..65535 range
         // Phasic is not stored: recompute it (nS, signed).
         signed_field((int32_t)conductance_nS[i] - (int32_t)tonic[i]);
+    }
+    uint32_t peaks = iot_decomposition_peak_count();
+    field(peaks);
+    const int32_t *index = iot_decomposition_peak_indices();
+    for (uint32_t i = 0; i < peaks; ++i) {
+        signed_field(index[i]);
     }
     _writestr("\n");
     while (!(mmio_region_read32(mmio_region_from_addr((uintptr_t)UART_START_ADDRESS),
@@ -174,7 +181,7 @@ void iot_transmit_decomposition(const uint16_t *conductance_nS) {
 
 void iot_transmit_features(void) {
     gpio_write(GPIO_TRANSMIT, true);
-    _writestr("F,@3");
+    _writestr("F,@4");
     field(iot_batch_id);
     _writestr(",");
     timestamp_ms(iot_batch_end_cycles);
@@ -183,20 +190,14 @@ void iot_transmit_features(void) {
     field(iot_batch_samples);
     field(iot_features.status);
     bool valid = iot_features.status == IOT_STATUS_VALID;
-    uint32_t peaks = valid ? iot_features.peak_count : 0;
-    if (peaks > IOT_MAX_PEAKS_PER_BATCH) peaks = IOT_MAX_PEAKS_PER_BATCH; // never in practice
-    field(valid ? 3 + peaks : 0); // value count
+    field(valid ? 4 : 0); // value count
     if (valid) {
-        // Raw sums; the receiver divides (see features.h).
-        field(peaks);
-        field(iot_features.amplitude_sum_ns);
-        signed_field(iot_features.tonic_delta_ns);
-        // Peak markers: batch-relative sample index of each peak's maximum
-        // (signed: negative = in an earlier batch).
-        const int32_t *index = iot_feature_peak_indices();
-        for (uint32_t i = 0; i < peaks; ++i) {
-            signed_field(index[i]);
-        }
+        // Ratios to the previous N windows in thousandths, then the raw
+        // window values they were computed from (nS).
+        field(iot_features.tonic_ratio_milli);
+        field(iot_features.coast_ratio_milli);
+        field(iot_features.tonic_ns);
+        field(iot_features.coast_ns);
     }
     _writestr("\n");
     while (!(mmio_region_read32(mmio_region_from_addr((uintptr_t)UART_START_ADDRESS),

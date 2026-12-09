@@ -117,7 +117,7 @@ int main(void) {
 #endif
 #if IOT_PROCESSING_LEVEL >= 2
         iot_progress = 4;
-        iot_extract_features(valid_samples);
+        iot_extract_features(batch, valid_samples);
         if (iot_batch_status != IOT_STATUS_VALID) iot_features.status = iot_batch_status;
 #endif
         iot_processing_cycles = timer_get_cycles() - started;

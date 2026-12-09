@@ -53,12 +53,12 @@ FEATURE_STATUS_NAMES = {
 
 @dataclass
 class FeatureBatch:
-    """One F,@3 packet: self-contained per-batch feature result.
+    """One F,@4 packet: self-contained per-window feature result.
 
-    values (status 0 only): [peak_count, amplitude_sum_ns, tonic_delta_ns,
-    index_0, ..., index_{peak_count-1}], raw sums over the batch plus the
-    sample index of each peak's maximum; the derived properties do the
-    divisions the device leaves to the receiver.
+    values (status 0 only): [tonic_ratio_milli, coast_ratio_milli, tonic_ns,
+    coast_ns]. The ratios compare the window's value with the mean of the
+    previous N windows, in thousandths (1000 = unchanged); the raw window
+    values (nS) they were computed from follow.
     """
 
     batch_id: int
@@ -70,47 +70,38 @@ class FeatureBatch:
     values: list
 
     @property
-    def peak_rate_hz(self):
-        """Confirmed phasic peaks per second over the batch."""
-        return self.values[0] * self.rate / self.sample_count
+    def tonic_ratio(self):
+        """Tonic level relative to the previous N windows (1 = unchanged)."""
+        return self.values[0] / 1000.0
 
     @property
-    def peak_amplitude_ns(self):
-        """Mean valley-to-peak rise of the batch's peaks (0 without peaks)."""
-        return self.values[1] / self.values[0] if self.values[0] else 0.0
+    def coast_ratio(self):
+        """Coastline relative to the previous N windows (1 = unchanged)."""
+        return self.values[1] / 1000.0
 
     @property
-    def tonic_slope_ns_s(self):
-        """Tonic change over the batch divided by its duration."""
-        return self.values[2] * self.rate / self.sample_count
+    def tonic_ns(self):
+        """Tonic at the end of the window (nS)."""
+        return self.values[2]
 
     @property
-    def peak_indices(self):
-        """Sample index of each peak's maximum, relative to the batch start
-        (0 = first sample of this batch, negative = an earlier batch)."""
-        return self.values[3:]
-
-    def peak_times(self, end, step=None):
-        """Peak times for a batch whose last sample is at *end* seconds,
-        with *step* seconds between samples (default 1/fs)."""
-        step = 1.0 / self.rate if step is None else step
-        return [end - (self.sample_count - 1 - index) * step for index in self.peak_indices]
+    def coast_ns(self):
+        """Coastline over the window: sum of |g[i] - g[i-1]| (nS)."""
+        return self.values[3]
 
 
 def parse_feature_batch(line):
-    """Parse and validate F,@3,batch_id,end_ms,fs_hz,current_code,
-    sample_count,status,value_count[,peak_count,amplitude_sum_ns,
-    tonic_delta_ns,index_0,...].
+    """Parse and validate F,@4,batch_id,end_ms,fs_hz,current_code,
+    sample_count,status,value_count[,tonic_ratio_milli,coast_ratio_milli,
+    tonic_ns,coast_ns].
 
-    Valid batches (status 0) carry 3 + peak_count values: unsigned number of
-    phasic peaks, unsigned sum of their valley-to-peak rises in nS, the
-    signed tonic change over the batch in nS, then one signed sample index
-    per peak (its maximum, relative to the batch start). Invalid batches
-    (nonzero status) carry zero values — never placeholder zeros. Anything
-    else raises ValueError.
+    Valid batches (status 0) carry the four values above; the ratios are
+    saturated uint32 thousandths and the tonic is a uint16 nS. Invalid
+    batches (nonzero status) carry zero values — never placeholder zeros.
+    Anything else raises ValueError.
     """
     fields = line.split(",")
-    if len(fields) < 2 or fields[0] != "F" or fields[1] != "@3":
+    if len(fields) < 2 or fields[0] != "F" or fields[1] != "@4":
         raise ValueError("not a versioned feature batch")
     if len(fields) < 9:
         raise ValueError("incomplete feature batch")
@@ -121,18 +112,14 @@ def parse_feature_batch(line):
             or len(values) != value_count):
         raise ValueError("invalid feature batch header")
     if status == 0:
-        if value_count < 3 or value_count != 3 + values[0]:
-            raise ValueError("valid feature batch must carry three values plus one index per peak")
+        if value_count != 4:
+            raise ValueError("valid feature batch must carry four values")
         if sample_count < 1:
             raise ValueError("valid feature batch must cover at least one sample")
-        peak_count, amplitude_sum_ns, tonic_delta_ns = values[:3]
-        if (not 0 <= peak_count <= sample_count
-                or not 0 <= amplitude_sum_ns <= 0xffffffff
-                or not -0x80000000 <= tonic_delta_ns <= 0x7fffffff):
+        tonic_ratio, coast_ratio, tonic_ns, coast_ns = values
+        if (not 0 <= tonic_ratio <= 0xffffffff or not 0 <= coast_ratio <= 0xffffffff
+                or not 0 <= tonic_ns <= 65535 or not 0 <= coast_ns <= 0xffffffff):
             raise ValueError("feature value out of range")
-        # A peak's maximum lies in this batch or an earlier one.
-        if any(not -0x80000000 <= index < sample_count for index in values[3:]):
-            raise ValueError("peak index out of range")
     elif value_count != 0:
         raise ValueError("invalid feature batch must carry zero values")
     return FeatureBatch(batch_id, end_ms, float(rate), code, sample_count, status, values)

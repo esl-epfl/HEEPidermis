@@ -32,8 +32,9 @@ def config_define(name):
     return int(match.group(1))
 
 # Host test for decompose.c + features.c at the feature level with the
-# per-sample tonic stored (level 2, debug): exponential smoothing, the
-# asymmetric windows, restarts, and the valley/peak detector across batches.
+# decomposition packet enabled (level 2, debug): exponential smoothing, the
+# asymmetric windows, restarts, the peak detector across batches, and the
+# coastline/tonic ratios against the previous N windows.
 DECOMPOSE_TEST_C = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -44,84 +45,109 @@ DECOMPOSE_TEST_C = r'''
 
 static void run(const uint16_t *x, uint32_t n) {
     iot_decompose(x, n);
-    iot_extract_features(n);
+    iot_extract_features(x, n);
 }
 
-static void set(uint32_t up, uint32_t down, uint32_t delta) {
+static void set(uint32_t up, uint32_t down, uint32_t delta, uint32_t history) {
     iot_requested_ses_shift_up = up;
     iot_requested_ses_shift_down = down;
     iot_requested_peak_delta_ns = delta;
+    iot_requested_history_n = history;
     iot_feature_settings_apply();
 }
 
 int main(void) {
     assert(iot_feature_config_take()); // startup announcement
-    // Constant signal: the tonic starts at the first sample (no ramp from 0).
+    // Constant signal: the tonic starts at the first sample (no ramp from 0);
+    // the first window has no history (ratios 1000), no coastline.
     const uint16_t flat[4] = {1000, 1000, 1000, 1000};
     run(flat, 4);
     assert(iot_decomposition_samples() == 4);
     for (int i = 0; i < 4; ++i) assert(iot_decomposition_tonic()[i] == 1000);
-    assert(iot_features.status == IOT_STATUS_VALID && iot_features.peak_count == 0 &&
-           iot_features.amplitude_sum_ns == 0 && iot_features.tonic_delta_ns == 0);
+    assert(iot_features.status == IOT_STATUS_VALID && iot_features.tonic_ns == 1000 &&
+           iot_features.coast_ns == 0 && iot_features.tonic_ratio_milli == 1000 &&
+           iot_features.coast_ratio_milli == 1000);
 
     // Step response with shift 1 (weight 1/2): the tonic halves the gap each
-    // sample, and the state carries over from the previous batch.
-    set(1, 1, 10);
+    // sample, and the state carries over from the previous batch. The
+    // settings change restarted the feature history.
+    set(1, 1, 10, 8);
     const uint16_t step[4] = {2000, 2000, 2000, 2000};
     run(step, 4);
     const uint16_t expected[4] = {1500, 1750, 1875, 1938}; // 1937.5 rounds up
     assert(memcmp(iot_decomposition_tonic(), expected, sizeof expected) == 0);
-    assert(iot_features.tonic_delta_ns == 938);            // 1938 - 1000
+    assert(iot_features.tonic_ns == 1938 && iot_features.tonic_ratio_milli == 1000);
+    assert(iot_features.coast_ns == 0); // the coastline also restarted at the change
+    // Next window: the tonic closes the remaining 62.5 nS gap by halves to
+    // 1996.1 (rounds to 1996), compared with the previous window's 1938;
+    // coastline 0 vs 0.
+    run(step, 4);
+    assert(iot_features.tonic_ns == 1996);
+    assert(iot_features.tonic_ratio_milli == 1000ULL * (1996 + 1) / (1938 + 1));
+    assert(iot_features.coast_ratio_milli == 1000);
+
+    // Coastline: |steps| over the window, continuing from the previous
+    // window's last sample (2000): 1000 + 0 + 500 + 500 = 2000 nS.
+    const uint16_t zigzag[4] = {1000, 1000, 1500, 1000};
+    run(zigzag, 4);
+    assert(iot_features.coast_ns == 2000);
+    // History of 2 windows (coast 0, 0): ratio = 1000 * (2 * 2000 + 1) / 1.
+    assert(iot_features.coast_ratio_milli == 1000UL * 4001);
+
+    // History N = 1: the ratio only compares with the previous window.
+    set(1, 1, 10, 1);
+    const uint16_t ramp[3] = {1000, 1100, 1200};
+    run(ramp, 3);                                  // restart: coast 200, ratio 1000
+    assert(iot_features.coast_ns == 200 && iot_features.coast_ratio_milli == 1000);
+    const uint16_t ramp2[3] = {1300, 1400, 1500};
+    run(ramp2, 3);                                 // coast 300 vs 200
+    assert(iot_features.coast_ns == 300 && iot_features.coast_ratio_milli == 1000 * 301 / 201);
 
     // Asymmetric: shift 0 while falling follows the signal down at once,
     // shift 15 while rising barely moves.
-    set(15, 0, 10);
+    set(15, 0, 10, 8);
     const uint16_t dip_and_rise[3] = {1200, 3000, 3000};
     run(dip_and_rise, 3);
     assert(iot_decomposition_tonic()[0] == 1200);
     assert(iot_decomposition_tonic()[2] == 1200);           // +1800/32768 per sample
 
-    // Shift 0 both ways: tonic = signal, phasic = 0.
-    set(0, 0, 10);
-    const uint16_t ramp[3] = {100, 200, 300};
-    run(ramp, 3);
-    for (int i = 0; i < 3; ++i) assert(iot_decomposition_tonic()[i] == ramp[i]);
-    assert(iot_features.tonic_delta_ns == 300 - 1200);     // from the previous end
-
-    // An invalid batch restarts the tonic at the next valid batch's first
-    // sample, so its change only covers that batch.
+    // An invalid batch: INVALID status, no values, and the tonic restarts at
+    // the next valid batch's first sample.
     run(ramp, 0);
-    assert(iot_features.status == IOT_STATUS_INVALID && iot_decomposition_samples() == 0);
-    set(15, 15, 10);
+    assert(iot_features.status == IOT_STATUS_INVALID && iot_decomposition_samples() == 0 &&
+           iot_features.coast_ns == 0 && iot_features.tonic_ratio_milli == 0);
+    set(15, 15, 10, 8);
     const uint16_t restart[2] = {5000, 5000};
     run(restart, 2);
-    assert(iot_decomposition_tonic()[0] == 5000 && iot_features.tonic_delta_ns == 0);
+    assert(iot_decomposition_tonic()[0] == 5000 && iot_features.tonic_ns == 5000);
 
-    // Peaks: the tonic stays at 1000 (shift 15), so phasic = x - 1000. Two
-    // peaks of 100 and 40 nS above their valleys; a 5 nS wiggle (< delta 10)
-    // is ignored. The second peak's fall arrives in the next batch: it is
-    // counted there, once.
+    // Peaks (decomposition stage): the tonic stays at 1000 (shift 15), so
+    // phasic = x - 1000. Two peaks of 100 and 40 nS; a 5 nS wiggle (< delta
+    // 10) is ignored. The second peak's fall arrives in the next batch: it is
+    // counted there, once, with its maximum one sample before that batch.
     run(ramp, 0); // restart at 1000
     const uint16_t a[10] = {1000, 1050, 1100, 1060, 1000, 1005, 1000, 990, 1010, 1030};
     run(a, 10);
-    assert(iot_features.peak_count == 1 && iot_features.amplitude_sum_ns == 100);
-    assert(iot_feature_peak_indices()[0] == 2);  // maximum 1100 at a[2]
+    assert(iot_decomposition_peak_count() == 1);
+    assert(iot_decomposition_peak_indices()[0] == 2);  // maximum 1100 at a[2]
     const uint16_t b[3] = {1015, 1000, 1000};
     run(b, 3);
-    assert(iot_features.peak_count == 1 && iot_features.amplitude_sum_ns == 40);
-    assert(iot_feature_peak_indices()[0] == -1); // maximum at a[9], one sample before b
-    run(flat, 4); // no rise: the accumulators restart from zero each batch
-    assert(iot_features.peak_count == 0 && iot_features.amplitude_sum_ns == 0);
+    assert(iot_decomposition_peak_count() == 1);
+    assert(iot_decomposition_peak_indices()[0] == -1); // maximum at a[9]
+    run(flat, 4);
+    assert(iot_decomposition_peak_count() == 0);
 
-    // Run-time settings: shifts are clamped to 15, delta to >= 1; the
-    // identifier packet is flagged once per applied change.
+    // Run-time settings: shifts are clamped to 15, delta to >= 1, N to 1..8;
+    // the identifier packet is flagged once per applied change.
     assert(iot_feature_config_take());
     iot_requested_ses_shift_up = 99;
     iot_requested_peak_delta_ns = 0;
+    iot_requested_history_n = 20;
     assert(iot_feature_settings_pending());
     iot_feature_settings_apply();
     assert(iot_decompose_shift_up() == 15 && iot_requested_ses_shift_up == 15);
-    assert(iot_feature_peak_delta() == 1 && iot_requested_peak_delta_ns == 1);
+    assert(iot_decompose_peak_delta() == 1 && iot_requested_peak_delta_ns == 1);
+    assert(iot_feature_history_n() == 8 && iot_requested_history_n == 8);
     assert(!iot_feature_settings_pending());
     assert(iot_feature_config_take());
     assert(!iot_feature_config_take());
@@ -174,20 +200,18 @@ int main(void) {
         iot_decompose(input, n);
 #endif
 #if IOT_PROCESSING_LEVEL >= 2
-        iot_extract_features(n);
+        iot_extract_features(input, n);
 #endif
         iot_transmit_selected(input);
         ++iot_batch_id;
     }
 #if IOT_PROCESSING_LEVEL == 2
-    // uint32/int32 boundaries, peak indices, explicit status encoding, no
-    // stale values.
+    // uint32 boundaries, explicit status encoding, no stale values.
     iot_features.status = 0;
-    iot_features.peak_count = 2;
-    iot_features.amplitude_sum_ns = UINT32_MAX;
-    iot_features.tonic_delta_ns = INT32_MIN;
-    ((int32_t *)iot_feature_peak_indices())[0] = INT32_MIN;
-    ((int32_t *)iot_feature_peak_indices())[1] = 299;
+    iot_features.tonic_ratio_milli = UINT32_MAX;
+    iot_features.coast_ratio_milli = 0;
+    iot_features.tonic_ns = 65535;
+    iot_features.coast_ns = UINT32_MAX;
     iot_transmit_features();
     for (unsigned status = 1; status <= 4; ++status) {
         iot_features.status = status;
@@ -209,30 +233,31 @@ int main(void) {
                         self.assertTrue(lines[cursor].startswith("C,%d,8,10,%d," % (level, n)))
                         cursor += 1
                         if level and index == 0:
-                            expected = "X,@2,%d,%d,%d" % (level, config_define("IOT_SES_SHIFT_UP"),
-                                                          config_define("IOT_SES_SHIFT_DOWN"))
-                            if level == 2:
-                                expected += ",%d" % config_define("IOT_PEAK_DELTA_NS")
+                            expected = "X,@3,%d,%d,%d,%d,%d" % (
+                                level, config_define("IOT_SES_SHIFT_UP"),
+                                config_define("IOT_SES_SHIFT_DOWN"),
+                                config_define("IOT_PEAK_DELTA_NS"),
+                                config_define("IOT_FEATURE_HISTORY"))
                             self.assertEqual(lines[cursor], expected)
                             cursor += 1
                         for kind in payloads:
                             fields = lines[cursor].split(",")
                             cursor += 1
-                            self.assertEqual(fields[:6], [kind, "@3" if kind == "F" else "@1",
+                            self.assertEqual(fields[:6], [kind, {"S": "@1", "D": "@2", "F": "@4"}[kind],
                                 str(4294967295 if index == 0 else 0), "5000000000", "10", "8"])
                             if kind == "F":
-                                # Constant input: valid, no peaks, no tonic change.
-                                self.assertEqual(fields[6:], [str(n), "0", "3", "0", "0", "0"])
-                            else:
-                                count = n if kind == "S" else 2 * n
-                                self.assertEqual(int(fields[6]), count)
-                                self.assertEqual(len(fields[7:]), count)
-                                if kind == "D":  # tonic 1000, phasic 0
-                                    self.assertEqual(fields[7:], ["1000", "0"] * n)
+                                # Constant input: valid, ratios 1 (1000), tonic
+                                # 1000 nS, flat coastline.
+                                self.assertEqual(fields[6:], [str(n), "0", "4", "1000", "1000", "1000", "0"])
+                            elif kind == "S":
+                                self.assertEqual(int(fields[6]), n)
+                                self.assertEqual(len(fields[7:]), n)
+                            else:  # D: tonic 1000, phasic 0, then no peaks
+                                self.assertEqual(int(fields[6]), 2 * n)
+                                self.assertEqual(fields[7:], ["1000", "0"] * n + ["0"])
                     if level == 2:
                         self.assertEqual(lines[cursor].split(",")[7:],
-                                         ["0", "5", "2", "4294967295", "-2147483648",
-                                          "-2147483648", "299"])
+                                         ["0", "4", "4294967295", "0", "65535", "4294967295"])
                         cursor += 1
                         for status in range(1, 5):
                             self.assertEqual(lines[cursor].split(",")[7:], [str(status), "0"])
@@ -307,8 +332,9 @@ static void iDACs_set_currents(unsigned code, unsigned channel) { ++idac_writes;
 
         transmit.c is compiled with a level-1 config (the decomposition
         level): the S packet keeps its @1 header, the one-shot X identifier
-        carries the two tonic windows only, and D interleaves the stored
-        tonic with the phasic recomputed as conductance - tonic (signed).
+        carries the processing settings, and D interleaves the stored tonic
+        with the phasic recomputed as conductance - tonic (signed), followed
+        by the peak count and the peak indices.
         """
         with tempfile.TemporaryDirectory(prefix="iot-wire-", dir="/tmp/opencode") as directory:
             directory = Path(directory)
@@ -338,10 +364,15 @@ static unsigned mmio_region_read32(uintptr_t addr, unsigned offset) { return 1; 
 
 // Decomposition output stubs: 3 samples, phasic of both signs.
 static uint16_t tonic[3] = {65535, 1234, 0};
+static int32_t peaks[2] = {-1, 2};
 uint32_t iot_decompose_shift_up(void) { return 7; }
 uint32_t iot_decompose_shift_down(void) { return 5; }
+uint32_t iot_decompose_peak_delta(void) { return 9; }
+uint32_t iot_feature_history_n(void) { return 4; }
 uint32_t iot_decomposition_samples(void) { return 3; }
 const uint16_t *iot_decomposition_tonic(void) { return tonic; }
+uint32_t iot_decomposition_peak_count(void) { return 2; }
+const int32_t *iot_decomposition_peak_indices(void) { return peaks; }
 static bool pending_config;
 bool iot_feature_config_take(void) { bool p = pending_config; pending_config = false; return p; }
 
@@ -359,14 +390,14 @@ int main(void) {
     // recomputed from the conductance: 0-65535, 1234-1234, 65535-0.
     output[0] = '\0';
     iot_transmit_decomposition(values);
-    assert(strcmp(output, "D,@1,42,5000000000,10,8,6,65535,-65535,1234,0,0,65535\n") == 0);
-    // A pending change prepends the one-shot X identifier (tonic windows
-    // only at the decomposition level) and is consumed by it.
+    assert(strcmp(output, "D,@2,42,5000000000,10,8,6,65535,-65535,1234,0,0,65535,2,-1,2\n") == 0);
+    // A pending change prepends the one-shot X identifier and is consumed
+    // by it.
     output[0] = '\0';
     pending_config = true;
     iot_transmit_feature_info();
     iot_transmit_decomposition(values);
-    assert(strcmp(output, "X,@2,1,7,5\nD,@1,42,5000000000,10,8,6,65535,-65535,1234,0,0,65535\n") == 0);
+    assert(strcmp(output, "X,@3,1,7,5,9,4\nD,@2,42,5000000000,10,8,6,65535,-65535,1234,0,0,65535,2,-1,2\n") == 0);
     pending_config = true;
     assert(iot_feature_config_take());
     assert(!iot_feature_config_take());
@@ -387,7 +418,7 @@ int main(void) {
         pinned on so the per-sample tonic is stored and can be checked.
         """
         directory = Path(directory)
-        for name in ("decompose.c", "decompose.h", "features.c", "features.h"):
+        for name in ("decompose.c", "decompose.h", "features.c", "features.h", "div64.h"):
             shutil.copy(IOT_DIR / name, directory / name)
         (directory / "iot_config.h").write_text(patched_config(level, debug))
         test = directory / "test.c"
@@ -575,12 +606,12 @@ int main(void) {
 
     @unittest.skipUnless(shutil.which("gcc"), "host GCC required")
     def test_decomposition_only_build(self):
-        """The decomposition-only level (IOT 1) decomposes; the threshold sleeps.
+        """The decomposition-only level (IOT 1): tonic, peaks and settings.
 
-        A level-1 build stores the tonic (for its D packet) and has no peak
-        detector: the threshold request symbol exists (so JTAG writes never
-        fail) but stays inert — only a tonic-window request flags the
-        one-shot X identifier.
+        A level-1 build stores the tonic and detects the peaks for its D
+        packet; any processing request (tonic windows, peak threshold, or the
+        history N, which only matters at level 2) is committed at the DMA
+        boundary and announced once with the X identifier.
         """
         decomp_only_test = r'''
 #include <assert.h>
@@ -591,27 +622,25 @@ int main(void) {
 
 int main(void) {
     assert(iot_feature_config_take()); // startup announcement
+    iot_requested_ses_shift_up = iot_requested_ses_shift_down = 1;
+    iot_requested_peak_delta_ns = 20;
+    assert(iot_feature_settings_pending());
+    iot_feature_settings_apply();
+    assert(!iot_feature_settings_pending());
+    assert(iot_feature_config_take());
+    assert(!iot_feature_config_take());
     const uint16_t x[3] = {1000, 2000, 2000};
-    iot_decompose_set_shifts(1, 1);
     iot_decompose(x, 3);
     assert(iot_decomposition_samples() == 3);
     assert(iot_decomposition_tonic()[0] == 1000 && iot_decomposition_tonic()[1] == 1500 &&
            iot_decomposition_tonic()[2] == 1750);
-    // The threshold request is inert at this level: it neither triggers the
-    // settings commit nor the one-shot identifier.
-    iot_requested_ses_shift_up = 1;
-    iot_requested_ses_shift_down = 1;
-    iot_requested_peak_delta_ns = 20;
-    assert(!iot_feature_settings_pending());
-    assert(!iot_feature_config_take());
-    // A tonic-window request does both, exactly once.
-    iot_requested_ses_shift_down = 3;
+    // Phasic 0, 500, 250: rises 500 >= 20 then falls 250 >= 20 -> one peak at x[1].
+    assert(iot_decomposition_peak_count() == 1 && iot_decomposition_peak_indices()[0] == 1);
+    // The history request is accepted (and announced) even at this level.
+    iot_requested_history_n = 3;
     assert(iot_feature_settings_pending());
     iot_feature_settings_apply();
-    assert(!iot_feature_settings_pending());
-    assert(iot_decompose_shift_up() == 1 && iot_decompose_shift_down() == 3);
-    assert(iot_feature_config_take());
-    assert(!iot_feature_config_take());
+    assert(iot_feature_history_n() == 3 && iot_feature_config_take());
     return 0;
 }
 '''

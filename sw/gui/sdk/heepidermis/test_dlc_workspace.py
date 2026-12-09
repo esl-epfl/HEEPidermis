@@ -41,6 +41,14 @@ class DLCWorkspaceTests(unittest.TestCase):
         panel.offset_uv, panel.filter_size, panel.analysis_generation = 0, 10, 0
         panel.dlc_interpolation = SimpleNamespace(get=lambda: mode)
         panel.compare_dlc = SimpleNamespace(get=lambda: compare)
+        # Batch/feature/decomposition state the snapshot reads directly; the
+        # tests only exercise the raw and dLC reconstruction traces.
+        panel.batch_markers = []
+        panel.feature_times = []
+        for name in ("feature_tonic_ratio", "feature_coast_ratio",
+                     "feature_tonic_ns", "feature_coast_ns",
+                     "decomp_times", "decomp_tonic_ns", "decomp_phasic_ns"):
+            setattr(panel, name, [])
         return panel
 
     def test_snapshot_interpolation_ignores_raw_and_overflow_values(self):

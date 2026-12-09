@@ -21,8 +21,9 @@
 // JTAG symbol, applied between batches.
 #define INJECTED_CURRENT_NA 880
 // Processing ladder: 0 = acquisition only, 1 = + tonic/phasic decomposition
-// (D packets), 2 = + feature extraction (F packets). Reserved: 3 = distance
-// to inference boundary, 4 = inference. Neither is implemented.
+// and phasic peaks (D packets), 2 = + feature extraction (F packets: tonic
+// and coastline ratios). Reserved: 3 = distance to inference boundary,
+// 4 = inference. Neither is implemented.
 #define IOT_PROCESSING_LEVEL 2
 // Diagnostic: freeze the P reference used by the LUT conversion to a fixed
 // frequency (Hz) instead of measuring it from the coarse counter each batch.
@@ -46,14 +47,20 @@
 // (0 = the tonic is the signal itself). Startup values only: the GUI updates
 // them at run time through iot_requested_ses_shift_up / _down, applied
 // between DMA transactions.
-#define IOT_SES_SHIFT_UP 3
+#define IOT_SES_SHIFT_UP 4
 #define IOT_SES_SHIFT_DOWN 3
-// Phasic peak detector threshold in nS (level 2): a peak counts when the
-// phasic rises at least this much above the preceding valley and then falls
-// at least this much below the peak (hysteresis, no arrays). Minimum 1.
-// Startup value only: the GUI updates it at run time through
-// iot_requested_peak_delta_ns, applied between DMA transactions.
+// Phasic peak detector threshold in nS (decomposition stage, reported in the
+// D packet): a peak counts when the phasic rises at least this much above the
+// preceding valley and then falls at least this much below the peak
+// (hysteresis). Minimum 1. Startup value only: the GUI updates it at run time
+// through iot_requested_peak_delta_ns, applied between DMA transactions.
 #define IOT_PEAK_DELTA_NS 7
+// Feature history (level 2): each feature is reported as the ratio of this
+// window's value to the mean of the previous N windows. 1..8. Startup value
+// only: the GUI updates it at run time through iot_requested_history_n,
+// applied between DMA transactions (which also restarts the history).
+#define IOT_FEATURE_HISTORY 8
+#define IOT_FEATURE_HISTORY_MAX 8
 // Largest batch (samples per DMA half) when processing is enabled.
 #define IOT_PROCESSING_MAX_SAMPLES 300
 
@@ -98,9 +105,10 @@
 #define IOT_BUFFER_SAMPLES IOT_MAX_SAMPLES
 #endif
 
-// The D packet (tonic/phasic per sample) is sent at level 1, and at level 2
-// only in debug mode; only then is the per-sample tonic stored (uint16 in
-// SRAM1). The phasic is recomputed as conductance - tonic when transmitting.
+// The D packet (tonic/phasic per sample and the phasic peaks) is sent at
+// level 1, and at level 2 only in debug mode; only then are the per-sample
+// tonic (uint16 in SRAM1) stored and the peaks detected. The phasic is
+// recomputed as conductance - tonic when transmitting.
 #define IOT_STORE_TONIC (IOT_PROCESSING_LEVEL == 1 || \
                          (IOT_PROCESSING_LEVEL == 2 && IOT_FEATURES_DEBUG))
 
@@ -144,14 +152,18 @@
 #if IOT_PEAK_DELTA_NS < 1
 #error "IOT_PEAK_DELTA_NS must be at least 1 nS"
 #endif
+#if IOT_FEATURE_HISTORY < 1 || IOT_FEATURE_HISTORY > IOT_FEATURE_HISTORY_MAX
+#error "IOT_FEATURE_HISTORY must be 1..IOT_FEATURE_HISTORY_MAX"
+#endif
 // SRAM1 budget: the DMA double buffer (8 bytes per sample: two 32-bit
-// halves) plus the optional uint16 tonic (2 bytes per sample).
-#if (8 + 2) * IOT_PROCESSING_MAX_SAMPLES > IOT_BANK_BYTES
-#error "DMA buffer and tonic array must fit SRAM1 (10 bytes per sample)"
+// halves) plus the optional uint16 tonic (2 bytes per sample) and int32
+// peak indices (at most one peak per two samples: 2 bytes per sample).
+#if (8 + 2 + 2) * IOT_PROCESSING_MAX_SAMPLES + 4 > IOT_BANK_BYTES
+#error "DMA buffer, tonic and peak arrays must fit SRAM1 (12 bytes per sample)"
 #endif
 #endif
 
-// F,@3 status codes. Nonzero status means no feature values on the wire.
+// F,@4 status codes. Nonzero status means no feature values on the wire.
 // TOO_SHORT and CAPACITY are no longer produced (any batch length works);
 // they keep their numbers so the codes stay unambiguous.
 #define IOT_STATUS_VALID 0U

@@ -49,13 +49,14 @@ class ArduinoPacketTests(unittest.TestCase):
         panel, logs = self.panel()
         self.feed(panel, 100.0, "C,2,8,10,2,756925,30000,756925,30000")
         self.feed(panel, 100.0, "S,@1,1,1000,10,8,2,1000,500")
-        self.feed(panel, 100.0, "D,@1,1,1000,10,8,4,900,100,600,-100")
-        self.feed(panel, 100.0, "F,@3,1,1000,10,8,2,0,4,1,405,72,1")
+        self.feed(panel, 100.0, "D,@2,1,1000,10,8,4,900,100,600,-100,0")
+        self.feed(panel, 100.0, "F,@4,1,1000,10,8,2,0,4,1250,830,9000,450")
         series = panel.get_series()
         self.assertEqual(set(series), set(panel.signals()) - {"batch_marker", "device_peak_marker"})
         self.assert_values(series["conductance_uS"]["values"], [1.0, 0.5])
         self.assertEqual(series["device_phasic_ns"]["values"], [100.0, -100.0])
-        self.assert_values(series["peak_rate_hz"]["values"], [5.0])  # 1 peak in 2 samples at 10 Hz
+        self.assert_values(series["tonic_ratio"]["values"], [1.25])
+        self.assert_values(series["window_coastline_ns"]["values"], [450.0])
         self.assertFalse(any("Ignored" in m or "Invalid" in m for m in logs), logs)
         self.assertEqual(len(panel.plot_snapshot({"batch_marker"}).get_markers(0, 10)), 1)
         self.assertEqual(panel.recording_snapshot()["count"], 2)
@@ -67,11 +68,11 @@ class ArduinoPacketTests(unittest.TestCase):
             header = f"{batch_id},{batch_id * 1000},1,8"
             empty = batch_id == 4
             self.feed(panel, 100.0, f"S,@1,{header},0" if empty else f"S,@1,{header},1,1000")
-            self.feed(panel, 100.0, f"D,@1,{header},0" if empty else f"D,@1,{header},2,900,100")
-            self.feed(panel, 100.0, f"F,@3,{header},1,3,0" if empty
-                      else f"F,@3,{header},1,0,4,1,405,72,0")
+            self.feed(panel, 100.0, f"D,@2,{header},0,0" if empty else f"D,@2,{header},2,900,100,0")
+            self.feed(panel, 100.0, f"F,@4,{header},1,3,0" if empty
+                      else f"F,@4,{header},1,0,4,1000,1000,500,50")
         series = panel.get_series()
-        for name in ("conductance_uS", "device_tonic_ns", "device_phasic_ns", "peak_rate_hz"):
+        for name in ("conductance_uS", "device_tonic_ns", "device_phasic_ns", "tonic_ratio"):
             segments = series[name]["segments"]
             self.assertEqual(len(set(segments)), 3, (name, segments))
             self.assertFalse(any(math.isnan(v) for v in series[name]["values"]), name)
@@ -101,8 +102,8 @@ class ArduinoPacketTests(unittest.TestCase):
         for batch_id in (1, 3):
             header = f"{batch_id},{batch_id * 1000},1,8"
             self.feed(panel, 100.0, f"S,@1,{header},1,1000")
-            self.feed(panel, 100.0, f"D,@1,{header},2,900,100")
-            self.feed(panel, 100.0, f"F,@3,{header},1,0,4,1,405,72,0")
+            self.feed(panel, 100.0, f"D,@2,{header},2,900,100,0")
+            self.feed(panel, 100.0, f"F,@4,{header},1,0,4,1000,1000,500,50")
         saved = panel.get_series()
         offset = 2.5  # workspace alignment, included in exported signal times
         exported = [{"device": "arduino", "signal": name,
