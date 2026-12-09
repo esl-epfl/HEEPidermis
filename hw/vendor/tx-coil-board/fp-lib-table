@@ -1,0 +1,4 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "tx-coil") (type "KiCad") (uri "${KIPRJMOD}/tx-coil.pretty") (options "") (descr "HEEPidermis TX coil footprints"))
+)

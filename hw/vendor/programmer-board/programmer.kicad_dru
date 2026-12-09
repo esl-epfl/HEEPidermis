@@ -1,0 +1,25 @@
+(version 1)
+
+# Minimum widths per net class (the net-class width is only the default for new tracks)
+(rule "Power min width"
+	(condition "A.NetClass == 'Power'")
+	(constraint track_width (min 0.3mm)))
+
+(rule "Coil min width"
+	(condition "A.NetClass == 'Coil'")
+	(constraint track_width (min 0.4mm)))
+
+(rule "GND min width"
+	(condition "A.NetClass == 'GND'")
+	(constraint track_width (min 0.3mm)))
+
+# Neck-down allowed into the TSSOP-20 level shifter pins (0.4 mm wide pads)
+(rule "Power neck-down at U3"
+	(condition "A.NetClass == 'Power' && A.intersectsCourtyard('U3')")
+	(constraint track_width (min 0.2mm)))
+
+# Clock lines: keep other nets at least 0.25 mm away (the two clock GPIO
+# lines may run next to each other at 0.2 mm, they form one divider)
+(rule "Clock isolation"
+	(condition "A.NetClass == 'Clock' && B.NetClass != 'Clock'")
+	(constraint clearance (min 0.25mm)))
