@@ -6,7 +6,7 @@
     rest_time: 10.0
     block_order: control stress
     repetitions: 1
-    fullscreen: true
+    fullscreen: false
     font_size: 0
     background: "#101014"
     foreground: "#f2f2f2"

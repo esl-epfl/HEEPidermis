@@ -12,7 +12,7 @@ from scipy.signal import butter, find_peaks, sosfiltfilt
 
 from ..tools.timeseries import Timeseries
 from ..tools.ts_params import (
-    TSP_CHANNELS, TSP_CITATION, TSP_COVERAGE, TSP_FEATURE, TSP_MAGNITUDE,
+    TSP_CHANNELS, TSP_CITATION, TSP_COVERAGE, TSP_DISCARD, TSP_FEATURE, TSP_MAGNITUDE,
     TSP_PEAK_COUNT, TSP_PROCESSING, TSP_SOURCE, TSP_SUBJECT, TSP_UNITS,
     TSP_VALID, TSP_WINDOW_S,
 )
@@ -87,12 +87,22 @@ def decompose_conductance(data, **options):
     if segments is not None:
         boundary |= np.diff(segments.data) != 0
     valid = np.isfinite(values) & (values > 0)
+    discarded = np.zeros(len(time), dtype=bool)
+    for start, end in data.params.get(TSP_DISCARD, ()):
+        discarded |= (time >= start) & (time < end)
+        boundary |= (time[:-1] < end) & (time[1:] >= start)
+    valid &= ~discarded
     if p["interpolate_gaps"]:
         if not valid.any():
             raise ValueError("No valid conductance samples to interpolate from.")
-        index = np.arange(len(values))
-        values = np.interp(index, index[valid], values[valid])
-        valid = np.ones(len(values), dtype=bool)
+        # Explicit exclusions are hard boundaries, never interpolated through.
+        edges = np.flatnonzero(np.r_[True, boundary, True])
+        for a, b in zip(edges[:-1], edges[1:]):
+            index = np.arange(a, b)
+            good = index[valid[a:b]]
+            if len(good):
+                values[a:b] = np.interp(index, good, values[good])
+                valid[a:b] = ~discarded[a:b]
     starts = np.flatnonzero(np.r_[True, boundary | ~valid[:-1] | ~valid[1:]])
     peak_times, peak_heights, peak_blocks = [], [], []
     cutoffs = []
@@ -229,7 +239,8 @@ def conductance_S_to_features(data, feature_names=None, **options):
     for start, stop in zip(starts, times):
         values, count, fraction = summarize_window(decomposition, start, stop,
                                                    relative=p["relative_windows"])
-        usable = fraction >= p["min_coverage"]
+        usable = (fraction >= p["min_coverage"] and
+                  not any(start < b and stop > a for a, b in data.params.get(TSP_DISCARD, ())))
         for name in FEATURE_NAMES:
             columns[name].append(values[name] if usable else np.nan)
         valid.append(usable)

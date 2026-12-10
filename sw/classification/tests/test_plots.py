@@ -217,5 +217,61 @@ class PlotTests(unittest.TestCase):
                                     ("peak_rate_per_min", "level_mean_S"), (500., 600.))
 
 
+class GuiDecompositionPlotTests(unittest.TestCase):
+    """The extra tonic/phasic rows plot_recording adds for GUI-decomposition features."""
+
+    @staticmethod
+    def _stub_analyze(times, values, segments, algorithm, smoothing, prominence, *args, **kwargs):
+        """2 µS tonic ramping 0.01 uS/s plus one 0.5 uS phasic peak at t = 30 s."""
+        times = np.asarray(times, dtype=float)
+        tonic = 2. + times * .01
+        phasic = np.zeros(len(times))
+        apex = int(np.argmin(np.abs(times - 30.)))
+        half = 10
+        for offset in range(-half, half + 1):
+            index = apex + offset
+            if 0 <= index < len(phasic):
+                phasic[index] = .5 * (1. - abs(offset) / half)
+        peaks = np.zeros(len(times), dtype=bool)
+        peaks[apex] = True
+        return tonic, phasic, peaks
+
+    @classmethod
+    def setUpClass(cls):
+        from unittest.mock import patch
+        from sw.classification.features.gui_eda_to_features import gui_eda_to_features
+        cls.recording = synthetic("g", 0)          # Constant 2 uS conductance.
+        with patch("sw.classification.features.gui_eda_to_features.analyze", cls._stub_analyze):
+            cls.features = gui_eda_to_features(cls.recording)
+
+    def test_decomposition_rows_with_marked_peaks(self):
+        from unittest.mock import patch
+        figure = plot_recording(self.recording, self.recording, self.features, None,
+                                tuple(self.features), None)
+        plt.close(figure)                       # Rows exist also from the real solver.
+        with patch("sw.classification.features.gui_eda_to_features.analyze", self._stub_analyze):
+            figure = plot_recording(self.recording, self.recording, self.features, None,
+                                    tuple(self.features), None)
+        # Conductance + tonic + phasic + the three feature rows.
+        self.assertEqual(len(figure.axes), 6)
+        tonic, phasic = figure.axes[1], figure.axes[2]
+        self.assertIn("Tonic", tonic.get_ylabel())
+        self.assertIn("Phasic", phasic.get_ylabel())
+        # The tonic row is the stub's ramp in microsiemens.
+        line = tonic.lines[0]
+        np.testing.assert_allclose(line.get_ydata(), 2. + line.get_xdata() * .01, atol=1e-9)
+        # The phasic row marks the detected peak as a star at its height.
+        stars = [c for c in phasic.collections if c.get_offsets().shape[0] == 1]
+        self.assertEqual(len(stars), 1)
+        np.testing.assert_allclose(stars[0].get_offsets()[0], [30., .5], atol=1e-9)
+        plt.close(figure)
+        # Without GUI features no decomposition rows appear (Setz view unchanged).
+        setz_features = conductance_S_to_features(self.recording, **OPTIONS)
+        figure = plot_recording(self.recording, self.recording, setz_features, None,
+                                ("level_mean_S",), None)
+        self.assertEqual(len(figure.axes), 2)
+        plt.close(figure)
+
+
 if __name__ == "__main__":
     unittest.main()

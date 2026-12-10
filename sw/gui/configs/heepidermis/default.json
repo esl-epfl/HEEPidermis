@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "project": "gsr/demo",
+  "project": "gui/demo",
   "mcu_freq": 10000000,
   "port": "/dev/serial/by-id/usb-FTDI_Quad_RS232-HS-if02-port0",
   "baud": 500000,

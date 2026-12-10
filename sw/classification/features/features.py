@@ -52,6 +52,27 @@ FEATURE_SELECTION_JUAN = [
     PEAK_RATE_PER_MIN,
 ]
 
+# Features computed from the measurement GUI's own tonic/phasic decomposition
+# (sw/gui/common/eda.py): the smoothness-prior tonic with the phasic driver as
+# its residual, per window. Amplitudes keep the pipeline's siemens convention;
+# the solver itself runs on microsiemens exactly as the GUI shows it.
+PHASIC_PEAK_RATE_PER_MIN = "phasic_peak_rate_per_min"
+PHASIC_PEAK_AMPLITUDE_S  = "phasic_peak_amplitude_S"
+TONIC_SLOPE_S_PER_S      = "tonic_slope_S_per_s"
+
+GUI_DECOMPOSITION_FEATURES = (
+    PHASIC_PEAK_RATE_PER_MIN, PHASIC_PEAK_AMPLITUDE_S, TONIC_SLOPE_S_PER_S,
+)
+
+# The gui/iot firmware's own per-window features (device_ratios_to_features):
+# each value compared with the mean of the previous N windows (×, 1 =
+# unchanged). Computed by the device itself at processing level 2 and
+# bit-exactly mirrored on the host by running the firmware's C.
+TONIC_RATIO     = "tonic_ratio"
+COASTLINE_RATIO = "coastline_ratio"
+
+DEVICE_RATIO_FEATURES = (TONIC_RATIO, COASTLINE_RATIO)
+
 # Setz et al., Table I: MIST, nonrelative features, linear SVM.
 MIST_LINEAR_FEATURES = (
     PEAK_HEIGHT_MEAN_S, PEAK_HEIGHT_Q50_S, PEAK_HEIGHT_Q85_S,

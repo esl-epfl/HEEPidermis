@@ -117,18 +117,24 @@ skips the song to recovery). Full tracks are supported through an optional
 
 ## Events and results
 
-Yellow `SSST <section> start/end` boundaries identify instructions, neutral
+Every phase publishes its usual event to the JSONL feed and the `--save` file:
+yellow `SSST <section> start/end` boundaries identify instructions, neutral
 countdowns, read-aloud trials, verdicts, tone matching, rest, number
 selection, singing instructions, anticipation, preparation, singing and
 recovery. Run boundaries are `SSST start/end/aborted` (and `SSST restart`
-when the end screen starts a fresh run). All obey the
-workspace Start/stop visibility toggle. Stimulus onsets use `stimulus`;
+when the end screen starts a fresh run). Stimulus onsets use `stimulus`;
 real verdicts use green/red and carry the trial's `points`. Karaoke line
 transitions, song selection, recognized pauses and scripted feedback are
 also timestamped. SPACE skips and aborts are explicit in the event details.
 
+To keep the workspace timeline readable, only six of these events become
+recording markers: the **reading aloud start/end**, **Pitch start/end** and
+**Song start/end** section boundaries. All other events stay in the JSONL
+feed and the saved JSON (they remain fully documented there) but are not
+drawn on the measurement plots.
+
 `--save` preserves configuration, speech/pitch/singing trials with their
 points, song metadata, feedback and the entire timeline. As with MIST, the
-JSONL feed is echoed to the terminal and imported by the Tests device;
-workspace recordings retain every marker. See [songs/README.md](songs/README.md)
+JSONL feed is echoed to the terminal and imported by the Tests device.
+See [songs/README.md](songs/README.md)
 for file names, excerpt starts and lyric timestamps.

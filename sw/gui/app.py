@@ -35,7 +35,7 @@ from tkinter import filedialog, messagebox, ttk
 import traceback
 import time
 
-from .common.plots import TimePlot, TimeViewport, Trace
+from .common.plots import blend, TimePlot, TimeViewport, Trace
 from .common import features
 from .common.session import read_session, write_session
 from .common.timing import AlignedSnapshot
@@ -47,6 +47,7 @@ from .common.widgets import Collapsible, ScrollPane, Tooltip
 from .sdk.heepidermis.panel import VCOGui
 from .sdk.biopac.panel import BiopacGUI
 from .sdk.shimmer.panel import ShimmerGUI
+from .sdk.arduino.panel import ArduinoGUI
 from .sdk.tests.panel import TestsPanel
 from .sdk.classification.panel import ClassificationPanel
 from .sdk.tests.recording import MARKER_COLORS  # Standard event-marker palette.
@@ -61,6 +62,9 @@ TRANSFORM_CHOICES = ("line", "markers", "steps", "spline")
 COMPARISON_CHOICES = ("NRMSE (A vs B)", "Correlation (A vs B)", "Difference (A − B)", "Ratio (A / B)")
 PLOT_ROWS_MAX = 16
 REFRESH_MS = 200
+# Seconds a display rebuild may run before the status bar announces it; faster
+# frames complete silently so the status text does not flash on every tick.
+PLOT_STATUS_DELAY_S = 0.4
 # Seconds the close sequence may take in the background before the process is
 # force-exited (device flushes normally finish well inside this window).
 CLOSE_GRACE_S = 3.0
@@ -80,6 +84,8 @@ class SignalRow:
     color: str = ""  # Assigned on creation; as distinct as possible per row.
     alpha: float = 1.0
     zorder: int = 0
+    # Marker rows keep each event's own color until the user picks one.
+    color_set: bool = False
     hidden: bool = False  # Display-only: hidden rows stay configured and saved.
     comparison: str = COMPARISON_CHOICES[0]
     source_a: str = ""
@@ -90,10 +96,13 @@ class SignalRow:
     y_min: float = 0.0
     y_max: float = 1.0
     range_set: bool = False  # True once the user edits any range field.
+    # Display-only trailing moving mean over samples (1 = off). Like amplify
+    # and transform it changes only the plot, never the recorded data.
+    moving_mean: int = 1
     # Feature-extraction settings (device == "features"): the decomposition
     # algorithm and peak parameters used by this feature row.
     algorithm: str = ""
-    smoothing: float = 1.0
+    smoothing: float = 200.0
     prominence: float = 0.01
 
 
@@ -110,6 +119,8 @@ class Annotation:
     description: str = ""
     color: str = "#ffffff"
     signal: str = ""
+    end: float | None = None
+    category: str = ""
 
 
 def range_default(row: SignalRow):
@@ -132,6 +143,11 @@ DEVICES = (
     {"key": "shimmer", "name": "Shimmer", "panel": ShimmerGUI, "category": "Devices",
      "description": "Shimmer3 GSR+ skin conductance over Bluetooth SPP or dock UART; "
                     "connection is automatic (pairing + serial bind handled in-app)."},
+    {"key": "arduino", "name": "Arduino", "panel": ArduinoGUI, "category": "Devices",
+     "description": "kHEEP node: Arduino Nano 33 BLE (sw/arduino/forwarder) speaking the "
+                    "kHEEP Calm protocol with the node's keys; decrypted into batch "
+                    "conductance and decomposition signals, autosaved; serves the kHEEP "
+                    "gateway and runs the dashboard's device commands; programs the board."},
     {"key": "empatica", "name": "Empatica", "panel": None, "category": "Devices",
      "description": "Not implemented yet; SDK slot reserved in sw/gui/sdk/empatica."},
     {"key": "classification", "name": "Classification", "panel": ClassificationPanel,
@@ -216,6 +232,31 @@ def amplify_values(values, mode):
     except ValueError:
         return values, False
     return [v * factor for v in values], False
+
+
+def moving_mean_values(values, window, segments=None):
+    """Trailing moving mean over samples; window 1 returns the values as-is.
+
+    The average never crosses a segment boundary (segments mark recording
+    gaps/reconstructions), and partial windows at the start of a run average
+    the samples available so far, matching the device panels' moving average.
+    """
+    window = int(window)
+    if window <= 1 or not values:
+        return values
+    out = [0.0] * len(values)
+    run_start = 0
+    total = 0.0
+    for index, value in enumerate(values):
+        if segments is not None and index > 0 and segments[index] != segments[index - 1]:
+            run_start = index
+            total = 0.0
+        total += value
+        if index - run_start >= window:
+            total -= values[index - window]
+        count = min(window, index - run_start + 1)
+        out[index] = total / count
+    return out
 
 
 def _channels(color: str):
@@ -410,12 +451,16 @@ class Workspace:
         self.refresh_job = None
         self.file_future = None
         self.file_action = None
+        self.loaded_csv_path = None  # Last CSV loaded here; Save defaults to its name.
+        self._pending_csv_path = None
         self.recording_directories = []
         self.annotations: list[Annotation] = []
         self.selected_annotation: Annotation | None = None
         self.annotation_edit_active = False
         self.annotation_edit_backup: dict | None = None
         self._edit_bind_ids: list[str] = []
+        self.demo_mode = tk.BooleanVar(value=False)
+        self._demo_active = False
 
         self._build()
         self._load_state()
@@ -526,17 +571,17 @@ class Workspace:
         # X/hide/color lead the row so they are always visible and next to
         # each other, before the signal pickers.
         for column, (weight, minimum) in enumerate(zip(
-                (1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1),
-                (36, 42, 32, 96, 120, 40, 48, 58, 60, 60, 52, 68, 40, 36, 195, 195, 48))):
+                (1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1),
+                (36, 42, 32, 96, 120, 40, 48, 44, 58, 60, 60, 52, 68, 40, 36, 195, 195, 48))):
             self.signal_table.columnconfigure(column, weight=weight, minsize=minimum)
-        headers = ("X", "Hide", "", "Source", "Signal", "St", "Y", "Range", "Min", "Max",
+        headers = ("X", "Hide", "", "Source", "Signal", "St", "Y", "MA", "Range", "Min", "Max",
                    "Style", "Amplify", "α", "Z", "A", "B", "Conf.")
         for column, title in enumerate(headers):
             label = ttk.Label(self.signal_table, text=title, style="Muted.TLabel")
             label.grid(row=0, column=column, sticky="w", padx=2)
-            if column == 16:
+            if column == 17:
                 self.params_header = label
-            elif column in (14, 15):
+            elif column in (15, 16):
                 self.comparison_headers.append(label)
         self.params_header.grid_remove()
         add_bar = ttk.Frame(self.signals_section)
@@ -546,9 +591,10 @@ class Workspace:
         self.signal_hint = ttk.Label(
             self.signals_section,
             text="Stack chooses the plot row (all rows share the time axis). "
-                 "Range sets the y-axis: Auto fits the visible data, Fixed pins "
-                 "it to Min–Max (NRMSE defaults to 0–100, correlation to −1–1; "
-                 "device signals default to Auto). "
+                 "MA is a trailing moving mean over samples (1 = off, display "
+                 "only). Range sets the y-axis: Auto fits the visible data, "
+                 "Fixed pins it to Min–Max (NRMSE defaults to 0–100, "
+                 "correlation to −1–1; device signals default to Auto). "
                  "'normalize row/axis' overrides the amplification of every other "
                  "signal in the same stack and y-axis. Feature rows (conf.) extract "
                  "peaks, per-peak measures or the tonic/phasic decomposition from a "
@@ -610,12 +656,18 @@ class Workspace:
         self.transport_text = tk.StringVar(value="No device enabled")
         ttk.Label(nav, textvariable=self.transport_text, style="Muted.TLabel").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(2, 0))
-        ttk.Button(nav, text="−", width=4, command=lambda: self._zoom(2.0)).grid(row=3, column=0, padx=(0, 3), pady=(4, 0))
-        ttk.Button(nav, text="+", width=4, command=lambda: self._zoom(0.5)).grid(row=3, column=1, padx=3, pady=(4, 0))
+        # Fine steps (0.8x in, 1.25x out): each press is a subtle zoom, so a
+        # precise range is reachable without jumping past it.
+        ttk.Button(nav, text="−", width=4, command=lambda: self._zoom(1.25)).grid(row=3, column=0, padx=(0, 3), pady=(4, 0))
+        ttk.Button(nav, text="+", width=4, command=lambda: self._zoom(0.8)).grid(row=3, column=1, padx=3, pady=(4, 0))
         self.live_button = ttk.Button(nav, text="Live", command=self._go_live, style="Accent.TButton")
         self.live_button.grid(row=3, column=2, padx=(3, 0), pady=(4, 0))
-        ttk.Button(nav, text="Save CSV…", command=self.save_all).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.save_button = ttk.Button(nav, text="Save CSV…", command=self.save_all)
+        self.save_button.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ttk.Button(nav, text="Load CSV…", command=self.load_csv).grid(row=4, column=2, sticky="ew", pady=(4, 0))
+        ttk.Button(nav, text="CLEAR", command=self.clear_recording).grid(row=5, column=2, sticky="ew", pady=(4, 0))
+        ttk.Checkbutton(nav, text="Demo · rolling 5 min", variable=self.demo_mode,
+                        command=self._toggle_demo).grid(row=5, column=0, columnspan=2, sticky="w")
 
     # ----------------------------------------------------------------- devices
 
@@ -664,8 +716,11 @@ class Workspace:
         menu.columnconfigure(0, weight=1)
         menu.rowconfigure(3, weight=1)  # The description field takes the rest.
         self.annotation_time_var = tk.StringVar()
+        self.annotation_end_var = tk.StringVar()
+        self.annotation_kind_var = tk.StringVar(value="Marker")
         self.annotation_signal_var = tk.StringVar(value="(timestamp only)")
-        self.annotation_color = "#ffffff"
+        # Palette green by default: Positive regions take this color.
+        self.annotation_color = "#4caf50"
 
         actions = ttk.Frame(menu)
         actions.grid(row=0, column=0, sticky="ew")
@@ -693,7 +748,7 @@ class Workspace:
         # Only editable while an annotation is being edited; otherwise it shows
         # the timestamp where + Add would place a new marker.
         self.annotation_time_entry = ttk.Entry(controls, textvariable=self.annotation_time_var,
-                                               width=8, state="disabled")
+                                               width=8)
         self.annotation_time_entry.pack(side="left", padx=(2, 6))
         Tooltip(self.annotation_time_entry, "Selected annotation's timestamp "
                 "(editable while editing); otherwise where + Add would place a marker.")
@@ -702,7 +757,8 @@ class Workspace:
                                                  activebackground=self.annotation_color,
                                                  command=self._choose_annotation_color)
         self.annotation_color_button.pack(side="left")
-        Tooltip(self.annotation_color_button, "Annotation color (default white).")
+        Tooltip(self.annotation_color_button, "Annotation color (default green; "
+                "Positive regions take it, Discard stays grey).")
         ttk.Label(controls, text="Signal").pack(side="left", padx=(6, 0))
         self.annotation_signal_box = ttk.Combobox(controls, textvariable=self.annotation_signal_var,
                                                   width=14, state="readonly")
@@ -743,6 +799,30 @@ class Workspace:
                 "one moves the cursor to it and shows its fields here.")
 
         self._refresh_annotation_signal_choices()
+        region = ttk.Frame(menu)
+        region.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Combobox(region, textvariable=self.annotation_kind_var, state="readonly", width=9,
+                     values=("Marker", "Discard", "Positive")).pack(side="left")
+        ttk.Label(region, text="End s").pack(side="left", padx=(6, 2))
+        ttk.Entry(region, textvariable=self.annotation_end_var, width=9).pack(side="left")
+        ttk.Button(region, text="Set start", command=lambda: self._region_cursor(False)).pack(side="left", padx=3)
+        ttk.Button(region, text="Set end", command=lambda: self._region_cursor(True)).pack(side="left")
+        for variable in (self.annotation_time_var, self.annotation_end_var, self.annotation_kind_var):
+            variable.trace_add("write", self._apply_field_edits)
+
+    def _region_cursor(self, end):
+        stamp = self.viewport.cursor
+        if stamp is not None:
+            (self.annotation_end_var if end else self.annotation_time_var).set(f"{stamp:g}")
+
+    def _region_fields(self, stamp):
+        category = self.annotation_kind_var.get()
+        if category == "Marker":
+            return None, ""
+        end = float(self.annotation_end_var.get())
+        if not math.isfinite(end) or end <= stamp:
+            raise ValueError("Region end must be later than its start.")
+        return end, category
 
     def _device_toggled(self, key: str):
         device = next(item for item in DEVICES if item["key"] == key)
@@ -850,6 +930,12 @@ class Workspace:
             panel.series_provider = self._series_provider
             panel.on_change = self._rebuild_signal_choices
         self.panels[key] = panel
+        # The kHEEP node (Arduino) runs the dashboard's device commands on the
+        # HEEPidermis panel: it gets the live dict of panels.
+        if hasattr(panel, "attach_workspace"):
+            panel.attach_workspace(self.panels)
+        if self.demo_mode.get() and hasattr(panel, "set_preview"):
+            panel.set_preview(True)
         if hasattr(panel, "set_workspace_clock"):
             panel.set_workspace_clock(self.clock_origin)
         if key in self.saved_device_configurations:
@@ -873,6 +959,8 @@ class Workspace:
             except Exception as error:
                 traceback.print_exc()
                 self._log_error(f"Closing {device['name']} failed: {error}")
+        if self.closing:
+            return  # The window is going away; do not rebuild every table row.
         if key in self.report_tabs:
             self.reports.forget(self.report_tabs.pop(key))
         body = self.device_bodies.get(key)
@@ -968,7 +1056,9 @@ class Workspace:
         if self.file_future is not None and self.file_action == "load":
             def cleanup_loaded(future):
                 if not future.cancelled() and future.exception() is None:
-                    future.result()[0].cleanup()
+                    directory = future.result()[0]
+                    if directory is not None:
+                        directory.cleanup()
             self.file_future.add_done_callback(cleanup_loaded)
             self.file_future.cancel()
         for key in list(self.panels):
@@ -1119,6 +1209,19 @@ class Workspace:
                 keys.append(f"{device['key']}:{signal}")
         return keys
 
+    def _is_marker_row(self, row: SignalRow) -> bool:
+        """Whether a signal row is an event/marker overlay (Tests events,
+        gui/iot batch markers, …) whose z-order layers the event lines."""
+        if row.device == "tests":
+            return True
+        panel = self.panels.get(row.device)
+        if panel is None:
+            return False
+        try:
+            return panel.signals().get(row.signal, {}).get("kind") in ("events", "markers")
+        except Exception:
+            return False
+
     def _validate_source(self, source, series_keys):
         """Validate a 'device:signal' source, tolerating disabled devices.
 
@@ -1129,7 +1232,9 @@ class Workspace:
         if source in series_keys:
             return source
         device, _, _signal = source.partition(":")
-        if device in {entry["key"] for entry in DEVICES} and device not in self.panels:
+        if source and device in {entry["key"] for entry in DEVICES} and (
+                getattr(self, "_restoring_configuration", False) or device not in self.panels
+                or not self.panels[device].signals()):
             return source
         return series_keys[0] if series_keys else ""
 
@@ -1160,7 +1265,7 @@ class Workspace:
             widgets["stack"].configure(state="disabled")
             widgets["stack"].set(row.stack)
             for key in ("axis", "y_scale", "y_min", "y_max", "transform", "amplify",
-                        "alpha", "zorder"):
+                        "moving_mean", "alpha", "zorder"):
                 widgets[key].configure(state="disabled")
             for key in ("source_a", "source_b"):
                 widgets[key].set("—")
@@ -1169,10 +1274,11 @@ class Workspace:
             widgets["source_b"].grid_remove()
             widgets["params"].grid_remove()
             return
+        self._update_color_swatch(widgets)
         # Restore editable states (comboboxes are readonly by construction).
         for key in ("axis", "y_scale", "transform", "amplify"):
             widgets[key].configure(state="readonly")
-        for key in ("y_min", "y_max", "alpha", "zorder"):
+        for key in ("y_min", "y_max", "alpha", "zorder", "moving_mean"):
             widgets[key].configure(state="normal")
         widgets["stack"].configure(state="normal")
         if row.device == "features":
@@ -1210,7 +1316,7 @@ class Workspace:
             choices = self._signal_choices(row.device)
             widgets["signal"].configure(values=choices)
             if choices:
-                if row.signal not in choices:
+                if not row.signal:
                     row.signal = choices[0]
                 widgets["signal"].set(row.signal)
             else:
@@ -1267,52 +1373,57 @@ class Workspace:
         axis.set(row.axis)
         axis.grid(row=table_row, column=6, sticky="ew", padx=2, pady=2)
         axis.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=axis: self._value_changed(w, "axis", b.get()))
+        moving_mean = ttk.Spinbox(self.signal_table, from_=1, to=1000000, width=5)
+        moving_mean.set(row.moving_mean)
+        moving_mean.grid(row=table_row, column=7, sticky="ew", padx=2, pady=2)
+        moving_mean.bind("<Return>", lambda _e, w=widgets, b=moving_mean: self._value_changed(w, "moving_mean", b.get()))
+        moving_mean.bind("<FocusOut>", lambda _e, w=widgets, b=moving_mean: self._value_changed(w, "moving_mean", b.get()))
         y_scale = ttk.Combobox(self.signal_table, values=("Auto", "Fixed"), width=5, state="readonly")
         y_scale.set(row.y_scale)
-        y_scale.grid(row=table_row, column=7, sticky="ew", padx=2, pady=2)
+        y_scale.grid(row=table_row, column=8, sticky="ew", padx=2, pady=2)
         y_scale.bind("<<ComboboxSelected>>",
                      lambda _e, w=widgets, b=y_scale: self._range_mode_changed(w, b.get()))
         y_min = ttk.Spinbox(self.signal_table, from_=-1e12, to=1e12, increment=0.1, width=7)
         y_min.set(f"{row.y_min:g}")
-        y_min.grid(row=table_row, column=8, sticky="ew", padx=2, pady=2)
+        y_min.grid(row=table_row, column=9, sticky="ew", padx=2, pady=2)
         y_min.bind("<Return>", lambda _e, w=widgets, b=y_min: self._value_changed(w, "y_min", b.get()))
         y_min.bind("<FocusOut>", lambda _e, w=widgets, b=y_min: self._value_changed(w, "y_min", b.get()))
         y_max = ttk.Spinbox(self.signal_table, from_=-1e12, to=1e12, increment=0.1, width=7)
         y_max.set(f"{row.y_max:g}")
-        y_max.grid(row=table_row, column=9, sticky="ew", padx=2, pady=2)
+        y_max.grid(row=table_row, column=10, sticky="ew", padx=2, pady=2)
         y_max.bind("<Return>", lambda _e, w=widgets, b=y_max: self._value_changed(w, "y_max", b.get()))
         y_max.bind("<FocusOut>", lambda _e, w=widgets, b=y_max: self._value_changed(w, "y_max", b.get()))
         transform = ttk.Combobox(self.signal_table, values=TRANSFORM_CHOICES, width=7, state="readonly")
         transform.set(row.transform)
-        transform.grid(row=table_row, column=10, sticky="ew", padx=2, pady=2)
+        transform.grid(row=table_row, column=11, sticky="ew", padx=2, pady=2)
         transform.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=transform: self._value_changed(w, "transform", b.get()))
         amplify = ttk.Combobox(self.signal_table, values=AMPLIFY_CHOICES, width=6, state="readonly")
         amplify.set(row.amplify)
-        amplify.grid(row=table_row, column=11, sticky="ew", padx=2, pady=2)
+        amplify.grid(row=table_row, column=12, sticky="ew", padx=2, pady=2)
         amplify.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=amplify: self._value_changed(w, "amplify", b.get()))
         alpha = ttk.Spinbox(self.signal_table, from_=0.0, to=1.0, increment=0.05, width=4)
         alpha.set(row.alpha)
-        alpha.grid(row=table_row, column=12, sticky="ew", padx=2, pady=2)
+        alpha.grid(row=table_row, column=13, sticky="ew", padx=2, pady=2)
         alpha.bind("<Return>", lambda _e, w=widgets, b=alpha: self._value_changed(w, "alpha", b.get()))
         alpha.bind("<FocusOut>", lambda _e, w=widgets, b=alpha: self._value_changed(w, "alpha", b.get()))
         zorder = ttk.Spinbox(self.signal_table, from_=-10, to=10, width=3)
         zorder.set(row.zorder)
-        zorder.grid(row=table_row, column=13, sticky="ew", padx=2, pady=2)
+        zorder.grid(row=table_row, column=14, sticky="ew", padx=2, pady=2)
         zorder.bind("<Return>", lambda _e, w=widgets, b=zorder: self._value_changed(w, "zorder", b.get()))
         zorder.bind("<FocusOut>", lambda _e, w=widgets, b=zorder: self._value_changed(w, "zorder", b.get()))
         source_a = ttk.Combobox(self.signal_table, width=26, state="disabled")
-        source_a.grid(row=table_row, column=14, sticky="ew", padx=2, pady=2)
+        source_a.grid(row=table_row, column=15, sticky="ew", padx=2, pady=2)
         source_a.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=source_a: self._value_changed(w, "source_a", b.get()))
         source_b = ttk.Combobox(self.signal_table, width=26, state="disabled")
-        source_b.grid(row=table_row, column=15, sticky="ew", padx=2, pady=2)
+        source_b.grid(row=table_row, column=16, sticky="ew", padx=2, pady=2)
         source_b.bind("<<ComboboxSelected>>", lambda _e, w=widgets, b=source_b: self._value_changed(w, "source_b", b.get()))
         params = ttk.Button(self.signal_table, text="conf.", width=6,
                             command=lambda w=widgets: self._configure_feature(w))
-        params.grid(row=table_row, column=16, sticky="ew", padx=2, pady=2)
+        params.grid(row=table_row, column=17, sticky="ew", padx=2, pady=2)
         params.grid_remove()
         widgets.update(device=device_box, signal=signal_box, hide=hide, remove=remove, stack=stack,
-                       axis=axis, y_scale=y_scale, y_min=y_min, y_max=y_max, transform=transform,
-                       amplify=amplify, color=color, alpha=alpha, zorder=zorder,
+                       axis=axis, moving_mean=moving_mean, y_scale=y_scale, y_min=y_min, y_max=y_max,
+                       transform=transform, amplify=amplify, color=color, alpha=alpha, zorder=zorder,
                        source_a=source_a, source_b=source_b, params=params)
         self.table_rows.append(widgets)
         self._update_signal_values(widgets)
@@ -1328,6 +1439,9 @@ class Workspace:
                          "the visible data; 'Fixed' pins the axis to Min–Max. "
                          "Comparison rows default to fixed (NRMSE 0–100, "
                          "correlation −1–1); device signals default to Auto.")
+        Tooltip(moving_mean, "Trailing moving mean over samples for this signal "
+                             "(display only; never touches the recorded data). "
+                             "1 = off.")
         Tooltip(y_min, "Lower axis limit used when Range is Fixed.")
         Tooltip(y_max, "Upper axis limit used when Range is Fixed.")
         Tooltip(stack, "Row of stacked plots (all share the same time axis).")
@@ -1386,6 +1500,8 @@ class Workspace:
             except (TypeError, ValueError):
                 return
             row.algorithm = algorithm.get()
+            # The cache is shared with the plot renderer: clearing it makes
+            # every feature row recompute from the new parameters.
             self.feature_cache.clear()
             self._state_changed()
 
@@ -1419,6 +1535,7 @@ class Workspace:
     def _device_changed(self, widgets, key):
         row = widgets["row"]
         row.device = key
+        row.color_set = False
         widgets["device"].set(source_name(key))
         row.signal = self._default_signal(row)
         self._apply_range_default(row)
@@ -1431,7 +1548,6 @@ class Workspace:
             if not row.color:
                 row.color = _next_color(existing.color for existing in self.signal_rows
                                         if existing is not row)
-                widgets["color"].configure(background=row.color, activebackground=row.color)
             widgets["color"].configure(state="disabled" if row.hidden else "normal")
         self._update_range_widgets(widgets)
         self._update_signal_values(widgets)
@@ -1441,10 +1557,12 @@ class Workspace:
     def _value_changed(self, widgets, name, value):
         row = widgets["row"]
         try:
-            if name in ("stack", "zorder"):
+            if name in ("stack", "zorder", "moving_mean"):
                 value = int(float(value))
                 if name == "stack":
                     value = min(PLOT_ROWS_MAX, max(1, value))
+                if name == "moving_mean":
+                    value = max(1, value)
                 setattr(row, name, value)
             elif name == "alpha":
                 row.alpha = min(1.0, max(0.0, float(value)))
@@ -1459,7 +1577,9 @@ class Workspace:
         except (TypeError, ValueError):
             return
         if name == "color":
-            widgets["color"].configure(background=row.color, activebackground=row.color)
+            row.color_set = True
+        if name in ("color", "signal"):
+            self._update_color_swatch(widgets)
         if name == "signal":
             # NRMSE/correlation defaults follow the chosen metric.
             self._apply_range_default(row)
@@ -1501,12 +1621,26 @@ class Workspace:
         row = widgets["row"]
 
         def pick(color):
-            row.color = color
-            widgets["color"].configure(background=color, activebackground=color)
+            self._value_changed(widgets, "color", color)
+
+        def automatic():
+            row.color_set = False
+            self._update_color_swatch(widgets)
             self._state_changed()
 
         # Same discrete matrix as the annotation menu (no RGB color chooser).
-        self._open_color_palette(widgets["color"], pick)
+        self._open_color_palette(widgets["color"], pick,
+                                 automatic if self._is_marker_row(row) else None)
+
+    def _update_color_swatch(self, widgets):
+        """Show the row color; "A" marks event rows using their own colors."""
+        row = widgets["row"]
+        if row.device == "annotations":
+            return
+        automatic = self._is_marker_row(row) and not row.color_set
+        color = UI_SURFACE if automatic else row.color
+        widgets["color"].configure(text="A" if automatic else "", foreground=UI_TEXT,
+                                   background=color, activebackground=color)
 
     def _toggle_row_hidden(self, widgets):
         """Hide a row from the plots without removing or unconfiguring it."""
@@ -1595,9 +1729,10 @@ class Workspace:
             self._push_annotation_lines()
             self._navigate()
 
-    def _open_color_palette(self, button, on_pick):
+    def _open_color_palette(self, button, on_pick, on_auto=None):
         """Open the discrete color matrix above ``button``; ``on_pick(color)``
-        fires when one swatch is clicked. Esc or an outside click closes it."""
+        fires when one swatch is clicked. Esc or an outside click closes it.
+        ``on_auto`` adds an "Auto" button that returns to the default colors."""
         popover = tk.Toplevel(self.root)
         # Built while hidden and shown in one step: mapping the window after
         # every swatch exists avoids the matrix visibly popping in corner by
@@ -1611,6 +1746,10 @@ class Workspace:
                       cursor="hand2", activebackground=color, bd=0,
                       command=lambda c=color: (on_pick(c), popover.destroy())
                       ).grid(row=index // 6, column=index % 6, padx=1, pady=1)
+        if on_auto is not None:
+            ttk.Button(grid, text="Auto", command=lambda: (on_auto(), popover.destroy())
+                       ).grid(row=(len(ANNOTATION_PALETTE) + 5) // 6, column=0,
+                              columnspan=6, sticky="ew")
         popover.bind("<Escape>", lambda _e: popover.destroy())
         # Any press that is not on a color button (i.e. outside the matrix)
         # dismisses the picker.
@@ -1631,9 +1770,18 @@ class Workspace:
     def _set_annotation_color(self, color):
         self.annotation_color = color
         self.annotation_color_button.configure(background=color, activebackground=color)
-        if self.annotation_edit_active and self.selected_annotation is not None:
-            self.selected_annotation.color = color
-            self._redraw_annotation_lines()
+        annotation = self.selected_annotation
+        if annotation is None or annotation.category == "Discard":
+            return  # Discard regions always stay grey; the pick awaits + Add.
+        if annotation.category == "Positive":
+            # Positive regions take the picked color immediately (their plot
+            # shading derives from it), whether they are being edited or not.
+            annotation.color = color
+            self._push_annotation_lines()
+            self._refresh_annotation_list()
+        elif self.annotation_edit_active:
+            annotation.color = color
+            self._push_annotation_lines()
 
     def _annotation_description_changed(self, _event=None):
         text = self.annotation_description_text
@@ -1655,8 +1803,17 @@ class Workspace:
             pass  # Incomplete while being typed; the last valid time is kept.
         else:
             if math.isfinite(stamp) and stamp >= 0:
-                annotation.time = stamp
-        self._redraw_annotation_lines()
+                try:
+                    end, category = self._region_fields(stamp)
+                except ValueError:
+                    return  # Keep the last valid interval while typing.
+                annotation.time, annotation.end, annotation.category = stamp, end, category
+                if category:
+                    annotation.label = category
+                    annotation.signal = ""
+                    # Same rule as + Add: Discard grey, Positive menu color.
+                    annotation.color = "#999999" if category == "Discard" else self.annotation_color
+        self._push_annotation_lines()
         self._refresh_annotation_list()
 
     def _redraw_annotation_lines(self):
@@ -1680,12 +1837,17 @@ class Workspace:
             self._annotation_edit_finish(cancel=True)
         self.selected_annotation = annotation
         if annotation is not None:
+            self.annotation_end_var.set("" if annotation.end is None else f"{annotation.end:g}")
+            self.annotation_kind_var.set(annotation.category or "Marker")
             self.annotation_time_var.set(f"{annotation.time:g}")
             set_widget_value(self.annotation_label_entry, annotation.label)
             set_widget_value(self.annotation_description_text, annotation.description)
             self.annotation_signal_var.set(annotation.signal or "(timestamp only)")
             self._refresh_annotation_signal_choices()
-            self.annotation_color = annotation.color or "#ffffff"
+            if annotation.category != "Discard":
+                # Keep the picker at the user's chosen color for Discard
+                # regions: their grey is forced, not selected.
+                self.annotation_color = annotation.color or "#ffffff"
             self.annotation_color_button.configure(background=self.annotation_color,
                                                    activebackground=self.annotation_color)
             self.viewport.follow = False
@@ -1705,7 +1867,8 @@ class Workspace:
             return
         box.delete(0, "end")
         for index, annotation in enumerate(self.annotations):
-            text = f"{annotation.time:g}s  {annotation.label or '(no label)'}"
+            end = f"–{annotation.end:g}" if annotation.end is not None else ""
+            text = f"{annotation.time:g}{end}s  {annotation.label or '(no label)'}"
             if annotation.signal:
                 text += f"  ·  {annotation.signal}"
             box.insert("end", text)
@@ -1722,6 +1885,8 @@ class Workspace:
     def _on_plot_click(self, plot, stamp):
         """A plot was clicked: select a marker within ±1% of the visible span."""
         if self.annotation_edit_active and self.selected_annotation is not None:
+            if self.selected_annotation.end is not None:
+                return  # Region edges use the explicit Set start / Set end buttons.
             # While editing, a plot click re-times the marker being edited.
             self.selected_annotation.time = float(stamp)
             self.annotation_time_var.set(f"{stamp:g}")
@@ -1730,6 +1895,8 @@ class Workspace:
             return
         if self.annotation_edit_active:
             self._annotation_edit_finish(cancel=True)
+        if self.annotation_kind_var.get() != "Marker":
+            return  # Pick each edge explicitly with Set start / Set end.
         tolerance = 0.01 * self.viewport.span
         candidates = [item for item in plot.annotation_lines
                       if abs(item[0] - stamp) <= tolerance and item[1] in self.annotations]
@@ -1776,6 +1943,16 @@ class Workspace:
                                 description=widget_value(self.annotation_description_text),
                                 color=self.annotation_color,
                                 signal=self._annotation_signal_value())
+        try:
+            annotation.end, annotation.category = self._region_fields(stamp)
+        except ValueError:
+            self._log_message("Regions: enter a finite end time later than the start.", show=True)
+            return
+        if annotation.category:
+            annotation.label, annotation.signal = annotation.category, ""
+            # Discard is always grey (it must read as "excluded"); Positive
+            # takes the color selected in the menu (green by default).
+            annotation.color = "#999999" if annotation.category == "Discard" else self.annotation_color
         self.annotations.append(annotation)
         self.annotations.sort(key=lambda item: item.time)
         # Show the new marker right away; the background frame computation
@@ -1789,9 +1966,7 @@ class Workspace:
         if annotation is None or self.annotation_edit_active:
             return
         self.annotation_edit_active = True
-        self.annotation_edit_backup = {"time": annotation.time, "label": annotation.label,
-                                       "description": annotation.description,
-                                       "color": annotation.color, "signal": annotation.signal}
+        self.annotation_edit_backup = asdict(annotation)
         self.annotation_time_entry.state(["!disabled"])
         self.annotation_hint.configure(text="Enter accepts · Esc cancels")
         # Root-level bindings catch Enter/Escape in any field while editing.
@@ -1807,6 +1982,15 @@ class Workspace:
     def _annotation_edit_finish(self, cancel):
         if not self.annotation_edit_active:
             return
+        if not cancel:
+            try:
+                stamp = float(self.annotation_time_var.get())
+                if not math.isfinite(stamp) or stamp < 0:
+                    raise ValueError("Invalid start")
+                self._region_fields(stamp)
+            except ValueError:
+                self._log_message("Annotations: enter valid start/end times before accepting.", show=True)
+                return
         for sequence, binding in zip(("<Return>", "<Escape>"), self._edit_bind_ids):
             try:
                 self.root.unbind(sequence, binding)
@@ -1819,7 +2003,7 @@ class Workspace:
                 setattr(annotation, name, value)
         self.annotation_edit_active = False
         self.annotation_edit_backup = None
-        self.annotation_time_entry.state(["disabled"])
+        self.annotation_time_entry.state(["!disabled"])
         self.annotation_hint.configure(text="")
         if annotation is not None:
             if not cancel:
@@ -1884,7 +2068,7 @@ class Workspace:
         start, span = self.viewport.start, self.viewport.span
         lines = {}
         for annotation in sorted(self.annotations, key=lambda item: item.time):
-            if not start - span <= annotation.time <= start + 2 * span:
+            if annotation.time > start + 2 * span or (annotation.end if annotation.end is not None else annotation.time) < start - span:
                 continue
             targets = (sorted(signal_stacks.get(annotation.signal, stacks))
                        if annotation.signal else sorted(stacks))
@@ -1902,13 +2086,26 @@ class Workspace:
     # --------------------------------------------------------------- plotting
 
     def _collect_series(self):
+        """Display-window series plus full-history series for feature rows.
+
+        Feature rows (peak detection, tonic/phasic decomposition) always
+        analyse the whole recorded history of their source: the smoothness-
+        prior solve is anchored to the start of the recording, so analysing a
+        sliding viewport window would retroactively change already-plotted
+        values whenever the view moves or grows. Display traces keep the
+        bounded window; only feature rows read the full versions below.
+        """
         series = {}
+        feature_series = {}
         latest = 0.0
         # Displayed window plus one window to each side, at most: panels only
         # compute (and the workspace only keeps) the data that can be plotted.
         window = self.viewport.span
         low = self.viewport.start - window
         high = self.viewport.start + 2.0 * window
+        feature_sources = {row.source_a for row in self.signal_rows
+                           if row.device == "features" and row.source_a
+                           and not row.hidden}
         for device in DEVICES:
             panel = self.panels.get(device["key"])
             if panel is None:
@@ -1924,9 +2121,24 @@ class Workspace:
                 if data.get("times"):
                     latest = max(latest, data["times"][-1])
                 series[f"{device['key']}:{name}"] = self._trim_series(data, low, high)
+        # Full history for the sources feature rows analyse. A panel that
+        # cannot deliver it falls back to the windowed series: degraded, not
+        # missing. (All device panels accept a no-argument get_series().)
+        for source in sorted(feature_sources):
+            panel = self.panels.get(source.partition(":")[0])
+            data = None
+            if panel is not None:
+                try:
+                    data = panel.get_series().get(source.partition(":")[2])
+                except Exception:
+                    data = None
+            if data and data.get("times"):
+                feature_series[source] = data
+            elif source in series:
+                feature_series[source] = series[source]
         # The newest sample ever seen stays the navigation reference even when
         # the retained window is scrolled away from it.
-        return series, max(latest, self.viewport.latest)
+        return series, feature_series, max(latest, self.viewport.latest)
 
     @staticmethod
     def _trim_series(data, low, high):
@@ -1946,15 +2158,33 @@ class Workspace:
             trimmed["segments"] = data["segments"][first:last]
         if data.get("labels") is not None:
             trimmed["labels"] = data["labels"][first:last]
+        if data.get("analysis") is not None:
+            trimmed["analysis"] = dict(data["analysis"])
+            for key in ("sources", "sample_rates", "dlc_packets"):
+                if key in trimmed["analysis"]:
+                    trimmed["analysis"][key] = trimmed["analysis"][key][first:last]
         return trimmed
 
+    def _source_revision(self, source: str):
+        """Identity of the source data behind a feature row.
+
+        The owning panel's revision covers new samples *and* changed device
+        processing (filter size, analysis settings), so cached features are
+        invalidated whenever their input changes — but never merely because
+        the viewport moved. ``repr`` keeps it hashable for any panel type.
+        """
+        panel = self.panels.get(source.partition(":")[0])
+        return repr(getattr(panel, "revision", None))
+
     def _cached_peaks(self, row: SignalRow, data):
-        """Peak detection with a cache; recomputed only on new data or params."""
+        """Peak detection with a cache; recomputed only on new data, changed
+        feature parameters, or changed processing of the source signal."""
         times = data["times"]
         if len(times) < 3:
             return None
         key = (row.source_a, row.algorithm or ALGORITHMS[1],
                round(float(row.smoothing), 6), round(float(row.prominence), 6),
+               self._source_revision(row.source_a),
                len(times), round(float(times[-1]), 6))
         cached = self.feature_cache.get(key)
         if cached is None:
@@ -1963,12 +2193,11 @@ class Workspace:
                     times, data["values"], data.get("segments"),
                     is_phasic="phasic" in row.source_a.lower(),
                     algorithm=row.algorithm or ALGORITHMS[1],
-                    smoothing=row.smoothing, prominence=row.prominence)
+                    smoothing=row.smoothing, prominence=row.prominence, analysis=data.get("analysis"))
             except Exception as error:
                 raise RuntimeError(f"Feature {row.signal} failed: {error}") from error
             self.feature_cache[key] = cached
-            while len(self.feature_cache) > 12:
-                self.feature_cache.pop(next(iter(self.feature_cache)))
+            self._trim_feature_cache()
         return cached
 
     def _build_feature_trace(self, row: SignalRow, series):
@@ -2010,13 +2239,23 @@ class Workspace:
                 trace["annotations"].append((measure["time"], measure["value"], label, right))
         return trace
 
+    def _trim_feature_cache(self):
+        """Bound the shared cache; tolerant of a concurrent clear."""
+        while len(self.feature_cache) > 12:
+            oldest = next(iter(self.feature_cache), None)
+            if oldest is None:
+                break
+            self.feature_cache.pop(oldest, None)
+
     def _cached_decomposition(self, row: SignalRow, data):
-        """Tonic/phasic series with a cache; recomputed only on new data or params."""
+        """Tonic/phasic series with a cache; recomputed only on new data,
+        changed feature parameters, or changed processing of the source."""
         times = data["times"]
         if len(times) < 3:
             return None
         key = ("series", row.source_a, row.algorithm or ALGORITHMS[1],
                round(float(row.smoothing), 6), round(float(row.prominence), 6),
+               self._source_revision(row.source_a),
                len(times), round(float(times[-1]), 6))
         cached = self.feature_cache.get(key)
         if cached is None:
@@ -2024,24 +2263,35 @@ class Workspace:
                 cached = features.decompose(
                     times, data["values"], data.get("segments"),
                     algorithm=row.algorithm or ALGORITHMS[1],
-                    smoothing=row.smoothing, prominence=row.prominence)
+                    smoothing=row.smoothing, prominence=row.prominence, analysis=data.get("analysis"))
             except Exception as error:
                 raise RuntimeError(f"Feature {row.signal} failed: {error}") from error
             self.feature_cache[key] = cached
-            while len(self.feature_cache) > 12:
-                self.feature_cache.pop(next(iter(self.feature_cache)))
+            self._trim_feature_cache()
         return cached
 
     def _build_series_feature_trace(self, row: SignalRow, data, description):
-        """Tonic/phasic feature rows: the decomposition drawn as a full trace."""
+        """Tonic/phasic feature rows: the decomposition drawn as a full trace.
+
+        The decomposition is computed and cached over the full history (see
+        ``_collect_series``) so past values never move with the viewport; only
+        the displayed window is handed to the plot, both to bound Tk work and
+        because compact_series would otherwise thin the whole recording
+        instead of just the visible part.
+        """
         decomposition = self._cached_decomposition(row, data)
         if decomposition is None:
             return None
         tonic, phasic = decomposition
         values = tonic if description["component"] == "tonic" else phasic
         right = row.axis == "Right"
-        return {"times": list(data["times"]), "values": values.tolist(),
-                "segments": data.get("segments"),
+        times, segments = data["times"], data.get("segments")
+        window = self.viewport.span
+        low, high = self.viewport.start - window, self.viewport.start + 2.0 * window
+        first = max(0, bisect.bisect_left(times, low) - 1)
+        last = min(len(times), bisect.bisect_right(times, high) + 1)
+        return {"times": list(times[first:last]), "values": values[first:last].tolist(),
+                "segments": None if segments is None else segments[first:last],
                 "name": f"{row.signal} · {row.source_a}", "right": right,
                 "color": row.color, "alpha": row.alpha, "zorder": row.zorder,
                 "markers": False, "steps": False, "line": True,
@@ -2049,9 +2299,12 @@ class Workspace:
                 "unit": self._signal_unit(row.source_a), "label": row.signal,
                 "peaks": [], "annotations": [], "y_range": self._row_range(row)}
 
-    def _build_trace(self, row: SignalRow, series):
+    def _build_trace(self, row: SignalRow, series, feature_series=None):
+        data = {}
         if row.device == "features":
-            return self._build_feature_trace(row, series)
+            # Feature rows analyse the full-history series when available.
+            return self._build_feature_trace(
+                row, feature_series if feature_series is not None else series)
         if row.device == "comparison":
             if not row.signal or row.source_a not in series or row.source_b not in series:
                 return None
@@ -2084,6 +2337,7 @@ class Workspace:
                         "amplify": "1x", "unit": unit, "label": label,
                         "peaks": [], "annotations": [], "y_range": self._row_range(row),
                         "decision_spans": data.get("spans", [])}
+        values = moving_mean_values(values, row.moving_mean, segments)
         values, _ = amplify_values(values, row.amplify)
         # Transform is display-only: "markers" plots the raw samples as dots
         # with no connecting line (useful to judge the real sampling rate),
@@ -2092,11 +2346,14 @@ class Workspace:
         return {"times": times, "values": values, "segments": segments, "name": name,
                 "right": row.axis == "Right", "color": row.color, "alpha": row.alpha,
                 "zorder": row.zorder, "markers": row.transform == "markers",
-                "steps": row.transform == "steps", "line": row.transform != "markers",
-                "spline": row.transform == "spline",
+                "steps": (data["reconstruction_mode"] == "ZOH" if data.get("reconstruction_mode")
+                          else row.transform == "steps"), "line": row.transform != "markers",
+                "spline": row.transform == "spline" and not data.get("reconstruction_mode"),
                 "row_key": (row.stack, row.axis == "Right"),
                 "amplify": row.amplify, "unit": unit, "label": label,
-                "peaks": [], "annotations": [], "y_range": self._row_range(row)}
+                "peaks": [], "annotations": [], "y_range": self._row_range(row),
+                "axis_events": data.get("axis_events", []),
+                "raw_comparison": data.get("raw_comparison")}
 
     def _refresh(self):
         if self.refresh_job is not None:
@@ -2119,10 +2376,17 @@ class Workspace:
                 self.refresh_job = self.root.after(50, self._refresh)
 
     def _refresh_display(self):
+        if self.file_action == "load":
+            return  # Let the loader use the CPU; the old plots stay visible.
         now = time.monotonic()
         if self.plot_future is not None:
             if not self.plot_future.done():
-                self.plot_status.set(f"Loading visualization… {now - self.plot_started:.1f}s · capture continues")
+                # Stay quiet for fast frames: only a genuinely slow rebuild
+                # (heavy computation, huge history) announces itself, so the
+                # status bar stops flashing "Loading…"/"up to date" at every
+                # navigation or live-data tick.
+                if now - self.plot_started > PLOT_STATUS_DELAY_S:
+                    self.plot_status.set(f"Loading visualization… {now - self.plot_started:.1f}s · capture continues")
                 return
             future, self.plot_future = self.plot_future, None
             built, invalid = future.result()
@@ -2139,6 +2403,9 @@ class Workspace:
         requested = {f"{row.device}:{row.signal}" for row in visible_rows}
         requested.update(source for row in visible_rows
                          for source in (row.source_a, row.source_b) if source)
+        classifier = self.panels.get("classification")
+        if classifier is not None and classifier.source.get():
+            requested.add(classifier.source.get())
         panels = {key: self._aligned_snapshot(key, panel.plot_snapshot({name.split(":", 1)[1] for name in requested
                                            if name.startswith(key + ":")}))
                   for key, panel in self.panels.items()}
@@ -2146,6 +2413,9 @@ class Workspace:
         # thread; AlignedSnapshots are plain-data reader views, safe to share.
         self._latest_snapshots = panels
         latest = max((panel.latest for panel in panels.values()), default=0.0)
+        if self.demo_mode.get():
+            self.viewport.span = 300.0
+            self.viewport.follow = True
         self.viewport.update(latest)
         self.time_scroll.set(*self.viewport.fractions())
         self.zoom_text.set(f"TIME ZOOM · {self.viewport.span:g} s")
@@ -2160,7 +2430,12 @@ class Workspace:
         renderer.signal_rows = [replace(row) for row in self.signal_rows]
         renderer.annotations = list(self.annotations)
         renderer.selected_annotation = self.selected_annotation
-        renderer.feature_cache, renderer.error_seen = {}, set()
+        # The feature cache is shared with the application and lives across
+        # frames: already-plotted features must not recompute (and shift)
+        # just because the view changed. It is cleared only when parameters
+        # change (_configure_feature), on clear_recording and on workspace
+        # load. error_seen stays per-frame so errors are re-reported once.
+        renderer.feature_cache, renderer.error_seen = self.feature_cache, set()
         self.plot_request_generation = self.plot_generation
         self.plot_started = now
         self.plot_future = submit(renderer._compute_frame)
@@ -2172,9 +2447,19 @@ class Workspace:
         return AlignedSnapshot(snapshot, self.timeline_offsets.get(key, 0.0))
 
     def _compute_frame(self):
-        series, latest = self._collect_series()
+        series, feature_series, latest = self._collect_series()
         built = [trace for row in self.signal_rows if not row.hidden
-                 for trace in [self._build_trace(row, series)] if trace]
+                 for trace in [self._build_trace(row, series, feature_series)] if trace]
+        for trace in list(built):
+            raw = trace.pop("raw_comparison", None)
+            if raw and raw["times"]:
+                raw = self._trim_series(raw, self.viewport.start - self.viewport.span,
+                                        self.viewport.start + 2 * self.viewport.span)
+                values, _ = amplify_values(raw["values"], trace["amplify"])
+                built.append(dict(trace, times=raw["times"], values=values, segments=None,
+                                  name=trace["name"] + " · raw comparison", markers=True,
+                                  line=False, steps=False, spline=False, axis_events=[],
+                                  alpha=trace["alpha"] * 0.4))
 
         # "normalize row/axis": one common scale per stack+axis group,
         # overriding every other amplification in that group.
@@ -2204,8 +2489,20 @@ class Workspace:
                 merged[-1] = (merged[-1][0], max(last, merged[-1][1]))
             else:
                 merged.append((first, last))
+        window_low = self.viewport.start - self.viewport.span
+        window_high = self.viewport.start + 2.0 * self.viewport.span
         for trace in built:
+            if "axis_events" in trace:
+                trace["axis_events"] = [event for event in trace["axis_events"]
+                                        if window_low <= event[0] <= window_high]
             trace.update(compact_series(trace))
+            # Peaks/annotations are sparse event lists; full-history feature
+            # rows can span the whole recording. Keep only the displayed
+            # window before the stride cap, so capping never hides markers
+            # that are on screen (the plot filters by time again anyway).
+            trace["peaks"] = [t for t in trace["peaks"] if window_low <= t <= window_high]
+            trace["annotations"] = [a for a in trace["annotations"]
+                                    if window_low <= a[0] <= window_high]
             for key in ("annotations", "peaks"):
                 values = trace[key]
                 trace[key] = values[::max(1, (len(values) + 199) // 200)]
@@ -2214,8 +2511,10 @@ class Workspace:
         # snapshot, from the signal-table rows requested above; a row's
         # z-order layers every event line against the signal traces.
         marker_zorder = min((row.zorder for row in self.signal_rows
-                             if row.device == "tests"), default=0)
-        for panel in self.panels.values():
+                             if self._is_marker_row(row)), default=0)
+        marker_rows = {(row.device, row.signal): row
+                       for row in self.signal_rows if not row.hidden}
+        for device, panel in self.panels.items():
             method = getattr(panel, "get_markers", None)
             if method is None:
                 continue
@@ -2225,6 +2524,9 @@ class Workspace:
                 color = marker[2] if len(marker) > 2 else "white"
                 if not color.startswith("#"):
                     color = MARKER_COLORS.get(color, "#ffffff")
+                row = marker_rows.get((device, marker[3])) if len(marker) > 3 else None
+                if row is not None:
+                    color = blend(row.color if row.color_set else color, row.alpha)
                 markers.append((marker[0], marker[1], color, marker_zorder))
         # Dense views aggregate nearby markers; the full event history stays in
         # the recording. Bound Tk work regardless of session length/zoom.
@@ -2248,7 +2550,58 @@ class Workspace:
                if row.device == "annotations" and not row.hidden})
         if annotation_lines:
             built.append({"annotation_lines": annotation_lines})
+        feature_map = self._compute_feature_map(series)
+        if feature_map:
+            built.append({"feature_map": feature_map})
         return built, merged[::max(1, (len(merged) + 399) // 400)]
+
+    def _compute_feature_map(self, series):
+        """Feature-map payload for the canvas at the bottom of the plot column.
+
+        Points come from the HEEPidermis F@4 packets (per-window tonic and
+        coastline ratios, already in ×); the highlighted point is the window
+        under the viewport cursor (the latest window when the cursor follows
+        live). The decision boundary comes from a loaded classification model
+        on exactly those two features. None hides the map.
+        """
+        x = series.get("heepidermis:tonic_ratio")
+        y = series.get("heepidermis:coastline_ratio")
+        if not x or not y or not x.get("times") or len(x["times"]) != len(y["times"]):
+            return None
+        window_low, window_high = self.viewport.start, self.viewport.start + self.viewport.span
+        # Windows inside a Discard region are excluded: they are neither drawn
+        # nor counted for the map limits.
+        discards = [(a.time, a.end) for a in self.annotations
+                    if a.category == "Discard" and a.end is not None]
+
+        def usable(index):
+            time_s, tx, ty = x["times"][index], x["values"][index], y["values"][index]
+            return (tx is not None and ty is not None
+                    and math.isfinite(tx) and math.isfinite(ty)
+                    and not any(first <= time_s <= last for first, last in discards))
+
+        valid = [i for i in range(len(x["times"])) if usable(i)]
+        visible = [i for i in valid if window_low <= x["times"][i] <= window_high]
+        if len(visible) > 600:  # bound Tk work on long visible histories
+            visible = visible[::(len(visible) + 599) // 600]
+        points = [(float(x["values"][i]), float(y["values"][i])) for i in visible]
+        # Highlighted window: windows are stamped at their end, so the one
+        # containing the cursor is the first usable window ending at or after
+        # it; the latest window when the cursor follows live or lies beyond
+        # the data.
+        current = None
+        if valid:
+            cursor = self.viewport.cursor
+            index = valid[-1]
+            if cursor is not None:
+                after = [i for i in valid if x["times"][i] >= cursor]
+                index = after[0] if after else valid[-1]
+            current = (float(x["values"][index]), float(y["values"][index]))
+        boundary = None
+        panel = self.panels.get("classification")
+        if panel is not None:
+            boundary = panel.decision_boundary()
+        return {"points": points, "current": current, "boundary": boundary}
 
     def _render_frame(self, built, invalid):
         # Keep the frame so a row removal/hide can re-render it instantly
@@ -2256,6 +2609,12 @@ class Workspace:
         # next background computation.
         self._last_frame = (built, invalid)
         markers = [marker for trace in built for marker in trace.get("event_markers", [])]
+        feature_map = next((trace["feature_map"] for trace in built
+                            if "feature_map" in trace), None)
+        # The map lives in the HEEPidermis panel's PROCESSING section.
+        panel = self.panels.get("heepidermis")
+        if panel is not None and hasattr(panel, "show_feature_map"):
+            panel.show_feature_map(feature_map)
         annotation_lines = {}
         kept = []
         for trace in built:
@@ -2286,7 +2645,7 @@ class Workspace:
                 segments=trace.get("segments"), alpha=trace.get("alpha", 1.0),
                 zorder=trace.get("zorder", 0), markers=trace.get("markers", False),
                 steps=trace.get("steps", False), line=trace.get("line", True),
-                spline=trace.get("spline", False)))
+                spline=trace.get("spline", False), axis_events=trace.get("axis_events", ())))
             if trace.get("decision_spans"):
                 areas_per_stack.setdefault(stack, []).extend(trace["decision_spans"])
             y_range = trace.get("y_range")
@@ -2346,12 +2705,21 @@ class Workspace:
                 self.row_plots[number] = plot
         self.plot_area.rowconfigure(0, weight=0)
         for number in self.row_plots:
-            self.plot_area.rowconfigure(number, weight=1, uniform="stacks")
+            if number in stacks:
+                self.plot_area.rowconfigure(number, weight=1, uniform="stacks")
+            else:
+                # A stack with no signal rows any more must stop reserving an
+                # equal share of the pane; otherwise the remaining plots never
+                # grow into the space left by the deleted row.
+                self.plot_area.rowconfigure(number, weight=0, uniform="")
 
     def _navigate(self):
         self.plot_generation += 1
         self.plot_next = 0
-        self.plot_status.set("Loading visualization… · capture continues")
+        # No immediate "Loading…" text here: most frames finish inside the
+        # next refresh tick, and alternating status text made the bar flash.
+        # _refresh_display shows the loading message only once a frame has
+        # actually been pending for a while (PLOT_STATUS_DELAY_S).
 
     def _scroll(self, action, value, *_args):
         if action == "moveto":
@@ -2402,7 +2770,7 @@ class Workspace:
         if not states:
             text, enabled = "No device enabled", ()
         elif running:
-            text, enabled = "Recording all devices", ("pause", "stop")
+            text, enabled = ("DEMO · not saving" if self.demo_mode.get() else "Recording all devices"), ("pause", "stop")
         elif busy:
             text, enabled = "Waiting for device(s)…", ()
         else:
@@ -2416,42 +2784,99 @@ class Workspace:
 
     # --------------------------------------------------------------- sessions
 
+    def clear_recording(self):
+        """Unload in-memory data; original files are never removed."""
+        if self.file_future is not None or not self._can_load_workspace():
+            return False
+        self._annotation_edit_finish(cancel=True)
+        for panel in self.panels.values():
+            clear = getattr(panel, "clear_recording", None)
+            if clear is not None:
+                clear()
+        self.annotations = []
+        self.selected_annotation = None
+        self.annotation_time_var.set("")
+        self.annotation_end_var.set("")
+        self.annotation_kind_var.set("Marker")
+        set_widget_value(self.annotation_label_entry, "")
+        set_widget_value(self.annotation_description_text, "")
+        self.timeline_offsets.clear()
+        self.clock_origin = time.monotonic()
+        self.loaded_csv_path = None
+        self._latest_snapshots = {}
+        self.feature_cache.clear()
+        self.error_seen.clear()
+        self.viewport.latest = self.viewport.start = 0.0
+        self.viewport.live()
+        for directory in self.recording_directories:
+            directory.cleanup()
+        self.recording_directories = []
+        self._refresh_annotation_list()
+        self._sync_annotation_buttons()
+        self._render_frame([], [])
+        self._navigate()  # Invalidates any in-flight rendering of the old data.
+        self.file_status.set("Recording cleared")
+        return True
+
+    def _toggle_demo(self):
+        enabled = self.demo_mode.get()
+        if not self.clear_recording():
+            self.demo_mode.set(self._demo_active)
+            return
+        self._demo_active = enabled
+        for panel in self.panels.values():
+            setter = getattr(panel, "set_preview", None)
+            if setter is not None:
+                setter(enabled)
+        self.save_button.state(["disabled" if enabled else "!disabled"])
+        if enabled:
+            self.viewport.span = 300.0
+            self.viewport.live()
+        self.file_status.set("DEMO · rolling 5 minutes · data is not saved" if enabled else "Ready to record")
+
     def save_all(self):
-        if self.file_future is not None:
+        if self.file_future is not None or self.demo_mode.get():
             return
         try:
             configuration = self._configuration_bundle()
             recordings = {key: panel.recording_snapshot() for key, panel in self.panels.items()}
-            recordings = {key: data for key, data in recordings.items() if data["count"]}
+            # A device that only sent computed packets (D/F, no raw samples)
+            # still has series worth saving: keep it with zero native rows.
+            recordings = {key: data for key, data in recordings.items()
+                          if data["count"] or getattr(self.panels[key], "has_device_signals", lambda: False)()}
             if not recordings:
                 messagebox.showinfo(parent=self.root, title="Save workspace CSV", message="No recorded samples to save yet.")
                 return
             renderer = Workspace.__new__(Workspace)
             renderer.panels = {key: self._aligned_snapshot(key, self.panels[key].plot_snapshot(self.panels[key].signals()))
-                               for key in recordings}
+                               for key in self.panels}
             configuration["time_alignment"] = {"offsets_s": dict(self.timeline_offsets),
                                                "clock": "host monotonic", "origin_monotonic_s": self.clock_origin}
             renderer.signal_rows = [replace(row) for row in self.signal_rows]
-            renderer.feature_cache, renderer.error_seen = {}, set()
+            # The feature cache is shared with the display renderer: exported
+            # values reuse the exact decompositions shown on screen.
+            renderer.feature_cache, renderer.error_seen = self.feature_cache, set()
             annotations = []
             for annotation in self.annotations:
                 try:
-                    annotations.append({"time": float(annotation.time),
-                                        "label": str(annotation.label),
-                                        "description": str(annotation.description),
-                                        "color": str(annotation.color),
-                                        "signal": str(annotation.signal)})
+                    annotations.append(asdict(annotation))
                 except (TypeError, ValueError):
                     self._log_message(f"Annotation not exported (invalid timestamp): {annotation!r}",
                                       show=True)
             OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
             path = filedialog.asksaveasfilename(
                 parent=self.root, title="Save all devices and signals", defaultextension=".csv",
-                initialdir=str(OUTPUTS_DIR), filetypes=[("Workspace CSV", "*.csv")])
+                initialdir=str(OUTPUTS_DIR),
+                initialfile=Path(self.loaded_csv_path).name if self.loaded_csv_path else "",
+                filetypes=[("Workspace CSV", "*.csv")])
             if not path:
                 return
+            for panel in self.panels.values():
+                active_path = getattr(panel, "session_path", None)
+                if active_path and Path(active_path).resolve() == Path(path).resolve():
+                    raise ValueError("Choose another filename while the device owns this autosave file.")
             self.file_future = submit(write_session, path, configuration, recordings,
-                                      renderer._export_signals(), annotations)
+                                      renderer._export_signals(), annotations, True)
             self.file_action = "save"
             self.file_status.set("Saving all devices and signals…")
         except (OSError, ValueError) as error:
@@ -2464,7 +2889,7 @@ class Workspace:
             catalogue = panel.signals()
             for name, data in panel.get_series().items():
                 series[f"{device}:{name}"] = data
-                yield {"device": device, "signal": name, "unit": catalogue[name].get("unit", ""), "data": data}
+                yield {"device": device, "signal": name, "unit": catalogue.get(name, {}).get("unit", ""), "data": data}
         # Include every configured row, including comparisons and feature measures.
         # Values use physical units; display-only amplification is saved in JSON.
         for index, row in enumerate(self.signal_rows):
@@ -2504,10 +2929,10 @@ class Workspace:
 
     def _can_load_workspace(self):
         for key, panel in self.panels.items():
-            if key == "biopac":
+            if key in ("biopac", "shimmer"):
                 busy = getattr(panel, "state", "disconnected") != "disconnected" or panel.pending
             else:
-                busy = getattr(panel, "recording_state", "stopped") != "stopped" or panel.operation is not None
+                busy = getattr(panel, "recording_state", "stopped") != "stopped" or getattr(panel, "operation", None) is not None
             busy = busy or getattr(panel, "save_future", None) is not None
             if busy:
                 messagebox.showinfo(parent=self.root, title="Load workspace",
@@ -2524,8 +2949,13 @@ class Workspace:
             result = future.result()
             if action == "save":
                 self.file_status.set(f"Saved workspace: {result.name}")
+                self.loaded_csv_path = str(result)
                 return
             directory, configuration, files, notes = result
+            if configuration is None:
+                device, path = next(iter(files.items()))
+                self._finish_native_load(device, path, notes["prepared"][device])
+                return
             try:
                 self._validate_configuration_bundle(configuration)
                 if not self._can_load_workspace():
@@ -2533,6 +2963,11 @@ class Workspace:
                     self.file_status.set("Load cancelled: devices are busy")
                     return
                 # Every recording was validated before touching any panel.
+                # Avoid re-screening the previous HEEPidermis recording while
+                # applying the replacement recording's processing settings.
+                heepidermis = self.panels.get("heepidermis")
+                if "heepidermis" in notes.get("prepared", {}) and hasattr(heepidermis, "load_prepared_recording"):
+                    heepidermis.clear_recording()
                 self._apply_configuration_bundle(configuration)
                 for device, panel in self.panels.items():
                     if device not in files:
@@ -2554,18 +2989,34 @@ class Workspace:
                         skipped.append((device, "panel could not be started"))
                         continue
                     try:
-                        loaded = (panel.load_csv(path) if device in ("biopac", "shimmer")
-                                  else panel.load_recording(path))
+                        if device in notes.get("prepared", {}) and hasattr(panel, "load_prepared_recording"):
+                            loaded = panel.load_prepared_recording(path, notes["prepared"][device])
+                        else:
+                            loaded = (panel.load_csv(path) if device in ("biopac", "shimmer")
+                                      else panel.load_recording(path))
                         if loaded is None:
                             raise ValueError("the device refused the recording")
                     except Exception as error:
                         skipped.append((device, str(error) or type(error).__name__))
                 self.timeline_offsets = {key: float(value) for key, value in
                                          configuration.get("time_alignment", {}).get("offsets_s", {}).items()}
+                # After the native recordings, which reset these signals.
+                for device, signals in notes.get("device_signals", {}).items():
+                    restore = getattr(self.panels.get(device), "restore_device_signals", None)
+                    if restore is not None:
+                        restore(signals, self.timeline_offsets.get(device, 0.0))
+                classifier = self.panels.get("classification")
+                if classifier is not None:
+                    classifier.load_signals(notes.get("classification", {}))
+                self._latest_snapshots = {}
+                self.feature_cache.clear()
+                self._rebuild_signal_choices()
             except BaseException:
                 directory.cleanup()
                 raise
-            self.recording_directories.append(directory)
+            for previous in self.recording_directories:
+                previous.cleanup()
+            self.recording_directories = [directory]
             self.viewport.latest = 0
             self.viewport.live()
             # Import annotations best-effort: one malformed row must not sink
@@ -2577,7 +3028,8 @@ class Workspace:
                                             label=str(values.get("label") or ""),
                                             description=str(values.get("description") or ""),
                                             color=str(values.get("color") or "#ffffff"),
-                                            signal=str(values.get("signal") or ""))
+                                            signal=str(values.get("signal") or ""),
+                                            end=values.get("end"), category=values.get("category", ""))
                 except (KeyError, TypeError, ValueError):
                     skipped_annotations += 1
                     continue
@@ -2591,13 +3043,14 @@ class Workspace:
             set_widget_value(self.annotation_description_text, "")
             self.annotation_time_var.set("")
             self.annotation_signal_var.set("(timestamp only)")
-            self.annotation_color = "#ffffff"
+            self.annotation_color = "#4caf50"  # Same green default as at startup.
             self.annotation_color_button.configure(background=self.annotation_color,
                                                    activebackground=self.annotation_color)
             self._refresh_annotation_list()
             self._sync_annotation_buttons()
             self._push_annotation_lines()
             self._navigate()
+            self.loaded_csv_path = self._pending_csv_path
             skipped_unknown = int(notes.get("skipped_rows", 0) or 0)
             if skipped_annotations or skipped_unknown:
                 self._log_message(
@@ -2637,7 +3090,7 @@ class Workspace:
 
     def load_csv(self):
         """Restore a workspace CSV, or import a legacy single-device recording."""
-        if self.file_future is not None:
+        if self.file_future is not None or self.demo_mode.get():
             return
         path = filedialog.askopenfilename(
             parent=self.root, title="Load recording into the workspace",
@@ -2650,15 +3103,23 @@ class Workspace:
             if "workspace_kind" in header:
                 if not self._can_load_workspace():
                     return
-                from .sdk.heepidermis.recording import read_recording as read_heepidermis
+                from .sdk.heepidermis.recording import read_recording as read_heepidermis_samples
+
+                def read_heepidermis(path):
+                    # A workspace may hold only device-computed (D/F) series.
+                    return read_heepidermis_samples(path, allow_empty=True)
                 from .sdk.biopac.recording import load_recording as read_biopac
                 from .sdk.shimmer.recording import load_recording as read_shimmer
                 from .sdk.tests.recording import read_recording as read_tests
+                self._pending_csv_path = path
                 self.file_future = submit(read_session, path,
                                           {"heepidermis": read_heepidermis,
                                            "biopac": read_biopac, "tests": read_tests,
-                                           "shimmer": read_shimmer},
-                                          {"stroop": "tests"})
+                                           "shimmer": read_shimmer,
+                                           "arduino": read_heepidermis},  # same format
+                                          {"stroop": "tests"},
+                                          {"heepidermis": VCOGui.prepare_loaded_recording,
+                                           "arduino": VCOGui.prepare_loaded_recording})
                 self.file_action = "load"
                 self.file_status.set("Loading all devices and signals…")
                 return
@@ -2679,22 +3140,51 @@ class Workspace:
             messagebox.showerror(parent=self.root, title="Load CSV",
                                  message=f"The {device} panel could not be started.")
             return
+        prepare = getattr(panel, "prepare_recording", None)
+        if prepare is not None:
+            if not self._native_device_idle(device, panel):
+                return
+            args = ((path, panel._configuration_snapshot(), panel._requested_current_na() / 1000)
+                    if device == "heepidermis" else (path,))
+
+            def read_native():
+                return None, None, {device: path}, {"prepared": {device: prepare(*args)}}
+
+            self.file_future = submit(read_native)
+            self.file_action = "load"
+            self.file_status.set(f"Loading {device} recording…")
+            return
+        self._finish_native_load(device, path)
+
+    def _native_device_idle(self, device, panel):
         if device in ("biopac", "shimmer"):
             if getattr(panel, "state", "disconnected") != "disconnected" or panel.pending:
                 messagebox.showinfo(parent=self.root, title="Load CSV",
                                     message=f"Disconnect {device.upper()} (and wait for pending commands) "
                                             "before loading a recording into it.")
-                return
-            panel.load_csv(path)
+                return False
         else:
             if getattr(panel, "recording_state", "stopped") != "stopped" or panel.operation is not None:
                 messagebox.showinfo(parent=self.root, title="Load CSV",
                                     message="Pause the HEEPidermis recording and wait for hardware "
                                             "operations before loading a recording into it.")
-                return
+                return False
+        return True
+
+    def _finish_native_load(self, device, path, prepared=None):
+        panel = self.panels.get(device)
+        if panel is None or not self._native_device_idle(device, panel):
+            self.file_status.set("Load cancelled: device unavailable or busy")
+            return
+        if prepared is not None:
+            panel.load_prepared_recording(path, prepared)
+        elif device in ("biopac", "shimmer"):
+            panel.load_csv(path)
+        else:
             if panel.load_recording(path) is None:
                 return  # The panel log explains why the file was refused.
         self.timeline_offsets.pop(device, None)
+        self.loaded_csv_path = path
         # Make the loaded recording visible right away: follow its newest
         # samples, and add a row if the table has none for this device. The
         # row shows the device's primary magnitude; if the top stack already
@@ -2710,6 +3200,7 @@ class Workspace:
         self.viewport.live()
         self._show_report(device)
         self._navigate()
+        self.file_status.set(f"Loaded: {Path(path).name}")
 
     def _log_error(self, message):
         if message in self.error_seen:
@@ -2897,7 +3388,11 @@ class Workspace:
     def _apply_configuration_bundle(self, bundle):
         Workspace._migrate_legacy_bundle(bundle)
         self.saved_device_configurations = dict(bundle["devices"])
-        self._apply_workspace_state(bundle["workspace"])
+        self._restoring_configuration = True
+        try:
+            self._apply_workspace_state(bundle["workspace"])
+        finally:
+            self._restoring_configuration = False
         # Disabling an old panel can cache its current settings. The loaded
         # bundle is authoritative, including settings for disabled devices.
         # One device with incompatible settings must not sink the whole
@@ -2929,21 +3424,26 @@ class Workspace:
         return snapshots
 
     def _on_close(self):
-        # Hand focus back to the desktop before any cleanup: saving state and
-        # stopping devices can take seconds, and a still-mapped window keeps
-        # receiving (and swallowing) every keystroke until it disappears.
+        if self.closing:
+            return
+        # Release grabs *before* any I/O or widget teardown. Ttk combobox
+        # popdowns are Tcl-only windows, so grab_current()/winfo_children()
+        # cannot reliably find them. Include palettes and dialogs as well.
         try:
-            self.root.withdraw()
+            for window in self.root.tk.splitlist(self.root.tk.call("grab", "current")):
+                self.root.tk.call("grab", "release", window)
+            for window in self.root.tk.splitlist(self.root.tk.call("wm", "stackorder", self.root._w)):
+                self.root.tk.call("wm", "withdraw", window)
         except tk.TclError:
             pass
+        self.root.withdraw()
+        self.root.update_idletasks()  # Deliver unmap/ungrab requests now, not after cleanup.
         self._save_state()
         self.close()
         self.root.destroy()
-        # The Tk window (and with it the process's X connection, focus and any
-        # grab) is gone, but background teardown — JTAG close, serial readers,
-        # recording flushes — can stall on a wedged device. A lingering process
-        # keeps the desktop's keystrokes queued until it dies, so leave the
-        # workers a bounded grace period and then exit unconditionally.
+        # Background device teardown can still stall on a wedged device.
+        # This existing exit bound is independent of desktop input ownership;
+        # a worker that is still running does not itself capture keystrokes.
         threading.Thread(target=self._exit_after_grace, name="workspace-exit",
                          daemon=True).start()
 

@@ -174,3 +174,7 @@ TSP_FEATURE = "Feature name"
 TSP_PROCESSING = "Processing parameters"
 TSP_DECISION = "SVM decision"  # Timeseries of margins (raw margin minus threshold), not probabilities.
 TSP_THRESHOLD = "SVM decision threshold"  # Scalar margin cut applied at inference.
+TSP_ADAPTIVE_THRESHOLD = "SVM adaptive threshold"  # Timeseries of per-window margin cuts (trailing mean + N std).
+TSP_ADAPTIVE_WINDOW_S = "Adaptive threshold window (s)"  # Trailing window length; absent = fixed threshold.
+TSP_ADAPTIVE_SIGMAS = "Adaptive threshold sigmas"  # Standard deviations added to the trailing mean.
+TSP_DISCARD = "Discard intervals (s)"  # Half-open intervals, excluded even when interpolating gaps.

@@ -209,18 +209,18 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.panel.plot_snapshot(()).get_markers(0, 1e9), [])
         # Requesting every group but the stimulus onsets restores the old default.
         snapshot = self.panel.plot_snapshot(groups - {"Stimulus onsets"})
-        self.assertEqual([label for _, label, _c in snapshot.get_markers(0, 1e9)],
+        self.assertEqual([label for _, label, _c, _s in snapshot.get_markers(0, 1e9)],
                          ["test start", "correct", "wrong", "rest"])
         # Snapshots are frozen; the row selection takes effect on the next one.
         refreshed = self.panel.plot_snapshot(groups)
-        self.assertEqual([label for _, label, _c in refreshed.get_markers(0, 1e9)], list(labels))
+        self.assertEqual([label for _, label, _c, _s in refreshed.get_markers(0, 1e9)], list(labels))
         # Each remaining group hides on its own, in any combination.
         verdicts_hidden = self.panel.plot_snapshot(groups - {"Right/wrong", "Stimulus onsets"})
-        self.assertEqual([label for _, label, _c in verdicts_hidden.get_markers(0, 1e9)],
+        self.assertEqual([label for _, label, _c, _s in verdicts_hidden.get_markers(0, 1e9)],
                          ["test start", "rest"])
         only_start = self.panel.plot_snapshot({"Start/stop"})
         shown = only_start.get_markers(0, 1e9)
-        self.assertEqual([label for _t, label, _c in shown], ["test start"])
+        self.assertEqual([label for _t, label, _c, _s in shown], ["test start"])
         self.assertEqual(shown[0][2], "#f2bd62")  # Start/stop markers are yellow.
         # The events series (CSV export shape) is never filtered: hiding a
         # group is display-only.
@@ -511,7 +511,7 @@ class PanelTests(unittest.TestCase):
         self.assertIsNone(self.panel.clock_origin)
         self.assertEqual([e.label for e in self.panel.events], ["rest"])
         self.assertEqual(self.panel.plot_snapshot({"Other phases"}).get_markers(0, 1e9),
-                         [(event.time_s, "rest", "#ffffff")])
+                         [(event.time_s, "rest", "#ffffff", "Other phases")])
 
     def test_default_feed_matches_the_publisher(self):
         from gui.tests.common.events import DEFAULT_PATH as PUBLISHER_PATH
@@ -677,6 +677,17 @@ class WorkspaceMarkerFrameTests(unittest.TestCase):
         self.assertEqual(self.markers_of(built),
                          [(1.0, "correct", "#3fbf5f", -2), (2.0, "wrong", "#e04848", -2),
                           (3.0, "timeout", "#e04848", -2), (4.0, "rest", "#ffffff", -2)])
+
+    def test_marker_rows_apply_their_picked_color_and_alpha(self):
+        rows = [app.SignalRow(device="tests", signal="Right/wrong", color="#000000",
+                              color_set=True),
+                app.SignalRow(device="tests", signal="Other phases", color="#000000")]
+        built, _ = self.renderer(rows, [(1.0, "correct", "#3fbf5f", "Right/wrong"),
+                                        (2.0, "rest", "#ffffff", "Other phases")])._compute_frame()
+        self.assertEqual([m[2] for m in self.markers_of(built)], ["#000000", "#ffffff"])
+        rows[1].alpha = 0.0  # Fully transparent: blends into the plot background.
+        built, _ = self.renderer(rows, [(2.0, "rest", "#ffffff", "Other phases")])._compute_frame()
+        self.assertEqual(self.markers_of(built)[0][2], app.blend("#ffffff", 0.0))
 
     def test_palette_names_and_legacy_2tuples_fall_back_to_white(self):
         rows = [app.SignalRow(device="tests", signal="Right/wrong", zorder=0)]
@@ -909,7 +920,8 @@ class EndToEndTests(unittest.TestCase):
                              "Row 1", "", lambda: None, width=800, height=300)
         self.plot.pack()
         self.root.update()
-        self.plot.set_data([], markers=snapshot.get_markers(0, 1e9))
+        # The workspace replaces the 4th field (signal name) by a z-order.
+        self.plot.set_data([], markers=[marker[:3] for marker in snapshot.get_markers(0, 1e9)])
         rendered = [self.plot.itemcget(item, "text")
                     for item in self.plot.find_withtag("event-label")]
         self.assertIn("Stroop start", rendered)

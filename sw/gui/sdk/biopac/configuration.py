@@ -16,7 +16,7 @@ from .recording import Settings, write_json
 @dataclass(frozen=True)
 class ProcessingSettings:
     average: int = 1
-    smoothing: float = 1.0
+    smoothing: float = 200.0
     prominence: float = 0.01
     algorithm: str = ALGORITHMS[1]
 
@@ -25,7 +25,7 @@ class ProcessingSettings:
         if not isinstance(values, dict):
             raise ValueError("Processing settings must be a JSON object")
         average = int(values.get("average", 1))
-        smoothing = float(values.get("smoothing", 1))
+        smoothing = float(values.get("smoothing", 200))
         prominence = float(values.get("prominence", 0.01))
         algorithm = values.get("algorithm", ALGORITHMS[1])
         if not 1 <= average <= 10001:

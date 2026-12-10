@@ -1,0 +1,5 @@
+(version 1)
+
+(rule "Coil min width"
+	(condition "A.NetClass == 'Coil'")
+	(constraint track_width (min 0.4mm)))

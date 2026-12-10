@@ -20,7 +20,7 @@ The window is organized for wide screens:
   User annotations draw full-height vertical markers on every row.
 * **Bottom** — per-device report tabs on the left (output, messages, status),
   the **ANNOTATIONS** menu in the middle, and shared navigation on the right
-  (time zoom, live, save, load). The sash between the plots and the bottom bar
+  (time zoom, live, save, load, **CLEAR**, **Demo**). The sash between the plots and the bottom bar
   is draggable, so the reports and annotation menu can be given more vertical
   space when needed. A workspace **Messages** tab collects anything that could
   not be done (skipped recordings, unreadable rows, display errors).
@@ -35,7 +35,8 @@ own SDK package; the workspace only renders the panels and plots the signals:
 | HEEPidermis (X-HEEP VCO GSR board) | `sw/gui/sdk/heepidermis` | Full acquisition + dLC + analysis |
 | BIOPAC MP160 (EDA100C / BioNomadix) | `sw/gui/sdk/biopac` | Full native Linux UDP acquisition |
 | Test events (Stroop, MIST, SSST) | `sw/gui/sdk/tests` | Passive local listener + test launcher |
-| Classification (live SVM) | `sw/gui/sdk/classification` | Live Setz features + SVM inference over any device signal |
+| Classification (live SVM) | `sw/gui/sdk/classification` | Live feature extraction + SVM inference over any device signal |
+| Arduino (BLE forwarder) | `sw/gui/sdk/arduino` | Encrypted BLE batch conductance + board programming |
 | Shimmer | `sw/gui/sdk/shimmer` | Placeholder (not implemented yet) |
 | Empatica (E4) | `sw/gui/sdk/empatica` | Placeholder (not implemented yet) |
 
@@ -49,6 +50,41 @@ The **SOURCES** pane groups these entries into **Devices**, **Processing**
 (Classification) and **Stimuli** (Tests). The Comparison and Features
 computed rows are not in the pane — they compute from other sources'
 signals and are only selectable in the signal table's **Source** column.
+
+### Arduino device (BLE forwarder)
+
+The Arduino Nano 33 BLE in `sw/arduino/forwarder` receives HEEPidermis UART
+packets, encrypts every line with ChaCha20-Poly1305 and forwards it over BLE.
+The Arduino source connects to the board (advertised as `EncryptedUART`),
+reassembles and decrypts the frames with the forwarder's shared
+`protocol.py`, and decodes each line with the same code as the heepidermis
+UART source. It is listed as a separate device but offers the same signals,
+including device tonic/phasic components, features and the **Batch marker**
+overlay, and saves the same native columns. It has no processing controls:
+motion screening, voltage offset and moving average stay at their defaults.
+The P/N movement screen applies only to raw and dLC acquisitions, not to
+`gui/iot` batches (either source), whose N voltage is derived from P.
+Pause keeps the data and Start continues it; Stop keeps it until the next
+Start. Saved workspaces reload the Arduino recording, including the device
+tonic/phasic and feature signals (batch markers are not saved).
+The panel needs `bleak`
+and `cryptography` (in `sw/gui/requirements.txt`). **Program Arduino** runs
+the forwarder's `setup.sh` (first time only) and `flash.sh <serial port>`;
+disconnect the source first, because flashing uses the USB bootloader port.
+
+The bottom Arduino tab has three terminals: encrypted frames, decrypted packets
+exactly as received (long lines are truncated), and notes (packet
+interpretation, warnings, connection status and programming output). With the timed `S,@1,...` format (rebuild/reload `gui/iot`), each
+Arduino batch uses its transmitted capture time and batch ID, independently of
+the HEEPidermis source. Lost batches leave gaps rather than shifting subsequent
+samples earlier; the conductance, device tonic/phasic and feature lines break
+across those gaps, including those left by empty (invalid or skipped) batches
+(both sources). Sampling rate and sample count are inside each `S` packet, so
+loss of its `C` packet is harmless. Legacy untimed `S` packets still work, but
+batches are placed back to back, so their losses are not visible. Absolute alignment of the
+two transports retains the initial delivery-latency offset; batch IDs in the
+decrypted monitor identify matching captures. Missing encrypted fragments
+discard the affected UART line through its newline before parsing resumes.
 
 ### Tests device (Stroop, MIST, SSST)
 
@@ -82,10 +118,11 @@ workspace is saved (a CSV or a configuration), the selected test, the loaded
 configuration file and all form values are stored and restored on load.
 Only values that differ from the test's own defaults are passed as
 command-line flags, and **Launch options** accepts extra raw flags.
-Stroop and [MIST](tests/MIST/README.md) are implemented; MIST adds arithmetic
+Stroop, [MIST](tests/MIST/README.md) and [SSST](tests/SSST/README.md) are
+implemented; MIST adds arithmetic
 practice, rest, control and adaptive stress blocks, with keyboard/voice
 answers and the same colored markers and stress sounds.
-Placeholder folders (SSST — not implemented yet) still appear in the
+Placeholder folders (tests without a `spec.py`) still appear in the
 dropdown, but selecting one shows "No such test was found." and Open does
 nothing.
 
@@ -117,16 +154,40 @@ stored in the workspace JSON sidecar and restored on load.
 ### Classification device (live SVM inference)
 
 The Classification device runs the `sw/classification` pipeline live on any
-device signal — it adds no hardware, it computes. Enable it like a device,
-then in its configuration menu:
+device signal — it adds no hardware, it computes. It is **stage-aware**: it
+performs only the steps the device does not already provide.
 
-1. **Load…** a `.joblib` model trained by `sw/classification` (e.g.
-   `sw/classification/outputs/svm.joblib`). The pane shows the kernel, the
-   model's feature list and the stored decision threshold.
-2. Set the **Decision threshold**: the raw SVM margin must exceed it for a
+* Device reports **features** (gui/iot at level 2, F packets): a model
+  trained on the device's ratio features classifies them as-is — no host
+  extraction at all. The device's announced processing configuration (X
+  packet) must match the model's training settings; a mismatch is reported
+  instead of classified.
+* Device reports its **decomposition** (level 1, D packets): the GUI
+  reconstructs the conductance as tonic + phasic and runs the model's
+  extractor over it (for device-ratio models that is a host mirror of the
+  firmware's own C, bit-identical to the device).
+* Device sends **raw samples** (level 0, or any other device): the GUI
+  converts the source signal and extracts the model's features itself, as
+  always.
+
+Enable it like a device and
+it starts from the pipeline's current trained model
+(`sw/classification/outputs/svm.joblib`): kernel, feature list and trained
+settings fill the pane immediately. Use **Load…** to pick a different
+`.joblib` model instead. Then in its configuration menu (the tuning knobs sit
+right above the status line):
+
+1. Set the **Decision threshold**: the raw SVM margin must exceed it for a
    window to be classified POSITIVE. Editing it takes effect immediately
    (inference-time operating point, no retraining) and is stored with the
    workspace.
+2. Optionally set the **Adaptive threshold window** (minutes; 0 = fixed cut):
+   instead of the constant cut, each window is then POSITIVE when its raw
+   margin exceeds the mean + N·std of the raw margins of the trailing window
+   (windows without history fall back to the decision threshold). The
+   **Adaptive threshold sigmas** field sets N (0 compares against the
+   trailing mean alone). Editing either takes effect immediately and is
+   stored with the workspace.
 3. Tune the **Windowing** fields — window size (s), window step (s) and the
    resampling rate (Hz) used by the live feature extraction. Loading a model
    fills them from the model's trained extraction settings; editing a field
@@ -140,31 +201,49 @@ then in its configuration menu:
    representation (`input_units`, e.g. normalized conductance) is applied
    automatically.
 
+The summary under the model path states exactly what the loaded model was
+trained with — kernel and C, the full feature vector, the decomposition or
+extractor that produced it (for GUI-decomposition models: the same
+smoothness-prior solver the workspace **Features** rows use, with its λ and
+peak prominence), the windowing and the classes. Those are the settings live
+inference re-applies, so the features plotted in the SIGNALS table are the
+ones the SVM decides on.
+
+The **Training** section can refit the SVM from a prepared dataset folder
+(the `sw/classification` `datasets/training` `.pkl`/`ann_*.pkl` pairs, made
+with `raw_to_timeseries.py`). Every training-affecting parameter is exposed:
+feature set (**Device ratios** — the gui/iot firmware's own features, **GUI
+decomposition**, MIST linear, all 16 Setz statistics), window
+size/step, minimum coverage, maximum gap, decomposition λ and peak
+prominence, conductance normalization (Setz extractor only), SVM kernel and
+C; the decision threshold is taken from the threshold field. **Retrain SVM**
+runs the fit (plus a leave-one-person-out evaluation, logged with its
+accuracy) on a background thread and saves the result to
+`sw/classification/outputs/svm_retrained.joblib`, which is then loaded; the
+pipeline's own `svm.joblib` is never overwritten from the GUI. The training
+fields are stored with the workspace so a retrain reproduces the same fit.
+(Device-ratio models for the current firmware configuration are pre-trained
+by `sw/classification/tools/train_device_ratios.py`.)
+
 Press the device's **Connect** (or the shared **Start**): a background worker
-extracts the Setz features from the latest source data and classifies every
-window, re-computing whenever new samples arrive. Because windows are long
-(60 s window, 15 s step by default — the model's extraction settings, tunable
-in the pane), the first margin appears only after enough covered source data
-exists, and each decision updates at the window-step pace.
+performs the missing steps for the chosen source (see the stage list above)
+and classifies every window, re-computing whenever new data arrives. Because
+windows can be long (the model's extraction settings, tunable in the pane for
+host-extracted features), the first margin appears only after enough covered
+source data exists, and each decision updates at the window-step pace.
 
 The device adds these signals to the SIGNALS table:
 
-* **one signal per model feature** — the live feature values in display units
-  (e.g. µS, peaks/min), window-end timestamps;
+* **one signal per model feature** — the live feature values in display
+  units (µS, peaks/min, or × for the device's ratio features),
+  window-end timestamps;
 * **SVM margin** — the raw decision function per window;
-* **Margin threshold** — the constant operating point, so the margin crossing
-  is visible when plotted on the same axis;
+* **Margin threshold** — the operating point per window (the constant cut,
+  or the adaptive mean + N·std cut when an adaptive window is set), so the
+  margin crossing is visible when plotted on the same axis;
 * **Decision** — 0/1 per window (NEGATIVE/POSITIVE), drawn as a **red
   full-height area** wherever the margin is POSITIVE. The area rides along
   with the row, and the 0/1 values still export to CSV.
-
-The configuration pane also draws the **feature space** of the model's first
-two features: red (POSITIVE) and blue (NEGATIVE) regions, the threshold as a
-solid line, the fitted margin-0 boundary dotted (they differ when a threshold
-is set), and the **operating point** — a white circle with black outline that
-moves as live windows are classified. With 3-feature models the remaining
-feature is fixed at its latest live value, so the shown boundary is the true
-slice through the current operating point. No support points are drawn.
 
 Like the Tests device, the Classification panel contributes nothing to
 recordings (`recording count 0`); its outputs are computed, not captured, and
@@ -195,7 +274,10 @@ button flips to **Show** to bring it back (a hidden row is restored hidden
 after **Load CSV…**). The table starts with a permanent **annotations** row
 (source `annotations`, signal `markers`): it cannot be removed (**X** is
 disabled) and has no color cell — it exists so the **Hide**/**Show** toggle
-can silence or restore every annotation marker at once. Per row you choose the
+can silence or restore every annotation marker at once. Event-marker rows
+(Tests groups, batch marker, device phasic peak) use their color and alpha
+cells too: the color cell shows **A** while each event keeps its own color;
+pick a color to override it, or **Auto** to go back. Per row you choose the
 source, one of its
 signals, the stack row (each stack row is one plot; all share the time axis),
 the y-axis side (Left/Right), the y-axis **Range** — `Auto` fits the visible
@@ -269,13 +351,18 @@ Both acquisition workers write and flush CSV independently of GUI updates:
 **Pause → Start** appends to the same recording. **Stop → Start**, Reset/New session,
 or the first recording in a new application session replaces `last_output.csv`.
 
-**Save CSV…** asks for one filename (defaulting to `sw/gui/outs/`, the shared
+**Save CSV…** asks for one filename (defaulting to the name of the CSV most
+recently loaded, if any, in `sw/gui/outs/`, the shared
 recordings folder, which is created if missing) and saves **all enabled devices
 and all
 signal rows together**, over the full history available to the workspace at the
 snapshot. Export runs in the background while acquisition continues writing its
 original autosaves. The named snapshot is complete when the workspace status
-says it was saved; later samples belong to subsequent snapshots.
+says it was saved; later samples belong to subsequent snapshots. Saving over an
+existing workspace CSV is allowed and repeatable: the file is staged first and
+published with an atomic replace, so a failed save leaves the previous snapshot
+untouched and a load → modify → save cycle never pairs new data with stale
+settings. Saving over a device's own active autosave file is refused.
 
 Keep the following two files together:
 
@@ -291,7 +378,10 @@ Keep the following two files together:
   (`time_alignment.offsets_s`), and calibration/verification metadata needed
   to reload.
 
-The CSV's `workspace_kind` is `sample` for native data, `signal` for calculated
+The CSV's first row is a `workspace_kind="metadata"` record embedding the same
+settings as the sidecar, so the CSV is self-describing and an overwrite can
+never leave new data with an old sidecar. The `workspace_kind` is `sample` for
+native data, `signal` for calculated
 series, and `annotation` for user annotations. `workspace_device` identifies the
 source. Signal rows use
 `workspace_signal`, `time_s`, `workspace_value`, `workspace_unit`, and
@@ -302,11 +392,16 @@ their SDK column names. Transport-level UART logs and BIOPAC full-rate binary
 captures remain alongside the original device autosaves.
 
 **Load CSV…** restores the complete saved workspace in one operation, including
-the devices, signal table and annotations. All native
+the devices, signal table, annotations and every derived signal/comparison/feature
+row and classification output stored in the CSV, so a saved session reloads
+identically even when the original model file has moved. The file is parsed and
+every recording is prepared in the background (the status shows "Loading all
+devices and signals…"): the previously loaded plots stay visible and responsive
+until the new session is applied, so loading a long recording never freezes the
+workspace. All native
 recordings are validated before panels are changed. Stop HEEPidermis and
 disconnect BIOPAC before loading. Missing sidecars or incomplete recordings are
-reported rather than loading only part of the session. Choose a new filename
-when saving; existing workspace recordings are not overwritten.
+reported rather than loading only part of the session.
 
 For compatibility, Load CSV also imports older single-device CSVs, detecting
 HEEPidermis by `vco_p_uV` and BIOPAC by `adc_count`. Their native sidecars are
@@ -331,7 +426,9 @@ across the full menu height.
   in the marker color), **color**, **signal** association and **description**
   (kept in the menu; useful for notes) are set in the menu fields. Colors are
   picked from a discrete matrix (a luminosity ramp plus hue families) that
-  opens above the color button.
+  opens above the color button; the default is green. Picking a color with a
+  **Positive** region selected re-colors that region immediately; **Discard**
+  regions always stay grey.
 * **+ Add** inserts a marker at the shown timestamp with the current fields;
   it appears on the plots immediately.
 * **Edit** (only with a selected marker) applies field changes live; **Enter**
@@ -341,6 +438,29 @@ across the full menu height.
   re-creates it (e.g. after nudging the timestamp).
 * The list shows every annotation with its time and label; selecting one moves
   the inspect cursor to it, brings it into view and fills the fields.
+
+Region annotations mark a **time interval** instead of a single instant. The
+menu's kind box defaults to **Marker** (an instant); choosing **Discard** or
+**Positive** turns the annotation into a region:
+
+* **Discard** — the interval is bad data (artifacts, electrode movement,
+  interruptions). It is drawn as grey shading and is ignored by downstream
+  training/testing.
+* **Positive** — the interval is the training target (e.g. a stressor was
+  actually applied). Its shading is a dark tint of the color selected in the
+  menu (green by default), with the category label at full brightness.
+  Unmarked time is baseline.
+
+Create a region with the menu's **Set start** at the inspect cursor, move the
+cursor to the interval's end and press **Set end**, then **+ Add** with the kind
+chosen; the annotation list shows it as `start–end label`. Unlike point markers,
+clicking the plots never re-times a region — re-select it and use **Set
+start/Set end** to move its boundaries. Regions are exported with
+`annotation_category` and `annotation_end_s` CSV columns and restored by
+**Load CSV…**. `sw/classification`'s GUI import (see
+`sw/classification/README.md`) turns them into training labels: Positive
+intervals become the stress class, everything unmarked stays baseline, and
+Discard intervals are excluded from processing altogether.
 
 Annotations also have a permanent **annotations** row in the SIGNALS table. It
 has no trace color (each marker uses the color chosen in the menu) and its
@@ -365,7 +485,9 @@ make gui           # full multi-device workspace
 
 Tk from Python's standard library, `pyserial` for the HEEPidermis UART, and
 NumPy/pandas/SciPy for the plots and analysis; `hjson` for the test
-settings files. On Ubuntu, install `python3-tk`, then the GUI dependencies:
+settings files. The Arduino BLE source additionally needs `bleak` and
+`cryptography` (both in `sw/gui/requirements.txt`). On Ubuntu, install
+`python3-tk`, then the GUI dependencies:
 
 ```sh
 python3 -m pip install -r sw/gui/requirements.txt
@@ -386,14 +508,109 @@ Use the same Python environment when launching `make gui`.
 
 ## HEEPidermis device panel
 
-The default application is `gsr/demo` (`sw/applications/gsr/demo/main.c`).
+The application combobox lists the GSR firmware applications under
+`sw/applications/gui/`: `gui/demo`, the full-featured monitor application, and
+`gui/iot`, a minimal always-sleeping node whose parameters live in
+`sw/applications/gui/iot/iot_config.h` (sampling frequency, report buffer
+size, injected current and processing level are build-time defines; the GUI
+mirrors the MCU frequency, sampling rate and current into it on Build). The
+default application is `gui/demo` (`sw/applications/gui/demo/main.c`).
 It is also the Makefile's default `PROJECT` for application builds.
+
+When `gui/iot` runs, the device sends a `C` metadata packet and an `S`
+conductance batch (see `PROTOCOL.md`) once per report buffer. The GUI plots
+the batch conductance directly (the device has already applied the VCO LUT)
+and records one **Batch marker** event per batch; the signal table offers it
+as an optional heepidermis signal, overlaid like the Tests panel's event
+markers.
+
+With `IOT_PROCESSING_LEVEL >= 1` the firmware also decomposes every batch
+(`D` packets: device tonic/phasic plus the batch's confirmed peak indices),
+and at level 2 ends it with an `F,@4` feature packet carrying the classifier's
+two features — the tonic and the coastline, each as a ratio in thousandths
+against the mean of the previous `history_n` windows (1000 = unchanged) —
+next to the raw window values (tonic nS, coastline nS) they were computed
+from. The GUI plots **Tonic ratio** and **Coastline ratio** (both ×, one
+point per window, stamped at the window end) plus the raw **Window tonic** /
+**Window coastline** values, and the peak indices become **Device peaks**
+markers. At startup and after a live processing-parameter change the one-shot
+identifier `X,@3,<level>,<shift_up>,<shift_down>,<peak_delta>,<history_n>`
+precedes the next payload packet and is logged in the console. With
+`IOT_FEATURES_DEBUG 0` the device sends only `F` (and `X`) packets: the raw
+conductance, `C`/`S` packets and batch markers disappear, and the feature
+stamps fall back to the arrival clock.
+
+When a classification model trained on the device's two ratio features is
+loaded, the workspace also shows the **feature map** at the bottom of the
+plot column (tonic ratio × coastline ratio, cursor-highlighted current
+window, the model's decision boundary and its POSITIVE half shaded) and the
+Classification device classifies the device's features as-is: the device
+computed the features, the GUI only runs the SVM.
+
+### Per-application controls (gui.json)
+
+Each application under `sw/applications/gui/` declares the control groups it
+uses in an optional `gui.json` next to its sources; the panel hides the rest
+when that application is selected:
+
+```json
+{
+  "description": "Minimal always-sleeping GSR node: batch acquisition with build-time settings.",
+  "controls": ["sampling", "current", "visualization", "decomposition", "serial"]
+}
+```
+
+The IoT `batch_buffer` group accepts 1–2048 samples per DMA half (raw 32-bit
+counts compacted on-chip to 16-bit conductance) with acquisition-only
+firmware; when the firmware is built with processing the range drops to
+1–300 (`IOT_PROCESSING_MAX_SAMPLES`; the batch is also the feature window).
+Build saves the startup size and current; **Apply batch size** writes a live
+request over JTAG, and moving the current slider while recording writes the
+`iot_requested_current_na` request the same way. Firmware finishes the current
+circular transfer before reconfiguring; allow up to two batches before the new
+values appear in `C` metadata.
+
+The IoT **PROCESSING** section (iot only) selects the processing **Mode**;
+each mode runs every stage before it and sends its own packet:
+**Acquisition** (`IOT_PROCESSING_LEVEL 0`, `S` packets, the whole SRAM1 bank
+holds samples), **Decomposition** (level 1, `D` packets with the device's
+tonic/phasic components, batches up to 300 samples) and **Feature extraction**
+(level 2, `F` packets with peak count, summed peak amplitude and tonic change).
+**Distance** and **Inference** are listed but not implemented in the firmware
+yet; Build refuses them. The **Debug** checkbox also sends the previous
+stage's packet (`S` before `D`, `D` before `F`). Only the parameters of the
+selected stages are shown: from Decomposition on the **Tonic window rising**
+and **Tonic window falling** (the tonic is an exponential moving mean with a
+window of 2^n samples, n = 0–15, default 7 = 12.8 s at 10 Hz; equal values give
+a plain moving mean, a larger rising window makes the tonic follow the
+baseline), and from Feature extraction on the **Peak threshold Δ** (nS: a peak
+counts when the phasic rises Δ above the preceding valley and falls Δ below
+the peak). Build writes them into `iot_config.h` as the startup values;
+**Apply processing settings** writes the `iot_requested_ses_shift_up` /
+`iot_requested_ses_shift_down` / `iot_requested_peak_delta_ns` requests over
+JTAG, which the firmware commits at the next DMA boundary and
+announces with the `X` packet. See `sw/applications/gui/iot/README.md` for
+the algorithm, packet details and the SRAM0/SRAM1 memory split.
+
+The group names are fixed: `sampling`, `current`, `batch_buffer`, `difference_mode`, `supply`,
+`dlc`, `visualization`, `decomposition`, `feature_extraction`, `artifacts` and `serial`. The
+CONTROL section (application, MCU clock, build and record) and the FILES and
+STATUS sections are common to every application and always visible. An
+application without a `gui.json` keeps every control visible, so the file is
+opt-in per application.
+
 Select an application and press **Build** to invoke `make jtag_build`. The green
 **▶ RECORD** button opens OpenOCD and the serial port, then runs GDB inside the
 app. GDB loads and starts the target, then disconnects so JTAG can update the
 current and sampling rate during recording. The button becomes red **▮▮ PAUSE RECORDING** while recording; after pausing, it offers **Continue recording** if history remains, or **Start recording** after Reset.
 Pause closes the serial port and invokes `make jtag_close`. Closing the window also
-cleans up connections started by the GUI. **RESET** clears the plotted and
+cleans up connections started by the GUI; input focus is handed back to the
+desktop first, so keystrokes are never swallowed while devices are being shut
+down. The GUI also runs Tk without the desktop input-method bridge
+(`XMODIFIERS=@im=none`, set in `sw/gui/__init__.py`): on GNOME/X11, ibus can
+stall for a few seconds whenever a Tk client disconnects, leaving the whole
+desktop unable to type after any Tk window closes. Accents are unaffected —
+dead keys are composed by XKB, not ibus. **RESET** clears the plotted and
 in-memory history while paused; the next Start replaces `last_output.csv`.
 Use Save CSV first to retain a recording under a chosen name.
 
@@ -422,7 +639,7 @@ faster refresh. If the firmware cannot reconfigure (for example a failed VCO
 restart after a rate change), it now reinitializes itself after a short pause
 instead of going silent until a hardware reset; stopping and starting the
 recording still gives the cleanest restart.
-For rates below 1 Hz, `gsr/demo` refreshes the VCO at 1 Hz and emits samples
+For rates below 1 Hz, `gui/demo` refreshes the VCO at 1 Hz and emits samples
 at the chosen average rate. `test_VCO_counter` requires at least 1 Hz.
 The current slider also sits below **Record**. It selects iDAC codes 1–255,
 corresponding exactly to 40–10200 nA in 40 nA steps. During recording, releasing
@@ -434,7 +651,15 @@ current after GDB starts the target. Build writes the selected startup frequency
 and current to the source, runs `make jtag_build`, and
 shows the `Cont` and `IntL` bank use lines from X-HEEP's memory report directly
 below the Build button. Build output is available in the terminal panel at the
-bottom. The legacy `test_VCO_counter` application remains
+bottom. With **Plot memory** ticked, Build also draws one stacked bar per RAM
+bank (SRAM0, SRAM1) under the button, split by owner: each application source
+file, drivers (incl. SDKs), runtime, precompiled libs, linker padding, heap,
+stack and free space (white). It also works when the link fails: whatever does
+not fit is hatched with a dashed red outline past the bank end. Sizes come from
+the linker map; since LTO merges most sources into one object, every source is
+also compiled on its own into a temporary folder (about a second) to tell which
+file each function and array belongs to (`sdk/heepidermis/memory_map.py`, also
+runnable as `python -m gui.sdk.heepidermis.memory_map` from `sw/`). The legacy `test_VCO_counter` application remains
 selectable; its sampling frequency is also applied at Build. Very high rates
 can exceed the UART's capacity to print every sample.
 
@@ -454,7 +679,15 @@ but do not enter conductance analysis or peak detection. The SDK is given the
 configured board clock and real hardware timing by the demo.
 
 The bottom row contains device **Output** and **Messages** reports plus shared
-**Navigation** and CSV actions. Firmware information starts with `[i]` on UART and appears in cyan with a timestamp;
+**Navigation** and CSV actions. **CLEAR** unloads the loaded recording from the
+workspace (plots, panels and annotations) without deleting any file on disk —
+use it to detach from a loaded CSV or to start fresh while keeping the saved
+snapshot. The **Demo · rolling 5 min** checkbutton beside it switches the whole
+workspace into a demonstration mode: every device records into a bounded
+5-minute rolling preview (nothing is written to autosaves or the workspace CSV),
+the plots follow a fixed 300 s window, and **Save CSV…** stays disabled for as
+long as the mode is on, so the demo can run for hours without filling memory or
+disk. Switching the mode off (or on) first clears the current recording. Firmware information starts with `[i]` on UART and appears in cyan with a timestamp;
 GUI guidance appears in amber. It includes rebuild/reset reminders, pending
 settings changes, acknowledgments, and acquisition feedback. The bottom output
 area has two columns: system/build/debug output on the left and the exact raw
@@ -471,7 +704,7 @@ decomposition or peak detection. With P serving as supply/reference and N as
 the tissue signal, the nominal front-end relation is `N = P − current/conductance`.
 Settings remain manual; firmware does not change them automatically.
 
-While recording `gsr/demo`, move either runtime slider and release it. The GUI
+While recording `gui/demo`, move either runtime slider and release it. The GUI
 writes its firmware volatile word through OpenOCD/JTAG, then reads it back. The
 firmware picks up the new value; it reconfigures the VCO refresh rate for a
 sampling change. It applies current directly to the iDAC, checks its register, and reseeds
@@ -491,12 +724,17 @@ The upper right plot shows P and N in mV, auto-scaled
 to the visible samples with about 5% headroom so the data uses roughly 90% of
 the plot height. The second right plot shows tissue conductance in µS using
 the current reported with each sample. These two plots show raw samples as faint points and filtered
-values as lines. With dLC the conductance line is stepped and the moving average
-is bypassed for plots, operating points and decomposition. The default moving average window is 10 samples. The
-conductance line is calculated from the moving average of P − N. Set the
-averaging window to 1 to see the unfiltered signal. The x axes show seconds
+values as lines. With dLC the conductance line is stepped. Moving mean is now
+configured per signal using **MA**, before **Range** in the signal table;
+every row defaults to **1** (off). The duplicate HEEPidermis visualization
+control has been removed, and old device averaging settings are ignored to
+avoid double smoothing. **ARTIFACT REJECTION** is available for `gui/iot` as
+well as `gui/demo`, including motion thresholds and the calibrated offset.
+The x axes show seconds
 since recording started, including pauses and missing data. Use the **Time zoom −/+** buttons to adjust the visible
-time range, drag the horizontal scrollbar to review earlier samples, and press
+time range in fine steps (0.8×/1.25× per press); zooming keeps the inspect
+cursor at its place in the view, and in LIVE mode keeps the newest samples at
+the right edge. Drag the horizontal scrollbar to review earlier samples, and press
 **Live** to return to the newest data. The mouse wheel or a two-finger touchpad
 gesture scrolls vertically over the left menu and horizontally through time
 when the pointer is over the plots. Wheel gestures over entries, spinboxes,
@@ -592,6 +830,25 @@ uses each channel's integration rate; with an independent P rate the heatmap
 uses that fixed P rate along its N-rate axis.
 The resolution map extends to 10 kHz to follow the slider; estimates outside the
 measured timing range extend the model assumptions.
+
+In gui/iot mode, the transfer plot gains a vertical current colorbar to its
+right (the curve keeps its width). The bar always spans the full device
+current range (40–10200 nA, labelled "40" and "10k" at its ends) using the
+same blue→red scale as the maps. The `C` packet's
+double-tap `p_hz` fixes the P operating point through the nominal curve; the N
+operating point follows from the batch conductance by ohm's law,
+V_n = V_p − I/g — the same estimate the plotted N marker uses, so the
+acceptable-current band always agrees with the marker. The band is the set of
+currents whose N operating point stays within the target ± margin (shown as
+the horizontal pair of lines); the band and the scale centering move with the
+conductance as it varies. A dashed vertical line marks the target voltage on
+the transfer curve itself. The black marker is the current being injected: a
+circle between the band lines, a triangle pointing up below the band (current
+must increase) or down above it (current must decrease). The device P/N
+operating point and the ideal current in iDAC codes (the band's target
+current) are shown as text next to the "Target Vop (mV)" (default 600) and
+"Margin (%)" (default 10) spinboxes that control the band; typed values apply
+on Enter or focus-out as well as on the arrows.
 
 The header uses `docs/img/cheep_logo.png` and `docs/img/HEEPidermis_QR.png`.
 
@@ -756,9 +1013,14 @@ does not repeatedly reenter startup.
 Neither mode performs dLC encoding or reconstruction in software on the chip.
 
 Python reconstructs the encoded frequency difference (62 phase counts per VCO
-cycle), then recovers N from the raw P supply reference. Both raw channels are
-still transmitted and retained as ground truth. Enable **Compare raw conductance
-dots with dLC output** to overlay both only on the tissue-conductance plot. An invalid raw channel or
+cycle), then recovers N from the P supply reference in dLC packets. Enable
+**Compare raw conductance dots with dLC output** to transmit full raw `R`
+packets and overlay raw conductance dots on the tissue-conductance plot.
+Unchecked, firmware sends no `R` packets in dLC mode; dLC initialization,
+events, heartbeats and loss notifications remain. The checkbox updates live
+over UART (`C=0`/`C=1`) and is also saved in the build defaults. Rebuild and
+reload `gui/demo` once to use this control with previously built firmware.
+An invalid raw channel or
 reconstructed frequency excludes that row from decomposition and peaks.
 
 The **Reconstruction interpolation** option beside the dLC width/time controls
@@ -767,11 +1029,22 @@ Only stored amplitude crossings anchor the trajectory. Time-overflow packets
 advance the decoder clock and locate later crossings but do not become amplitude
 knots. In chip-software dLC mode, the UART cycle remains the event timestamp
 because DMA input-read ticks do not represent uniform ADC samples. Reference
-and heartbeat frames are not knots either. The selected
+and heartbeat frames are not knots either, except that the first decoded
+level seeds a segment before its first crossing. The last level is held
+through subsequent heartbeat/time-overflow timestamps. The selected
 trajectory is also the signal passed to decomposition, including while exploring
 a loaded recording.
 
-The conductance background uses thin quantizer level lines instead of a regular
+The workspace draws crossing/amplitude-overflow arrows and hollow time-overflow
+circles along the conductance plot's bottom axis. Arrows follow conductance
+direction (opposite the encoded P−N level change). Dense packets aggregate per
+pixel and direction. These markers follow the conductance row's visibility,
+color and time alignment. Raw comparison dots never enter reconstruction or
+decomposition. The dLC reconstruction selector controls the trajectory in the
+workspace, including tonic/phasic Features rows; row line/spline styles do not
+override it.
+
+The standalone device plot's conductance background uses thin quantizer level lines instead of a regular
 horizontal grid. Levels are converted from counter
 differences through the VCO transfer curve and conductance equation using the
 reference voltage at that time. They are therefore nonuniform and can curve as

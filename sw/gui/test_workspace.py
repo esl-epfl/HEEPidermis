@@ -3,6 +3,7 @@
 import csv
 import sys
 import tempfile
+import threading
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -96,6 +97,67 @@ class LoadCsvTests(unittest.TestCase):
         path = self.directory / name
         path.write_text(header + "\n1,2,3\n")
         return path
+
+    def test_native_load_prepares_off_tk_and_installs_once(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        ui_thread = threading.get_ident()
+        prepared = object()
+        threads = []
+
+        class PreparedPanel(SessionPanel):
+            def prepare_recording(self, path):
+                threads.append(threading.get_ident())
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("Test did not release the loader")
+                return prepared
+
+            def load_prepared_recording(self, path, data):
+                threads.append(threading.get_ident())
+                self.data = data
+                self.paths.append(path)
+                return path
+
+        ws = self.workspace
+        panel = PreparedPanel("biopac")
+        ws.panels["biopac"] = panel
+        path = self.write("native.csv", "time_s,adc_count")
+        with patch.object(app.filedialog, "askopenfilename", return_value=str(path)):
+            ws.load_csv()
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(panel.paths, [])
+        # Tk can process interaction while the reader is deliberately blocked.
+        callbacks = []
+        self.root.after(0, lambda: callbacks.append(True))
+        self.root.update()
+        self.assertEqual(callbacks, [True])
+        release.set()
+        ws.file_future.result(timeout=5)
+        ws._finish_file_operation()
+        self.assertIs(panel.data, prepared)
+        self.assertEqual(panel.paths, [str(path)])
+        self.assertNotEqual(threads[0], ui_thread)
+        self.assertEqual(threads[1], ui_thread)
+
+    def test_close_releases_tcl_only_grab_before_cleanup(self):
+        ws = self.workspace
+        # Ttk popdowns can own a grab without a corresponding Python widget.
+        self.root.tk.call("toplevel", ".test_modal")
+        self.root.tk.call("grab", "set", ".test_modal")
+        self.root.update_idletasks()
+        observations = []
+
+        def save():
+            observations.append((self.root.tk.call("grab", "current"), self.root.state(),
+                                 self.root.tk.call("wm", "state", ".test_modal")))
+
+        with patch.object(ws, "_save_state", side_effect=save), patch.object(ws, "close"), \
+                patch.object(self.root, "destroy"), patch.object(ws, "_exit_after_grace"):
+            ws._on_close()
+        grab, root_state, modal_state = observations[0]
+        self.assertFalse(grab)
+        self.assertEqual((root_state, modal_state), ("withdrawn", "withdrawn"))
 
     def test_header_detection(self):
         heepidermis = self.write("he.csv", "time_s,vco_p_uV,vco_n_uV,delta_v_uV,conductance_uS")
@@ -256,6 +318,44 @@ class LoadCsvTests(unittest.TestCase):
             self.workspace.device_frames[key]["variable"].set(True)
         return panels
 
+    def test_save_dialog_defaults_to_the_loaded_csv_name(self):
+        panels = self.session_panels()
+        ws = self.workspace
+        loaded = self.directory / "evening_session.csv"
+        write_session(loaded, ws._configuration_bundle(),
+                      {key: panel.recording_snapshot() for key, panel in panels.items()}, [])
+        with patch.object(app.filedialog, "askopenfilename", return_value=str(loaded)):
+            ws.load_csv()
+        ws.file_future.result(timeout=20)
+        ws._finish_file_operation()
+        self.assertEqual(ws.loaded_csv_path, str(loaded))
+        saved = self.directory / "renamed.csv"
+        with patch.object(app.filedialog, "asksaveasfilename", return_value=str(saved)) as dialog:
+            ws.save_all()
+        self.assertEqual(dialog.call_args.kwargs["initialfile"], "evening_session.csv")
+        ws.file_future.result(timeout=20)
+        ws._finish_file_operation()
+        # A save publishes the new file; the next Save defaults to that name.
+        with patch.object(app.filedialog, "asksaveasfilename", return_value=str(saved)) as dialog:
+            ws.save_all()
+        self.assertEqual(dialog.call_args.kwargs["initialfile"], "renamed.csv")
+        ws.file_future.result(timeout=20)
+        ws._finish_file_operation()
+
+    def test_deleted_stack_row_releases_its_plot_height(self):
+        ws = self.workspace
+        ws._ensure_stack_plots([1, 2])
+        self.assertEqual(int(ws.plot_area.rowconfigure(1)["weight"]), 1)
+        self.assertEqual(int(ws.plot_area.rowconfigure(2)["weight"]), 1)
+        # Deleting the last signal row of stack 2 must let the remaining plot
+        # grow into its space instead of sharing the pane with an empty row.
+        ws._ensure_stack_plots([1])
+        self.assertEqual(int(ws.plot_area.rowconfigure(1)["weight"]), 1)
+        self.assertEqual(int(ws.plot_area.rowconfigure(2)["weight"]), 0)
+        self.assertIn(ws.plot_area.rowconfigure(2)["uniform"], ("", None))
+        ws._ensure_stack_plots([1, 2])  # Re-adding the stack restores its share.
+        self.assertEqual(int(ws.plot_area.rowconfigure(2)["weight"]), 1)
+
     def test_one_save_and_load_restores_both_devices_and_all_signal_rows(self):
         panels = self.session_panels()
         ws = self.workspace
@@ -389,6 +489,71 @@ class LoadCsvTests(unittest.TestCase):
         ws._annotation_field_return()
         ws._annotation_edit_accept()
         self.assertEqual([(a.time, a.label) for a in ws.annotations], [(4.0, "renamed")])
+
+    def test_region_edges_edit_cancel_and_clear(self):
+        ws = self.workspace
+        ws.annotation_kind_var.set("Positive")
+        ws.viewport.cursor = 10.
+        ws._region_cursor(False)
+        ws.viewport.cursor = 30.
+        ws._on_plot_click(SimpleNamespace(annotation_lines=[]), 30.)
+        ws._region_cursor(True)
+        ws._annotation_add()
+        region = ws.annotations[0]
+        self.assertEqual((region.time, region.end, region.category), (10., 30., "Positive"))
+        # Positive regions take the selected menu color (green by default),
+        # and picking a color with the region selected re-colors it at once.
+        self.assertEqual(region.color, "#4caf50")
+        ws._set_annotation_color("#ff6b6b")
+        self.assertEqual(region.color, "#ff6b6b")
+        ws._annotation_edit()
+        ws.annotation_kind_var.set("Discard")
+        ws.annotation_end_var.set("40")
+        self.assertEqual((region.end, region.category), (40., "Discard"))
+        self.assertEqual(region.color, "#999999")  # Discard is always grey.
+        ws._annotation_edit_finish(cancel=True)
+        self.assertEqual((region.time, region.end, region.category), (10., 30., "Positive"))
+        ws._annotation_edit()
+        ws.annotation_kind_var.set("Discard")
+        ws.annotation_end_var.set("40")
+        ws._annotation_edit_finish(cancel=False)
+        self.assertEqual((region.end, region.category), (40., "Discard"))
+        # Picking a color while a Discard region is selected leaves it grey
+        # and keeps the choice for the next Positive region.
+        ws._set_annotation_color("#2467d6")
+        self.assertEqual(region.color, "#999999")
+        self.assertEqual(ws.annotation_color, "#2467d6")
+        ws._render_frame([], [])
+        self.assertTrue(ws.clear_recording())
+        self.assertEqual(ws.annotations, [])
+        self.assertEqual(ws.viewport.latest, 0.)
+        self.assertTrue(all(not plot.annotation_lines for plot in ws.row_plots.values()))
+
+    def test_repeated_edit_and_overwrite_preserves_rows_and_regions(self):
+        self.session_panels()
+        ws = self.workspace
+        ws.add_signal_row("features", "Tonic conductance", source_a="heepidermis:conductance_uS",
+                          smoothing=7, prominence=.13)
+        ws.annotations = [app.Annotation(0., "Positive", end=1., category="Positive")]
+        expected = ws._workspace_state()
+        path = self.directory / "roundtrip.csv"
+        for generation in range(4):
+            ws.annotations[0].description = f"edit {generation}, µS\nmultiline"
+            with patch.object(app.filedialog, "asksaveasfilename", return_value=str(path)):
+                ws.save_all()
+            ws.file_future.result(timeout=20)
+            ws._finish_file_operation()
+            with patch.object(app.filedialog, "askopenfilename", return_value=str(path)):
+                ws.load_csv()
+            ws.file_future.result(timeout=20)
+            ws._finish_file_operation()
+            self.assertEqual(ws._workspace_state(), expected)
+            self.assertEqual(len(ws.annotations), 1)
+            self.assertEqual(ws.annotations[0].end, 1.)
+            self.assertEqual(ws.annotations[0].description, f"edit {generation}, µS\nmultiline")
+            self.assertEqual(len(ws.recording_directories), 1)
+        for directory in ws.recording_directories:
+            directory.cleanup()
 
     def test_annotation_click_selects_within_one_percent_of_the_window(self):
         ws = self.workspace
@@ -525,6 +690,21 @@ class RenderFrameTests(unittest.TestCase):
         marker = self.workspace.row_plots[1].markers[0]
         self.assertEqual((1.0, "correct", "#3fbf5f", 0), tuple(marker))
 
+    def test_dlc_axis_markers_reach_the_canvas(self):
+        row = app.SignalRow(device="heepidermis", signal="conductance_uS")
+        data = {"times": [0, 1, 2], "values": [1., 2., 1.], "segments": [0, 0, 0],
+                "reconstruction_mode": "ZOH",
+                "axis_events": [(0.5, 1, None), (1, -1, "amplitude_down"),
+                                (1.5, 0, "time_overflow")]}
+        trace = self.workspace._build_trace(row, {"heepidermis:conductance_uS": data})
+        self.workspace._render_frame([trace], [])
+        plot = self.workspace.row_plots[1]
+        with patch.object(plot, "winfo_width", return_value=900), \
+                patch.object(plot, "winfo_height", return_value=300):
+            plot.redraw()
+        self.assertEqual(len(plot.find_withtag("dlc_level_change")), 2)
+        self.assertEqual(len(plot.find_withtag("dlc_time_overflow")), 1)
+
     def test_malformed_trace_is_skipped_without_losing_the_rest(self):
         good = {"row_key": (1, False), "times": [0.0, 1.0], "values": [1.0, 2.0],
                 "name": "partial"}  # Every other field left at its default.
@@ -563,6 +743,110 @@ class RenderFrameTests(unittest.TestCase):
             self.assertIn(original, smooth)
         self.assertGreater(len(smooth), len(points))
         self.assertEqual([(3.0, 1.0)], spline_points([(3.0, 1.0)]))  # Too short.
+
+
+class FeatureMapTests(unittest.TestCase):
+    """The 2-D ratio map at the bottom of the plot column."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        with patch.object(app, "WORKSPACE_CONFIG",
+                          Path(self.temporary.name) / "ws.json"):
+            self.workspace = app.Workspace(self.root)
+
+    @staticmethod
+    def series(times, tonics, coasts):
+        return {"heepidermis:tonic_ratio": {"times": times, "values": tonics},
+                "heepidermis:coastline_ratio": {"times": times, "values": coasts}}
+
+    def test_points_come_from_the_ratio_series(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        payload = ws._compute_feature_map(self.series([1.0, 2.0, 31.0], [1.0, 1.2, 1.4],
+                                                      [1.0, 0.8, 1.1]))
+        # The point at 31 s is outside the viewport window.
+        self.assertEqual(payload["points"], [(1.0, 1.0), (1.2, 0.8)])
+
+    def test_cursor_selects_the_current_window(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        ws.viewport.cursor = 1.9
+        payload = ws._compute_feature_map(self.series([1.0, 2.0], [1.0, 1.2], [1.0, 0.8]))
+        self.assertEqual(payload["current"], (1.2, 0.8))
+        ws.viewport.cursor = None  # Live mode: the latest window.
+        payload = ws._compute_feature_map(self.series([1.0, 2.0], [1.0, 1.2], [1.0, 0.8]))
+        self.assertEqual(payload["current"], (1.2, 0.8))
+
+    def test_current_marker_survives_ints_and_out_of_range_cursors(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        series = self.series([1.0, 2.0, 3.0], [1, 2, 3], [1.5, 2.5, 3.5])  # ints too
+        ws.viewport.cursor = 2.5   # inside the window ending at 3 s
+        self.assertEqual(ws._compute_feature_map(series)["current"], (3.0, 3.5))
+        ws.viewport.cursor = 99.0  # beyond the data: the latest window
+        self.assertEqual(ws._compute_feature_map(series)["current"], (3.0, 3.5))
+        ws.viewport.cursor = -5.0  # before the data: the first window (ends after it)
+        self.assertEqual(ws._compute_feature_map(series)["current"], (1.0, 1.5))
+
+    def test_discard_regions_are_not_plotted(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        ws.viewport.cursor = None
+        ws.annotations = [SimpleNamespace(category="Discard", time=1.5, end=2.5),
+                          SimpleNamespace(category="Marker", time=3.0, end=None)]
+        payload = ws._compute_feature_map(self.series([1.0, 2.0, 3.0], [1.0, 9.0, 1.2],
+                                                      [1.0, 9.0, 1.1]))
+        self.assertEqual(payload["points"], [(1.0, 1.0), (1.2, 1.1)])  # 2 s dropped
+
+    def test_boundary_comes_from_the_classification_model(self):
+        ws = self.workspace
+        ws.viewport.start, ws.viewport.span = 0.0, 30.0
+        ws.panels["classification"] = SimpleNamespace(
+            decision_boundary=lambda: (-1.0, 1.0, 0.0))
+        payload = ws._compute_feature_map(self.series([1.0], [1.2], [0.8]))
+        self.assertEqual(payload["boundary"], (-1.0, 1.0, 0.0))
+        ws.panels["classification"] = SimpleNamespace(decision_boundary=lambda: None)
+        self.assertIsNone(ws._compute_feature_map(self.series([1.0], [1.2], [0.8]))["boundary"])
+
+    def test_missing_ratio_series_hides_the_map(self):
+        ws = self.workspace
+        self.assertIsNone(ws._compute_feature_map({}))
+        self.assertIsNone(ws._compute_feature_map(
+            {"heepidermis:tonic_ratio": {"times": [1.0], "values": [1.0]}}))
+
+    def test_render_frame_hands_the_payload_to_the_heepidermis_panel(self):
+        ws = self.workspace
+        shown = []
+        ws.panels["heepidermis"] = SimpleNamespace(show_feature_map=shown.append)
+        payload = {"points": [(1.0, 1.0)], "current": (1.0, 1.0), "boundary": None}
+        ws._render_frame([{"feature_map": payload}], [])
+        ws._render_frame([{"row_key": (1, False), "times": [0.], "values": [1.],
+                           "name": "x"}], [])
+        self.assertEqual(shown, [payload, None])  # shown, then hidden
+
+
+class MovingMeanTests(unittest.TestCase):
+    """The signal-table MA column smooths display values only."""
+
+    def test_window_one_returns_values_unchanged(self):
+        values = [1.0, 2.0, 3.0]
+        self.assertIs(app.moving_mean_values(values, 1), values)
+
+    def test_trailing_window_averages_available_samples(self):
+        # Partial windows at the start average what exists so far.
+        self.assertEqual(app.moving_mean_values([1.0, 2.0, 3.0, 4.0], 2),
+                         [1.0, 1.5, 2.5, 3.5])
+        self.assertEqual(app.moving_mean_values([4.0, 4.0, 4.0], 3), [4.0, 4.0, 4.0])
+
+    def test_does_not_cross_segment_boundaries(self):
+        # A new segment restarts the window (recording gaps stay gaps).
+        segments = [0, 0, 0, 1, 1]
+        self.assertEqual(app.moving_mean_values([1.0, 2.0, 3.0, 100.0, 200.0], 3, segments),
+                         [1.0, 1.5, 2.0, 100.0, 150.0])
 
 
 if __name__ == "__main__":

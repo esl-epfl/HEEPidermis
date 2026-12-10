@@ -19,7 +19,8 @@ import threading
 import time
 
 from . import acquire, connection
-from .recording import Segment, SessionWriter, Settings
+from .recording import Segment, SessionWriter, Settings, samples_from_block
+from ...common.preview import DisplayQueue, PreviewWriter
 
 
 class AcquisitionWorker(threading.Thread):
@@ -28,7 +29,8 @@ class AcquisitionWorker(threading.Thread):
     def __init__(self, *, demo=False, client_factory=None, writer_factory=SessionWriter,
                  clock=time.monotonic, poll_interval=0.1):
         super().__init__(name="shimmer-acquisition", daemon=False)
-        self.commands, self.events = queue.Queue(), queue.Queue()
+        self.commands, self.events = queue.Queue(), DisplayQueue()
+        self.preview = False
         self.demo = demo
         self.writer_factory = writer_factory
         self.clock, self.poll_interval = clock, poll_interval
@@ -121,9 +123,10 @@ class AcquisitionWorker(threading.Thread):
             raise acquire.AcquisitionError("Connect and pause before starting an acquisition segment")
         settings = Settings.parse(settings.mapping() if isinstance(settings, Settings) else settings)
         if self.writer is None:
-            self.writer = self.writer_factory(self.output_dir, self.device, simulated=self.demo)
+            self.writer = (PreviewWriter(samples_from_block) if self.preview else
+                           self.writer_factory(self.output_dir, self.device, simulated=self.demo))
             self.origin, self.number, self.last_end = None, 0, 0.0
-            self.emit("session", str(self.writer.path))
+            self.emit("preview" if self.preview else "session", None if self.preview else str(self.writer.path))
         rate = self.client.configure(settings.rate)
         self.client.start_live()
         anchor = self.client.live_started_monotonic
@@ -165,7 +168,8 @@ class AcquisitionWorker(threading.Thread):
             self.segment = None
         if error:
             raise acquire.AcquisitionError(error)
-        self.emit("log", f"Segment {segment.number + 1}: {segment.samples:,} samples saved.")
+        suffix = "displayed (not saved)" if self.preview else "saved"
+        self.emit("log", f"Segment {segment.number + 1}: {segment.samples:,} samples {suffix}.")
 
     def _poll(self):
         if self.segment is None:
@@ -224,7 +228,12 @@ class AcquisitionWorker(threading.Thread):
         self.state("disconnected")
 
     def _command(self, command, values):
-        if command == "connect":
+        if command == "preview":
+            if self.segment is not None:
+                raise ValueError("Stop acquisition before changing demo mode")
+            self._new_session()
+            self.preview = self.events.preview = bool(values["enabled"])
+        elif command == "connect":
             self._connect(**values)
         elif command == "start":
             if self.new_recording:

@@ -16,10 +16,13 @@ from .classification.features_to_classification import (
 )
 from .conversion.data_to_conductance_S import normalized_conductance
 from .features.conductance_S_to_features import decompose_conductance, extraction_options
-from .features.features import INSTANT_RATE_Q85_HZ, PEAK_HEIGHT_Q50_S
+from .features.extract import extraction_options as dispatch_options
+from .features.features import GUI_DECOMPOSITION_FEATURES, INSTANT_RATE_Q85_HZ, PEAK_HEIGHT_Q50_S
+from .features.gui_eda_to_features import gui_eda_decompose
 from .tools.ts_params import (
-    TSP_CLASSES, TSP_DECISION, TSP_PEAK_COUNT, TSP_PROCESSING, TSP_THRESHOLD, TSP_UNITS,
-    TSP_VALID, TSP_WINDOW_S,
+    TSP_ADAPTIVE_SIGMAS, TSP_ADAPTIVE_THRESHOLD, TSP_ADAPTIVE_WINDOW_S, TSP_CLASSES,
+    TSP_DECISION, TSP_PEAK_COUNT, TSP_PROCESSING, TSP_THRESHOLD, TSP_UNITS, TSP_VALID,
+    TSP_WINDOW_S,
 )
 
 
@@ -171,7 +174,12 @@ def plot_recording(data, conductance, features, annotations=None, feature_names=
     """One figure per recording: conductance, features, confidence, annotations.
 
     Feature rows are scatter plots at a much smaller height than the
-    conductance row. The annotation spans are drawn as background bands across
+    conductance row. When the plotted features come from the GUI-decomposition
+    extractor, two extra rows show that decomposition: the tonic level and the
+    phasic driver (both in µS), with the detected phasic peaks marked as stars
+    on the phasic row; the decomposition uses the extractor's own stored
+    settings, so it is exactly the one behind the feature values. The
+    annotation spans are drawn as background bands across
     every row; the class names label the bands on the first row and in its
     legend. With a prediction Timeseries, stress-predicted windows are shaded
     in blue (merged into disjoint regions) next to the red ground-truth stress
@@ -187,7 +195,13 @@ def plot_recording(data, conductance, features, annotations=None, feature_names=
     if missing:
         raise ValueError(f"Features not available for plotting: {missing}")
     names = list(feature_names)
-    rows = 1 + len(names) + (1 if prediction is not None else 0)
+    decomposition = None
+    if any(name in GUI_DECOMPOSITION_FEATURES for name in names):
+        first = features[next(name for name in names if name in GUI_DECOMPOSITION_FEATURES)]
+        decomposition = gui_eda_decompose(conductance,
+                                          **dispatch_options(first.params.get(TSP_PROCESSING, {}), names))
+    extra = 2 if decomposition is not None else 0
+    rows = 1 + extra + len(names) + (1 if prediction is not None else 0)
     fig, axes = plt.subplots(rows, 1, figsize=(12, .8 * (3 + rows - 1)),
                              sharex=True, constrained_layout=True,
                              gridspec_kw={"height_ratios": (3, *([1] * (rows - 1)))})
@@ -203,7 +217,19 @@ def plot_recording(data, conductance, features, annotations=None, feature_names=
         m = _range_mask(conductance, time_range)
         axes[0].plot(conductance.time[m], conductance.data[m] * 1e6, lw=.8, color="tab:green")
         axes[0].set_ylabel("Conductance\n[µS]")
-    for ax, name in zip(axes[1:1 + len(names)], names):
+    if decomposition is not None:
+        tonic, phasic, peaks = decomposition["tonic"], decomposition["phasic"], decomposition["peaks"]
+        m = _range_mask(tonic, time_range)
+        axes[1].plot(tonic.time[m], tonic.data[m] * 1e6, lw=.8, color="tab:blue")
+        axes[1].set_ylabel("Tonic\n[µS]", rotation=0, ha="right", va="center", fontsize=7)
+        m = _range_mask(phasic, time_range)
+        axes[2].plot(phasic.time[m], phasic.data[m] * 1e6, lw=.8, color="tab:orange")
+        m = _range_mask(peaks, time_range)
+        axes[2].scatter(peaks.time[m], peaks.data[m] * 1e6, s=24, marker="*", color="tab:red",
+                        label="Detected peaks")
+        axes[2].legend(loc="upper right", fontsize=7)
+        axes[2].set_ylabel("Phasic\n[µS]", rotation=0, ha="right", va="center", fontsize=7)
+    for ax, name in zip(axes[1 + extra:1 + extra + len(names)], names):
         ts = features[name]
         m = _range_mask(ts, time_range)
         scale, unit = display_transform(ts.params[TSP_UNITS])
@@ -213,11 +239,21 @@ def plot_recording(data, conductance, features, annotations=None, feature_names=
     if prediction is not None:
         margins = prediction.params[TSP_DECISION]
         threshold = prediction.params.get(TSP_THRESHOLD, 0.)
+        adaptive = prediction.params.get(TSP_ADAPTIVE_THRESHOLD)
         m = _range_mask(margins, time_range) & np.isfinite(margins.data)
         # Raw SVM margins: a window is stress exactly above the threshold line.
-        axes[-1].plot(margins.time[m], margins.data[m] + threshold, marker=".", ms=3, lw=.6,
-                      color="tab:purple")
-        axes[-1].axhline(threshold, color="black", lw=1, label=f"threshold {threshold:g}")
+        if adaptive is not None:
+            axes[-1].plot(margins.time[m], margins.data[m] + adaptive.data[m], marker=".", ms=3, lw=.6,
+                          color="tab:purple")
+            ma = _range_mask(adaptive, time_range) & np.isfinite(adaptive.data)
+            sigmas = prediction.params.get(TSP_ADAPTIVE_SIGMAS, 1.)
+            axes[-1].plot(adaptive.time[ma], adaptive.data[ma], color="black", lw=1,
+                          label=f"adaptive cut (mean+{sigmas:g}σ, "
+                                f"{prediction.params.get(TSP_ADAPTIVE_WINDOW_S, 0.):.0f} s)")
+        else:
+            axes[-1].plot(margins.time[m], margins.data[m] + threshold, marker=".", ms=3, lw=.6,
+                          color="tab:purple")
+            axes[-1].axhline(threshold, color="black", lw=1, label=f"threshold {threshold:g}")
         if threshold:
             axes[-1].axhline(0., color="black", lw=.8, ls="dotted", label="fitted boundary")
         axes[-1].legend(loc="upper right", fontsize=7)

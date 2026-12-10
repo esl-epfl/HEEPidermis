@@ -9,7 +9,7 @@ from ...common.eda import ALGORITHMS, analyze
 from .recording import moving_average
 
 
-def analyze_recording(samples, average=1, smoothing=1.0, prominence=0.01, algorithm=ALGORITHMS[1]):
+def analyze_recording(samples, average=1, smoothing=200.0, prominence=0.01, algorithm=ALGORITHMS[1]):
     times, tonic, phasic, identities, peaks = [], [], [], [], []
     _, signal, keys = moving_average(samples, average)
     if not samples:

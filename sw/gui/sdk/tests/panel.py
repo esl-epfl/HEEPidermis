@@ -480,6 +480,8 @@ class TestsPanel:
         self.log.configure(state="disabled")
 
     def connect(self):
+        if getattr(self, "preview", False):
+            return
         if self.connected:
             return
         if self.clock_origin is None:
@@ -625,6 +627,9 @@ class TestsPanel:
 
     def launch(self):
         """Launch the selected test with its form values and start listening."""
+        if getattr(self, "preview", False):
+            self.status.set("Turn off Demo to run and record test events")
+            return
         self.connect()
         if self._task_alive():
             self.status.set("Test already open · listening")
@@ -712,12 +717,15 @@ class TestsPanel:
                                           for e in selected], "labels": [e.label for e in selected],
                                "segments": [e.run_id for e in selected], "kind": "events"}}
 
+        # Each marker names its signal row, so the workspace can style it.
+        signal_of_group = {group: name for name, group in MARKER_SIGNALS}
+
         def markers(low, high):
             if not shown:
                 return []
-            return [(e.time_s, e.label, e.hex_color())
+            return [(e.time_s, e.label, e.hex_color(), signal_of_group[marker_group(e.label, e.color)])
                     for e in events[bisect.bisect_left(times, low):bisect.bisect_right(times, high)]
-                    if marker_group(e.label, e.color) in shown]
+                    if e.details.get("workspace_marker", True) and marker_group(e.label, e.color) in shown]
 
         return SimpleNamespace(get_series=get_series, get_markers=markers, signals=self.signals,
                                invalid_spans=lambda *_args: [],
@@ -730,12 +738,25 @@ class TestsPanel:
                 "count": len(events), "sidecars": {}}
 
     def clear_recording(self):
+        self.disconnect()
         self.events, self.times, self.seen = [], [], set()
         self.clock_origin, self.since_unix = time.monotonic(), time.time()
         self.count_text.set("No events yet")
 
+    def set_preview(self, enabled):
+        self.preview = enabled
+        if enabled:
+            self.close_task()
+        self.clear_recording()
+
     def load_recording(self, path):
-        events = read_recording(path)
+        return self.load_prepared_recording(path, self.prepare_recording(path))
+
+    @staticmethod
+    def prepare_recording(path):
+        return read_recording(path)
+
+    def load_prepared_recording(self, path, events):
         self.disconnect()
         self.events, self.times = events, [event.time_s for event in events]
         self.seen = {(event.run_id, event.sequence) for event in events}
@@ -745,10 +766,10 @@ class TestsPanel:
 
     def close(self):
         self.closed = True
-        self.disconnect()
-        self.root.after_cancel(self.job)
         # Never leave the test subprocess running: its fullscreen window would
         # keep capturing the keyboard after the GUI is gone.
         self._terminate_task()
+        self.disconnect()
+        self.root.after_cancel(self.job)
         for child in self.host.winfo_children():
             child.destroy()

@@ -67,7 +67,7 @@ def inverse_matrix(size, smoothing):
     return solve_banded((2, 2), band, np.eye(size))
 
 
-def decompose(values, algorithm=ALGORITHMS[1], smoothing=1.0):
+def decompose(values, algorithm=ALGORITHMS[1], smoothing=200.0):
     values = np.asarray(values, dtype=float)
     if values.size < 3:
         return values.copy(), np.zeros_like(values)
@@ -83,11 +83,12 @@ def decompose(values, algorithm=ALGORITHMS[1], smoothing=1.0):
 
 
 def analyze(times, values, segments, algorithm, smoothing, prominence, sample_rates=None,
-            sources=None, interpolation_mode="ZOH", dlc_packets=None):
+            sources=None, interpolation_mode="ZOH", dlc_packets=None, hold_last=False):
     """Analyze uniform time grids without bridging pauses, gaps or settings changes.
 
     EDA analysis uses at most 10 Hz. Only dLC amplitude crossings anchor the selected
     reconstruction; repeated timestamps from split packets retain the final level.
+    With hold_last, retain that level through the final supplied timestamp.
     Returned arrays match the original samples, including invalid conductances.
     Peak detection uses SciPy prominence, >=0.5 s width and >=1 s separation.
     Live estimates near the right boundary can change as data arrives.
@@ -116,8 +117,9 @@ def analyze(times, values, segments, algorithm, smoothing, prominence, sample_ra
             t, y = t[unique], y[unique]
             output_indices = np.arange(first, last)
             if source == "dlc":
-                output_indices = output_indices[(times[first:last] >= t[0]) &
-                                                (times[first:last] <= t[-1])]
+                output_indices = output_indices[times[first:last] >= t[0]]
+                if not hold_last:
+                    output_indices = output_indices[times[output_indices] <= t[-1]]
             if len(t) < 2 or t[-1] <= t[0]:
                 tonic[output_indices] = y[-1] if source == "dlc" else values[output_indices]
                 phasic[output_indices] = 0.0
@@ -128,10 +130,11 @@ def analyze(times, values, segments, algorithm, smoothing, prominence, sample_ra
                 continue
             rate = (min(10.0, max(0.1, float(sample_rates[first]))) if sample_rates is not None else
                     min(10.0, 1.0 / max(float(np.median(np.diff(t))), 0.1)))
-            grid = np.linspace(t[0], t[-1], max(3, int((t[-1] - t[0]) * rate) + 1))
+            finish = times[last - 1] if source == "dlc" and hold_last else t[-1]
+            grid = np.linspace(t[0], finish, max(3, int((finish - t[0]) * rate) + 1))
             rate = (len(grid) - 1) / (grid[-1] - grid[0])
             mode = "Linear" if source == "raw" else interpolation_mode
-            uniform = interpolate_signal(t, y, grid, mode)
+            uniform = interpolate_signal(t, y, np.clip(grid, t[0], t[-1]), mode)
             base = np.empty(len(grid))
             # Overlapping blocks avoid a new filter edge at each block boundary.
             for block in range(0, len(grid), max(1, block_limit - 64)):
@@ -143,7 +146,7 @@ def analyze(times, values, segments, algorithm, smoothing, prominence, sample_ra
             locations, _ = find_peaks(residual, prominence=prominence, height=prominence,
                                       distance=max(1, round(rate)), width=max(1, rate * 0.5))
             tonic[output_indices] = np.interp(times[output_indices], grid, base)
-            reconstructed = interpolate_signal(t, y, times[output_indices], mode)
+            reconstructed = interpolate_signal(t, y, np.clip(times[output_indices], t[0], t[-1]), mode)
             phasic[output_indices] = reconstructed - tonic[output_indices]
             for location in locations:
                 index = output_indices[int(np.argmin(abs(times[output_indices] - grid[location])))]

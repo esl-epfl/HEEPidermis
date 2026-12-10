@@ -67,7 +67,7 @@ def add_config_arguments(parser, config_class) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="run_test.py",
-        description="Run an interactive test (fullscreen Tk window).")
+        description="Run an interactive test (windowed by default).")
     subparsers = parser.add_subparsers(dest="test", metavar="test")
     for entry in available_tests().values():
         if not entry["implemented"]:

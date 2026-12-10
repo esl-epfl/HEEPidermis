@@ -12,7 +12,8 @@ import time
 
 from .acquire import (AcquisitionError, LiveBlock, MP160, TESTED_FIRMWARE, TESTED_FIRMWARES,
                       discover, interface_for)
-from .recording import Segment, SessionWriter, Settings
+from .recording import Segment, SessionWriter, Settings, samples_from_block
+from ...common.preview import DisplayQueue, PreviewWriter
 
 
 class DemoMP160:
@@ -57,7 +58,8 @@ class AcquisitionWorker(threading.Thread):
     def __init__(self, *, demo=False, client_factory=MP160, discovery=discover,
                  writer_factory=SessionWriter, clock=time.monotonic, poll_interval=0.1):
         super().__init__(name="biopac-acquisition", daemon=False)
-        self.commands, self.events = queue.Queue(), queue.Queue()
+        self.commands, self.events = queue.Queue(), DisplayQueue()
+        self.preview = False
         self.demo, self.client_factory, self.discovery = demo, client_factory, discovery
         self.writer_factory, self.clock, self.poll_interval = writer_factory, clock, poll_interval
         self.client, self.writer, self.segment = None, None, None
@@ -123,10 +125,11 @@ class AcquisitionWorker(threading.Thread):
             raise AcquisitionError("Connect and pause before starting an acquisition segment")
         settings = Settings.parse(settings.mapping() if isinstance(settings, Settings) else settings)
         if self.writer is None:
-            self.writer = self.writer_factory(self.output_dir, self.device, simulated=self.demo)
-            self.client.trace = self.writer.trace
+            self.writer = (PreviewWriter(samples_from_block) if self.preview else
+                           self.writer_factory(self.output_dir, self.device, simulated=self.demo))
+            self.client.trace = None if self.preview else self.writer.trace
             self.origin, self.number, self.last_end = None, 0, 0.0
-            self.emit("session", str(self.writer.path))
+            self.emit("preview" if self.preview else "session", None if self.preview else str(self.writer.path))
         self.client.start_live(settings.channel, settings.rate, self.device["buffer_capacity_bytes"])
         anchor = self.client.live_started_monotonic
         if self.origin is None:
@@ -168,7 +171,8 @@ class AcquisitionWorker(threading.Thread):
             self.segment = None
         if error:
             raise AcquisitionError(error)
-        suffix = "simulated samples saved" if self.demo else "samples matched the frozen MP160 buffer"
+        suffix = ("demo samples displayed (not saved)" if self.preview else
+                  "simulated samples saved" if self.demo else "samples matched the frozen MP160 buffer")
         self.emit("log", f"Segment {segment.number + 1}: {segment.samples:,} {suffix}.")
 
     def _poll(self):
@@ -179,6 +183,8 @@ class AcquisitionWorker(threading.Thread):
         # Leave ten seconds of headroom and also respect the one-hour setup
         # horizon. A host-time check protects against a slow/stalled reader.
         limit = min(3590.0, self.device["buffer_capacity_bytes"] / (2 * segment.settings.rate) - 10)
+        if self.preview:
+            limit = min(limit, 300.0)  # Bound the MP160 verification buffer too.
         elapsed = self.clock() - self.client.live_started_monotonic
         if elapsed >= max(0.1, limit) or segment.samples / segment.settings.rate >= max(0.1, limit):
             self.emit("log", "Buffer rollover: stopping and verifying before a new segment (gap retained).")
@@ -237,7 +243,12 @@ class AcquisitionWorker(threading.Thread):
         self.state("disconnected")
 
     def _command(self, command, values):
-        if command == "connect":
+        if command == "preview":
+            if self.segment is not None:
+                raise ValueError("Stop acquisition before changing demo mode")
+            self._new_session()
+            self.preview = self.events.preview = bool(values["enabled"])
+        elif command == "connect":
             self._connect(**values)
         elif command == "start":
             if self.new_recording:

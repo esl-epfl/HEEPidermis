@@ -178,11 +178,11 @@ class DLCInterpolationTests(unittest.TestCase):
 
         width, time_bits = Value("1"), Value("6")
         gui = SimpleNamespace(dlc_width=width, dlc_time_bits=time_bits,
-                              use_dlc=Value(True))
-        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 0, 6))
+                              use_dlc=Value(True), dlc_hysteresis=Value(False))
+        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 0, 6, False))
         self.assertEqual(time_bits.get(), "6")
         width.set("128")
-        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 7, 6))
+        self.assertEqual(VCOGui._requested_dlc_config(gui), (True, 7, 6, False))
         self.assertEqual(time_bits.get(), "6")
 
     def test_uart_legend_only_describes_selected_mode(self):
@@ -334,7 +334,7 @@ class DLCInterpolationTests(unittest.TestCase):
         self.assertTrue(SignalPlot._redundant_dlc_reference(references, 0))
         self.assertFalse(SignalPlot._redundant_dlc_reference(references, 1))
 
-    def test_heartbeat_does_not_duplicate_a_raw_reference_stream(self):
+    def test_heartbeat_keeps_advancing_after_raw_comparison_is_disabled(self):
         from gui.sdk.heepidermis.panel import VCOGui
 
         captured = []
@@ -345,11 +345,11 @@ class DLCInterpolationTests(unittest.TestCase):
                               _record_reconstructed=lambda *args, **kwargs: captured.append(args),
                               _log=lambda *_args: None)
         self.assertTrue(VCOGui._handle_dlc_line(gui, "H,10000000,700000,600000,640,16", 1))
-        self.assertEqual(captured, [])
+        self.assertEqual(len(captured), 1)
         self.assertEqual(decoder.n_hz, 700000)
         gui.last_raw_fields = {}
         VCOGui._handle_dlc_line(gui, "H,20000000,700000,600000,640,16", 2)
-        self.assertEqual(len(captured), 1)
+        self.assertEqual(len(captured), 2)
 
     def test_level_grid_tracks_reference_and_recorded_width_boundary(self):
         from gui.sdk.heepidermis.panel import SignalPlot

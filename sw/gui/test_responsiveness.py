@@ -92,8 +92,47 @@ class SerialPersistenceTests(unittest.TestCase):
         self.assertEqual(len(self.rows()), 1)
         self.assertEqual(target.read_text(), "keep me")
 
+    def test_serial_preview_decodes_without_touching_existing_autosaves(self):
+        before = {path.name: path.read_bytes() for path in self.directory.iterdir()}
+        self.panel.preview = True
+        capture = he.SerialCapture(self.panel)
+        capture.open()
+        for index in range(1000):
+            capture.feed(f"{index},700000,600000,520", 10 + index / 10.)
+        capture.sync()
+        capture.close()
+        self.assertEqual(len(capture.samples), 2)
+        self.assertEqual({path.name: path.read_bytes() for path in self.directory.iterdir()}, before)
+
 
 class DisplayTests(unittest.TestCase):
+    def test_he_preview_trimming_preserves_filter_indices_and_old_snapshots(self):
+        panel = he.VCOGui.__new__(he.VCOGui)
+        panel.samples = [he.Sample(float(i), 70000 + i, 50000, processing_start=0) for i in range(2000)]
+        panel.times = [sample.time_s for sample in panel.samples]
+        for name in ("prefix_p", "prefix_n", "prefix_delta", "prefix_current", "prefix_p_hz",
+                     "prefix_n_hz", "prefix_p_hz_count", "prefix_n_hz_count"):
+            setattr(panel, name, [0])
+        for sample in panel.samples:
+            panel._append_prefixes(sample)
+        panel.offset_uv, panel.filter_size, panel.analysis_generation = 0, 10, 0
+        panel.memory_entries = [(float(i), 2, "raw", 0) for i in range(2000)]
+        panel.history = he.RecordingHistory()
+        # Batch/feature/decomposition state the snapshot reads directly.
+        panel.batch_markers = []
+        for name in ("feature_times", "feature_tonic_ratio", "feature_coast_ratio",
+                     "feature_tonic_ns", "feature_coast_ns", "feature_ids",
+                     "decomp_times", "decomp_tonic_ns", "decomp_phasic_ns", "decomp_ids"):
+            setattr(panel, name, [])
+        old = panel.plot_snapshot()
+        expected = old.get_series(1800, 1900)["conductance_uS"]
+        panel._trim_preview()
+        self.assertEqual(len(panel.samples), 301)
+        self.assertEqual(len(panel.prefix_p), 302)
+        self.assertEqual(panel.samples[0].processing_start, 0)
+        self.assertEqual(panel.plot_snapshot().get_series(1800, 1900)["conductance_uS"], expected)
+        self.assertEqual(len(old.get_series()["conductance_uS"]["times"]), 2000)
+
     def test_he_windowed_snapshot_computes_conductance_without_tk(self):
         from itertools import accumulate
 
@@ -104,7 +143,10 @@ class DisplayTests(unittest.TestCase):
             prefix_delta=[0] + list(accumulate(s.delta_uv for s in samples)),
             prefix_current=[0] + list(accumulate(s.current_ua for s in samples)),
             offset_uv=0, filter_size=10, SERIES_NAMES=he.VCOGui.SERIES_NAMES,
-            analysis_generation=0)
+            analysis_generation=0, batch_markers=[],
+            feature_times=[], feature_tonic_ratio=[], feature_coast_ratio=[],
+            feature_tonic_ns=[], feature_coast_ns=[], feature_ids=[],
+            decomp_times=[], decomp_tonic_ns=[], decomp_phasic_ns=[], decomp_ids=[])
         snapshot = he.VCOGui.plot_snapshot(panel, {"conductance_uS"})
         series = snapshot.get_series(25, 50)
         self.assertLess(len(series["conductance_uS"]["times"]), 300)

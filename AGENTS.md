@@ -45,7 +45,11 @@ Start with README.md and the documentation nearest the code being changed.
 - make gui launches the desktop workspace.
 - Inspect build prerequisites and output paths before running commands;
   some builds write through paths into hw/vendor/.
-- Run the smallest relevant existing tests or checks.
+- Run the smallest relevant existing tests or checks; do not run the full
+  test suite on every change. Target the tests covering the modules you
+  touched (e.g. `python -m unittest gui.sdk.heepidermis.test_batch` from
+  `sw/`), and run the full suite only for broad or risky changes, or before
+  handing work back to the user.
   Add tests when they meaningfully verify changed behavior; avoid
   unnecessary test scaffolding.
 - GUI tests may need Tk and a display; firmware and simulation checks

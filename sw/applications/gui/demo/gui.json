@@ -1,0 +1,4 @@
+{
+  "description": "Full-featured GSR monitor: live acquisition with runtime current and sampling controls, dLC compression, P reference monitoring and movement screening.",
+  "controls": ["sampling", "current", "difference_mode", "supply", "dlc", "visualization", "decomposition", "artifacts", "serial"]
+}

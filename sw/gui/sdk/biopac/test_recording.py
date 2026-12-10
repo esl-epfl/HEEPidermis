@@ -292,6 +292,28 @@ class ViewportTests(unittest.TestCase):
         self.assertEqual(view.span, 7200)
         self.assertEqual(view.start, 0)
 
+    def test_zoom_pivots_on_the_cursor_or_keeps_the_newest_samples(self):
+        view = TimeViewport(span=10)
+        view.update(100)
+        # LIVE (no cursor): the newest sample stays pinned at the right edge.
+        view.zoom(0.8)
+        self.assertAlmostEqual(view.span, 8)
+        self.assertAlmostEqual(view.start, 92)
+        # A click leaves LIVE and places the cursor; zooming keeps the
+        # cursor's position inside the view fixed (here at 62.5% of it).
+        view.start, view.follow, view.cursor = 90., False, 95.
+        view.zoom(0.5)
+        self.assertAlmostEqual(view.span, 4)
+        self.assertAlmostEqual(view.start, 92.5)
+        view.zoom(2)
+        self.assertAlmostEqual(view.span, 8)
+        self.assertAlmostEqual(view.start, 90)
+        # A cursor at the left edge keeps the left edge fixed when zooming in.
+        view.cursor = view.start
+        view.zoom(0.5)
+        self.assertAlmostEqual(view.span, 4)
+        self.assertAlmostEqual(view.start, 90)
+
     def test_envelope_preserves_extrema_and_temporal_order(self):
         times = [i / 1000 for i in range(1000)]
         values = [0.0] * 1000

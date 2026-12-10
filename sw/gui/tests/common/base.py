@@ -6,7 +6,7 @@ Design notes (the standard every test follows — see ``sw/gui/tests/AGENTS.md``
   dataclass config deriving from :class:`TestConfig`.  The config fields are
   plain ``int/float/bool/str`` so they can drive the command line interface
   (``sw/gui/tests/run_test.py``) and the auto-generated GUI form.
-* A test renders into its own ``tk.Toplevel`` (fullscreen by default) and
+* A test renders into its own ``tk.Toplevel`` (windowed by default) and
   never touches acquisition hardware.  ``run()`` blocks and returns a
   :class:`TestResult` when used standalone; when embedded in the GUI, pass a
   ``parent`` widget and an ``on_finish`` callback instead.
