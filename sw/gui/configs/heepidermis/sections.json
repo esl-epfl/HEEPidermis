@@ -1,1 +1,1 @@
-{"CONTROL": false, "VISUALIZATION": false, "SERIAL COMMUNICATION": false, "HEEPidermis STATUS": false, "PARAMETERS": false, "FEATURE EXTRACTION": false, "ARTIFACT REJECTION": false, "PROCESSING": true, "DLC MODE": false}
+{"CONTROL": false, "VISUALIZATION": false, "SERIAL COMMUNICATION": false, "HEEPidermis STATUS": false, "PARAMETERS": true, "FEATURE EXTRACTION": false, "ARTIFACT REJECTION": false, "PROCESSING": true, "DLC MODE": false}

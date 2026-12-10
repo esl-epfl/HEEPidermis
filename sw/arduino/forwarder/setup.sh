@@ -27,5 +27,6 @@ export ARDUINO_DIRECTORIES_USER="$ROOT/.arduino"
 "$CLI" core install arduino:mbed_nano@4.2.1
 "$CLI" lib update-index
 "$CLI" lib install ArduinoBLE@1.4.1 Crypto@0.4.0
-python3 provision_key.py
-echo 'Setup complete. Run ./flash.sh /dev/ttyACM0, then .venv/bin/python receiver.py'
+# The keys come from kHEEP Calm (make provision there), given to flash.sh.
+echo 'Setup complete. Run ./flash.sh /dev/ttyACM0 <kheep-calm>/keys/node/<id>.json,'
+echo 'then .venv/bin/python receiver.py --keys <kheep-calm>/keys/node/<id>.json'

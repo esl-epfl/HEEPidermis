@@ -144,9 +144,10 @@ DEVICES = (
      "description": "Shimmer3 GSR+ skin conductance over Bluetooth SPP or dock UART; "
                     "connection is automatic (pairing + serial bind handled in-app)."},
     {"key": "arduino", "name": "Arduino", "panel": ArduinoGUI, "category": "Devices",
-     "description": "Arduino Nano 33 BLE forwarder (sw/arduino/forwarder): encrypted "
-                    "ChaCha20-Poly1305 BLE packets, decrypted into batch conductance "
-                    "and decomposition signals; can program the board from this panel."},
+     "description": "kHEEP node: Arduino Nano 33 BLE (sw/arduino/forwarder) speaking the "
+                    "kHEEP Calm protocol with the node's keys; decrypted into batch "
+                    "conductance and decomposition signals, autosaved; serves the kHEEP "
+                    "gateway and runs the dashboard's device commands; programs the board."},
     {"key": "empatica", "name": "Empatica", "panel": None, "category": "Devices",
      "description": "Not implemented yet; SDK slot reserved in sw/gui/sdk/empatica."},
     {"key": "classification", "name": "Classification", "panel": ClassificationPanel,
@@ -929,6 +930,10 @@ class Workspace:
             panel.series_provider = self._series_provider
             panel.on_change = self._rebuild_signal_choices
         self.panels[key] = panel
+        # The kHEEP node (Arduino) runs the dashboard's device commands on the
+        # HEEPidermis panel: it gets the live dict of panels.
+        if hasattr(panel, "attach_workspace"):
+            panel.attach_workspace(self.panels)
         if self.demo_mode.get() and hasattr(panel, "set_preview"):
             panel.set_preview(True)
         if hasattr(panel, "set_workspace_clock"):

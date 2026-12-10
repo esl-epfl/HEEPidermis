@@ -1,145 +1,124 @@
 #!/usr/bin/env python3
-"""Receive encrypted UART lines, or raw UART bytes with --raw, over Bluetooth LE."""
+"""Receive the HEEPidermis lines from the kHEEP node over BLE, without the GUI or a dashboard.
+
+Opens a session of its own (it is the operator), starts the node, prints the
+device's lines, and closes the session on exit::
+
+    python3 receiver.py --keys ../../../../kheep-calm/keys/node/00000001.json [--count 10]
+"""
 
 import argparse
 import asyncio
-from datetime import datetime
-import json
 from pathlib import Path
 import sys
 
-from bleak import BleakClient, BleakScanner
-from bleak.exc import BleakError
-from cryptography.exceptions import InvalidTag
-
-from protocol import (
-    DATA_UUID, MODE_ENCRYPTED, MODE_RAW, MODE_UUID, RAW_DATA_UUID, SERVICE_UUID,
-    Reassembler, decrypt_frame,
-)
-
-ROOT = Path(__file__).resolve().parent
+import protocol
 
 
-async def receive(args: argparse.Namespace, key: bytes | None) -> None:
-    if not args.raw and key is None:
-        raise ValueError("encrypted mode requires a key")
-    received = 0
-    raw_bytes = 0
-    while True:
+class Receiver:
+    """The logic without BLE: frames in, lines and commands out."""
+
+    def __init__(self, keys) -> None:
+        self.keys = keys
+        self.book = protocol.SessionBook(keys)
+        self.operator = protocol.LocalOperator(keys)
+        self.stream = protocol.TextStream()
+        self.lines = 0
+
+    def start(self) -> bytes:
+        frame = self.operator.start()
+        self.book.starting(self.operator.session.session_id, local=True)
+        return frame
+
+    def frame(self, frame: bytes):
+        """One node frame -> (lines, command frame to send or None)."""
         try:
-            print("Scanning for EncryptedUART...", flush=True)
-            if args.address:
-                device = await BleakScanner.find_device_by_address(args.address, timeout=args.timeout)
-            else:
-                device = await BleakScanner.find_device_by_filter(
-                    lambda _device, ad: SERVICE_UUID in [uuid.lower() for uuid in ad.service_uuids],
-                    timeout=args.timeout,
-                )
-            if device is None:
-                print("Board not found; retrying in 2 seconds.", flush=True)
-                await asyncio.sleep(2)
-                continue
+            session, parsed, content = self.book.open(frame)
+        except protocol.ProtocolError as error:
+            print(f"rejected frame: {error}", file=sys.stderr)
+            return [], None
+        if parsed.type == protocol.OPEN:
+            self.operator.session.salt = session.salt
+            return [], self.operator.command("START")
+        if parsed.type == protocol.DATA:
+            piece = protocol.device_text(content.payload)
+            if piece is not None:
+                lines = self.stream.feed(*piece)
+                self.lines += len(lines)
+                return lines, None
+        if parsed.type == protocol.CLOSE:
+            print(f"session closed ({protocol.CLOSE_REASONS.get(content.reason)})", file=sys.stderr)
+        return [], None
 
-            disconnected = asyncio.Event()
-            finished = asyncio.Event()
-            fragments = Reassembler()
-            last_nonce = None
 
-            def notification(_characteristic, data: bytearray) -> None:
-                nonlocal received, last_nonce
-                if finished.is_set():
-                    return
+async def receive(args: argparse.Namespace, keys) -> None:
+    from bleak import BleakClient, BleakScanner
+
+    receiver = Receiver(keys)
+    if args.address:
+        device = await BleakScanner.find_device_by_address(args.address, timeout=args.timeout)
+    else:
+        device = await BleakScanner.find_device_by_filter(
+            lambda _d, ad: protocol.SERVICE_UUID in [u.lower() for u in ad.service_uuids],
+            timeout=args.timeout)
+    if device is None:
+        raise SystemExit("kHEEP node not found")
+    done = asyncio.Event()
+    outgoing: "asyncio.Queue[bytes]" = asyncio.Queue()
+    fragments = protocol.Reassembler()
+    async with BleakClient(device) as client:
+        def notification(_characteristic, data: bytearray) -> None:
+            try:
+                frame = fragments.feed(bytes(data))
+            except protocol.ProtocolError as error:
+                print(f"rejected chunk: {error}", file=sys.stderr)
+                return
+            if frame is None:
+                return
+            lines, command = receiver.frame(frame)
+            for line in lines:
+                print(line.decode("utf-8", "replace"), flush=True)
+            if command is not None:
+                outgoing.put_nowait(command)
+            if args.count and receiver.lines >= args.count:
+                done.set()
+
+        async def send(frame: bytes, message_id: int) -> None:
+            for chunk in protocol.split(frame, message_id):
+                await client.write_gatt_char(protocol.COMMAND_UUID, chunk, response=True)
+
+        await client.start_notify(protocol.DATA_UUID, notification)
+        await send(receiver.start(), 0)
+        message_id = 1
+        try:
+            while not done.is_set() and client.is_connected:
                 try:
-                    frame = fragments.feed(bytes(data))
-                    if frame is None:
-                        return
-                    timestamp = datetime.now().strftime("%H:%M:%S")
-                    print(f"\n[{timestamp}] Encrypted (ciphertext + tag, hex): {frame[13:].hex()}", flush=True)
-                    print(f"Nonce (hex): {frame[1:13].hex()}", flush=True)
-                    plaintext = decrypt_frame(key, frame)
-                    nonce = int.from_bytes(frame[1:13], "big")
-                    if last_nonce is not None and nonce <= last_nonce:
-                        raise ValueError("replayed/out-of-order message within this connection")
-                    last_nonce = nonce
-                    # Quote control characters so UART input cannot issue terminal escapes.
-                    print(f"Decrypted: {json.dumps(plaintext.decode('utf-8'), ensure_ascii=True)}", flush=True)
-                    received += 1
-                    if args.count and received >= args.count:
-                        finished.set()
-                except InvalidTag:
-                    print("Rejected: authentication failed (wrong key or corrupted data).", file=sys.stderr, flush=True)
-                except ValueError as error:
-                    print(f"Rejected: {error}", file=sys.stderr, flush=True)
-
-            def raw_notification(_characteristic, data: bytearray) -> None:
-                nonlocal received, raw_bytes
-                if finished.is_set():
-                    return
-                payload = bytes(data)
-                raw_bytes += len(payload)
-                timestamp = datetime.now().strftime("%H:%M:%S")
-                print(f"\n[{timestamp}] Raw UART: {len(payload)} bytes ({raw_bytes} total)", flush=True)
-                print(f"Hex:  {payload.hex(' ')}", flush=True)
-                # bytes repr preserves invalid UTF-8 and escapes terminal controls.
-                print(f"Text: {payload!r}", flush=True)
-                received += 1
-                if args.count and received >= args.count:
-                    finished.set()
-
-            async with BleakClient(
-                device, disconnected_callback=lambda _client: disconnected.set(), timeout=args.timeout
-            ) as client:
-                print(f"Connected to {device.name or 'EncryptedUART'} ({device.address}). Ctrl+C to stop.", flush=True)
-                if client.services.get_characteristic(MODE_UUID) is None:
-                    raise RuntimeError("Board firmware lacks mode selection. Run ./flash.sh and reconnect.")
-                if args.raw:
-                    # Subscribe first so no raw bytes are sent before we're listening.
-                    await client.start_notify(RAW_DATA_UUID, raw_notification)
-                    await client.write_gatt_char(MODE_UUID, bytes([MODE_RAW]), response=True)
-                    print("RAW mode: forwarding UART bytes unencrypted, without waiting for a newline.", flush=True)
-                else:
-                    await client.write_gatt_char(MODE_UUID, bytes([MODE_ENCRYPTED]), response=True)
-                    await client.start_notify(DATA_UUID, notification)
-                    print("Encrypted mode: waiting for newline-terminated UART data.", flush=True)
-                waiters = [asyncio.create_task(disconnected.wait()), asyncio.create_task(finished.wait())]
-                try:
-                    await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for task in waiters:
-                        task.cancel()
-                    await asyncio.gather(*waiters, return_exceptions=True)
-                if finished.is_set():
-                    return
-                print("Board disconnected; reconnecting...", flush=True)
-        except (BleakError, OSError, asyncio.TimeoutError) as error:
-            print(f"Bluetooth: {error}. Retrying in 2 seconds.", file=sys.stderr, flush=True)
-        await asyncio.sleep(2)
+                    frame = await asyncio.wait_for(outgoing.get(), 0.2)
+                except asyncio.TimeoutError:
+                    continue
+                await send(frame, message_id)
+                message_id += 1
+        finally:
+            if client.is_connected and receiver.operator.session.salt is not None:
+                await send(receiver.operator.command("SESSION_STOP"), message_id)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--key", type=Path, default=ROOT / "shared_key.hex", help="shared hexadecimal key file")
-    parser.add_argument("--address", help="connect to a particular BLE address instead of matching the service")
-    parser.add_argument("--raw", action="store_true", help="forward raw UART bytes without newline framing or encryption")
-    parser.add_argument("--count", type=int, default=0, help="exit after N decrypted messages or raw chunks (default: keep running)")
-    parser.add_argument("--timeout", type=float, default=15, help="scan/connect timeout in seconds")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--keys", type=Path, required=True,
+                        help="kHEEP Calm keys/node/<id>.json or <id>_keys.h")
+    parser.add_argument("--address", help="the board's BLE address (default: the first found)")
+    parser.add_argument("--count", type=int, default=0, help="stop after this many lines")
+    parser.add_argument("--timeout", type=float, default=10.0, help="scan timeout, s")
     args = parser.parse_args()
-    if args.count < 0 or args.timeout <= 0:
-        parser.error("--count must be nonnegative and --timeout must be positive")
-    key = None
-    if not args.raw:
-        try:
-            key = bytes.fromhex(args.key.read_text().strip())
-            if len(key) != 32:
-                raise ValueError("expected a 32-byte key")
-        except (OSError, ValueError) as error:
-            parser.error(f"cannot load {args.key}: {error}; run python3 provision_key.py")
     try:
-        asyncio.run(receive(args, key))
+        keys = protocol.load_node_keys(args.keys)
+    except (OSError, protocol.ProtocolError) as error:
+        parser.error(str(error))
+    try:
+        asyncio.run(receive(args, keys))
     except KeyboardInterrupt:
-        print("\nReceiver stopped.")
-    except RuntimeError as error:
-        parser.exit(1, f"{error}\n")
+        pass
 
 
 if __name__ == "__main__":

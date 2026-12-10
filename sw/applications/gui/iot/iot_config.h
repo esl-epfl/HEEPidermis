@@ -12,14 +12,14 @@
 #define SYS_FCLK_HZ 10000000
 // GSR sampling frequency in integer Hz: one VCO differential count per
 // sample, refreshed by the VCO decoder at this rate.
-#define IOT_FS_HZ 10
+#define IOT_FS_HZ 5
 // Reporting frequency, in samples per DMA buffer half. The CPU wakes up,
 // converts and transmits once per IOT_REPORT_SAMPLES samples.
 #define IOT_REPORT_SAMPLES 10
 // Injected current in nA (multiple of IDAC_LSB_NA). Startup value only: the
 // GUI updates the current at run time through the iot_requested_current_na
 // JTAG symbol, applied between batches.
-#define INJECTED_CURRENT_NA 880
+#define INJECTED_CURRENT_NA 1000
 // Processing ladder: 0 = acquisition only, 1 = + tonic/phasic decomposition
 // and phasic peaks (D packets), 2 = + feature extraction (F packets: tonic
 // and coastline ratios). Reserved: 3 = distance to inference boundary,
@@ -35,7 +35,7 @@
 #define IOT_FIXED_P_HZ 0
 // 0 = selected payload only (S/D/F); 1 = immediate predecessor then selected
 // payload (S / S,D / D,F). Metadata is independent of this selection.
-#define IOT_FEATURES_DEBUG 1
+#define IOT_FEATURES_DEBUG 0
 // Tonic = exponential moving mean of the conductance (simple exponential
 // smoothing, the algorithm of the SES_filter IP's ses_stage, done in C):
 // tonic += (g - tonic) / 2^shift, so the window is 2^shift samples (time
@@ -47,7 +47,7 @@
 // (0 = the tonic is the signal itself). Startup values only: the GUI updates
 // them at run time through iot_requested_ses_shift_up / _down, applied
 // between DMA transactions.
-#define IOT_SES_SHIFT_UP 4
+#define IOT_SES_SHIFT_UP 3
 #define IOT_SES_SHIFT_DOWN 3
 // Phasic peak detector threshold in nS (decomposition stage, reported in the
 // D packet): a peak counts when the phasic rises at least this much above the

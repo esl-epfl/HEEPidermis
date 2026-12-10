@@ -5229,14 +5229,21 @@ class PacketHistory(SerialCapture):
     """Packet decoder with full in-memory history, for other transports.
 
     The Arduino source feeds it the lines it receives over BLE, so both devices
-    share one parser and offer the same signals. It has no widgets and writes
-    no files; ``log`` receives the decoder's messages. Processing settings
-    (motion screen, voltage offset, moving average) stay at their defaults.
+    share one parser and offer the same signals. It has no widgets; ``log``
+    receives the decoder's messages. Processing settings (motion screen,
+    voltage offset, moving average) stay at their defaults.
+
+    With a ``path`` it autosaves like the UART capture (the CSV, its
+    ``.uart.log`` of decoded lines and ``.configuration.json``), opened with
+    the first line, plus ``.frames.csv``: every frame of the link, encrypted
+    and decrypted (``record_frame``). Without one (Demo mode) it writes nothing.
     """
 
     retained_samples = None
+    FRAME_COLUMNS = ("time_s", "direction", "type", "seq_or_counter", "session", "encrypted_hex",
+                     "decrypted")
 
-    def __init__(self, log):
+    def __init__(self, log, path=None):
         try:
             transfer_curve = load_transfer_curve()
         except (OSError, ValueError) as error:
@@ -5247,7 +5254,7 @@ class PacketHistory(SerialCapture):
         sampling_hz = read_define("VCO_SAMPLE_RATE_MILLIHZ") / 1000
         # Firmware defaults, used until the stream announces its own settings.
         super().__init__(SimpleNamespace(
-            preview=True,  # no CSV/UART files
+            preview=path is None,  # no files without a path
             _configuration_snapshot=lambda: configuration, events=None,
             transfer_curve=transfer_curve, first_sample_clock=None, offset_uv=0.0,
             applied_mode=read_define("GSR_DIFFERENTIAL_MODE"),
@@ -5264,11 +5271,57 @@ class PacketHistory(SerialCapture):
         self.filter_size = 1
         self.analysis_generation = 0
         self.loaded_recording = None  # set when filled from a saved file
+        if path is not None:
+            self.path = Path(path)
+        self.frames_file = self.frames_writer = None
+        self.started_clock = time.monotonic()
+
+    def open(self):
+        with self.lock:
+            if self.preview or self.csv_file is not None:
+                return
+            super().open()
+            self.frames_file = Path(str(self.path) + ".frames.csv").open("w", newline="", buffering=1)
+            self.frames_writer = csv.writer(self.frames_file)
+            self.frames_writer.writerow(self.FRAME_COLUMNS)
 
     def feed(self, line, received_at):
         if line.startswith(("Lead-off:", "[i] Lead-off:")):
             self.segment_id += 1
+        self.open()
         return super().feed(line, received_at)
+
+    def record_frame(self, direction, frame_type, number, session, frame, decrypted):
+        """One frame of the link, as sent (hex) and as read (text), in .frames.csv."""
+        if self.preview:
+            return
+        self.open()
+        with self.lock:
+            self.frames_writer.writerow((f"{time.monotonic() - self.started_clock:.6f}", direction,
+                                         frame_type, "" if number is None else number, session,
+                                         frame.hex(), decrypted))
+
+    def sync(self):
+        with self.lock:
+            super().sync()
+            if self.frames_file is not None and not self.frames_file.closed:
+                self.frames_file.flush()
+                os.fsync(self.frames_file.fileno())
+
+    def rename(self, path):
+        with self.lock:
+            self.sync()
+            self.path = rename_recording(self.path, path,
+                                         (".configuration.json", ".uart.log", ".frames.csv"))
+            return self.path
+
+    def close(self):
+        with self.lock:
+            try:
+                super().close()
+            finally:
+                if self.frames_file is not None:
+                    self.frames_file.close()
 
     def _record_sample(self, *args, **kwargs):
         sample = super()._record_sample(*args, **kwargs)

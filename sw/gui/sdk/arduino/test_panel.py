@@ -25,6 +25,7 @@ class ArduinoPacketTests(unittest.TestCase):
         panel.recording_state = "running"
         panel.new_recording = False
         panel.lock = threading.Lock()
+        panel.preview = True  # tests write no autosave files
         logs = []
         panel._log = lambda message, stream="info": logs.append(message)
         panel.decoder = PacketHistory(panel._log)
@@ -145,9 +146,9 @@ class ArduinoPacketTests(unittest.TestCase):
 
         protocol = load_protocol()
         line = ("S,@1,4294967295,99999999999,10,255,2048," + ",".join(["65535"] * 2048)).encode()
-        data, stream, lines = line + b"\n", protocol.LineStream(), []
-        for nonce, start in enumerate(range(0, len(data), 127)):
-            lines += stream.feed(data[start:start + 127], nonce)
+        data, stream, lines = line + b"\n", protocol.TextStream(), []
+        for start in range(0, len(data), 486):  # the node's largest device_text piece
+            lines += stream.feed(start, data[start:start + 486])
         self.assertEqual(lines, [line])
 
     def test_batches_with_a_moving_p_reference_are_not_rejected(self):

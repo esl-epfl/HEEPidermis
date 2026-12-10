@@ -1,197 +1,77 @@
-#include <ArduinoBLE.h>
-#include <ChaChaPoly.h>
-#include <nrf.h>
-#include "secrets.h"
-#include "UartLineQueue.h"
-#include "UartDmaRx.h"
+// kHEEP node: the Arduino Nano 33 BLE in front of the HEEPidermis.
+//
+// It is one end of the kHEEP Calm end-to-end layer (kheep-calm docs/SECURITY.md
+// section 6): it opens sessions, checks every command, and seals every frame
+// it sends with the node's keys (kheep_keys.h, made by kHEEP Calm's
+// provisioning). What it forwards is the HEEPidermis' own UART output, as
+// DATA frames of kind device_text: it never parses the packets, so the
+// device can change them without a new firmware here. See PROTOCOL.md.
+//
+// BLE: one service, two characteristics, 20-byte chunks (BleChunks.h):
+//   DATA     notify  node frames (OPEN, DATA, REPLY, CLOSE)
+//   COMMAND  write   command frames, checked with K_cmd before anything runs
+//
+// Commands the node runs itself: SESSION_START / SESSION_STOP (KheepNode.h),
+// START / STOP (forward the UART or not), READY. Commands for the HEEPidermis
+// (opcodes 0x10-0x7F, but SET_BLE) cannot reach it from here (UART TX is not
+// wired): the node checks them and answers OK ("accepted"), and its host (the
+// HEEPidermis GUI, which holds the session's keys) runs them over JTAG.
 
-// Keep these UUIDs and packet sizes in sync with protocol.py.
+#include <ArduinoBLE.h>
+#include <ChaCha.h>
+#include <nrf.h>
+
+#include "kheep_keys.h"  // NODE_ID, K_DATA, K_CMD: secret, from provision_key.py
+#include "kheep_protocol.h"
+#include "BleChunks.h"
+#include "KheepNode.h"
+#include "TextPieces.h"
+#include "UartDmaRx.h"
+#include "UartLineQueue.h"
+
+// Keep in sync with protocol.py.
 static const char SERVICE_UUID[] = "7e400001-b5a3-f393-e0a9-e50e24dcca9e";
 static const char DATA_UUID[] = "7e400002-b5a3-f393-e0a9-e50e24dcca9e";
-static const char MODE_UUID[] = "7e400003-b5a3-f393-e0a9-e50e24dcca9e";
-static const char RAW_DATA_UUID[] = "7e400004-b5a3-f393-e0a9-e50e24dcca9e";
-static const uint8_t MODE_ENCRYPTED = 0;
-static const uint8_t MODE_RAW = 1;
-static const uint8_t PROTOCOL_VERSION = 1;
-// Reported to the host as the first message of every session, as an [i]
-// informational line (see sw/gui/PROTOCOL.md). A macro so it can be
-// concatenated into string literals.
-#define FW_VERSION "1.2"
-static const size_t MAX_PLAINTEXT = 128;
-// Longest UART line kept in the queue. Lines longer than one frame's
-// plaintext capacity are split over several encrypted frames by sendLine(),
-// so this only bounds RAM (queue depth x MAX_LINE). The longest gui/iot line
-// (an S packet of 2048 samples) is about 12.4 kB. Keep in sync with protocol.py.
-static const size_t MAX_LINE = 13312;
-static const size_t NONCE_SIZE = 12;
-static const size_t TAG_SIZE = 16;
-static const size_t CHUNK_SIZE = 16;  // 4-byte header + 16 bytes fits ATT MTU 23.
-static const size_t UART_QUEUE_DEPTH = 8;
-static const size_t RAW_BUFFER_SIZE = 4096;
+static const char COMMAND_UUID[] = "7e400005-b5a3-f393-e0a9-e50e24dcca9e";
+// Macros, so they can be joined into string literals.
+#define FW_VERSION "2.0"
+#define DEVICE_NAME "kHEEP node"
 
-BLEService forwarderService(SERVICE_UUID);
-BLECharacteristic encryptedData(DATA_UUID, BLENotify, 20);
-BLEByteCharacteristic uartMode(MODE_UUID, BLERead | BLEWrite);
-BLECharacteristic rawData(RAW_DATA_UUID, BLENotify, 20);
-uint8_t nextNonce[NONCE_SIZE];
-uint16_t messageId = 0;
+// Longest UART line kept (an S packet of 2048 samples is about 12.4 kB).
+static const size_t MAX_LINE = 13312;
+static const size_t UART_QUEUE_DEPTH = 8;
+static const size_t OUTBOX_DEPTH = 6;
+static const unsigned long CHUNK_GAP_MS = 5;  // lets notifications drain from the BLE controller
+static const uint8_t DEVICE_TEXT_HEAD = 2 + 4;  // kind, version, offset (u32 LE)
+static const size_t PIECE_CAPACITY =
+    KheepNode::MAX_PLAINTEXT - KheepNode::TIME_SIZE - DEVICE_TEXT_HEAD;
+static const uint8_t BATTERY_PERCENT = 100;  // no battery gauge on this board: always "full"
+
+BLEService nodeService(SERVICE_UUID);
+BLECharacteristic dataCharacteristic(DATA_UUID, BLENotify, chunks::SIZE);
+BLECharacteristic commandCharacteristic(COMMAND_UUID, BLEWrite | BLEWriteWithoutResponse,
+                                        chunks::SIZE);
 
 using UartQueue = UartLineQueue<MAX_LINE, UART_QUEUE_DEPTH>;
 UartQueue uartLines;
-uint32_t oversizedLines = 0;
-uint32_t queueFullLines = 0;
-bool rawMode = false;
-uint8_t rawBuffer[RAW_BUFFER_SIZE];
-size_t rawHead = 0;
-size_t rawCount = 0;
-uint32_t rawDroppedBytes = 0;
-// Fresh-session forwarding state. A session starts when the receiver
-// subscribes and ends at disconnect or unsubscribe; data received outside a
-// session is never forwarded, so backlog cannot be replayed to a subscriber.
-bool sessionActive = false;
-// True while discarding a line that straddled a session/mode boundary, until
-// its newline arrives. Raw mode has no line framing and never sets this.
-bool discardToNewline = false;
-bool sendVersionPending = false;
-uint32_t staleBytes = 0;
+TextPieces<UartQueue> pieces;
+FrameOutbox<KheepNode::MAX_FRAME, OUTBOX_DEPTH> outbox;
+ChunkReassembler<KheepNode::MAX_FRAME> commandChunks;
+uint8_t pendingCommand[KheepNode::MAX_FRAME];
+size_t pendingCommandLength = 0;  // 0: none waiting
 
-// Drain and drop whatever the DMA banks still hold. Used at session/mode
-// boundaries so bytes received before the boundary are never forwarded.
-size_t flushDmaInput() {
-  uint8_t scratch[256];
-  size_t total = 0;
-  while (true) {
-    const size_t count = UartDmaRx::read(scratch, sizeof(scratch));
-    if (count == 0) {
-      break;
-    }
-    total += count;
-  }
-  return total;
-}
+bool measuring = false;         // START .. STOP: the UART is forwarded
+bool discardToNewline = true;   // the partial line at a START or a session change is dropped
+bool infoPending = false;       // the node's "[i]" line, first in the stream after START
+uint16_t messageId = 0;
+uint8_t chunkIndex = 0;         // next chunk of the outbox's front frame
+unsigned long lastChunkAt = 0;
 
-void beginSession() {
-  uartLines.clear();
-  rawHead = 0;
-  rawCount = 0;
-  staleBytes += flushDmaInput();
-  // A line may straddle the boundary: its beginning was already dropped with
-  // the DMA backlog, so discard through the next newline instead of
-  // forwarding a truncated line. Raw mode forwards every fresh byte exactly.
-  discardToNewline = !rawMode;
-  sendVersionPending = !rawMode;
-  sessionActive = true;
-}
+uint8_t saltSeed[32];           // from the hardware RNG at boot; salts are ChaCha20(seed, n)
+uint64_t saltCounter = 0;
 
-void endSession() {
-  uartLines.clear();  // never replay queued lines after a disconnect
-  rawHead = 0;
-  rawCount = 0;
-  staleBytes += flushDmaInput();
-  discardToNewline = !rawMode;
-  sendVersionPending = false;
-  sessionActive = false;
-}
-
-void setUartMode(bool enabled) {
-  if (rawMode != enabled) {
-    // Do not reinterpret previously queued/partial lines as raw bytes.
-    uartLines.clear();
-    rawHead = 0;
-    rawCount = 0;
-    staleBytes += flushDmaInput();
-    // A partial line from the previous mode is meaningless in the new one;
-    // line mode resumes at the next newline.
-    discardToNewline = !enabled;
-    rawMode = enabled;
-  }
-  uartMode.writeValue(rawMode ? MODE_RAW : MODE_ENCRYPTED);
-}
-
-void updateUartMode() {
-  if (uartMode.written()) {
-    const uint8_t requested = uartMode.value();
-    if (requested == MODE_ENCRYPTED || requested == MODE_RAW) {
-      setUartMode(requested == MODE_RAW);
-    } else {
-      uartMode.writeValue(rawMode ? MODE_RAW : MODE_ENCRYPTED);
-    }
-  }
-  if (rawMode && !BLE.connected()) {
-    setUartMode(false);
-  }
-}
-
-void readUart() {
-  // Bound each pass so continuous UART traffic cannot starve BLE polling.
-  uint8_t input[256];
-  const size_t count = UartDmaRx::read(input, sizeof(input));
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t byte = input[i];
-    if (!sessionActive) {
-      // Outside a session nothing is buffered for later: the next subscriber
-      // must only see data that arrives after it subscribes.
-      ++staleBytes;
-      continue;
-    }
-    if (rawMode) {
-      if (rawCount < RAW_BUFFER_SIZE) {
-        rawBuffer[(rawHead + rawCount) % RAW_BUFFER_SIZE] = static_cast<uint8_t>(byte);
-        ++rawCount;
-      } else {
-        ++rawDroppedBytes;
-      }
-      continue;
-    }
-    if (discardToNewline) {
-      // Drop the rest of the line that straddled the session/mode boundary.
-      if (byte == '\n') {
-        discardToNewline = false;
-      }
-      continue;
-    }
-    const UartQueue::Result result = uartLines.push(static_cast<uint8_t>(byte));
-    if (result == UartQueue::Result::TooLong) {
-      ++oversizedLines;
-    } else if (result == UartQueue::Result::Full) {
-      ++queueFullLines;
-    }
-  }
-}
-
-void reportDroppedInput() {
-  static unsigned long lastReport = 0;
-  static uint32_t reportedOversized = 0;
-  static uint32_t reportedFull = 0;
-  static uint32_t reportedRaw = 0;
-  static uint32_t reportedDma = 0;
-  static uint32_t reportedErrors = 0;
-  static uint32_t reportedStale = 0;
-  if (Serial && millis() - lastReport >= 1000 &&
-      (oversizedLines != reportedOversized || queueFullLines != reportedFull ||
-       rawDroppedBytes != reportedRaw || UartDmaRx::droppedBytes() != reportedDma ||
-       UartDmaRx::errorEvents() != reportedErrors || staleBytes != reportedStale)) {
-    Serial.print("UART discarded lines: too long=");
-    Serial.print(oversizedLines);
-    Serial.print(", queue full=");
-    Serial.print(queueFullLines);
-    Serial.print("; raw buffer overflow bytes=");
-    Serial.print(rawDroppedBytes);
-    Serial.print("; DMA overflow bytes=");
-    Serial.print(UartDmaRx::droppedBytes());
-    Serial.print("; UART error events=");
-    Serial.print(UartDmaRx::errorEvents());
-    Serial.print("; stale bytes dropped at session/mode boundaries=");
-    Serial.println(staleBytes);
-    reportedOversized = oversizedLines;
-    reportedFull = queueFullLines;
-    reportedRaw = rawDroppedBytes;
-    reportedDma = UartDmaRx::droppedBytes();
-    reportedErrors = UartDmaRx::errorEvents();
-    reportedStale = staleBytes;
-    lastReport = millis();
-  }
-}
+uint32_t oversizedLines = 0, queueFullLines = 0, staleBytes = 0, lostFrames = 0;
+uint32_t ignoredCommands = 0, rejectedChunks = 0;
 
 void fatalError(const char *message) {
   unsigned long lastReport = millis() - 1000;
@@ -205,10 +85,9 @@ void fatalError(const char *message) {
   }
 }
 
-void seedNonce() {
-  // Use the nRF52840 hardware RNG, never Arduino random() or analogRead().
-  // Use the peripheral only BEFORE BLE owns it. This also avoids the Mbed
-  // TRNG API's dependency on separately initialized CryptoCell platform state.
+// Use the nRF52840 hardware RNG only BEFORE BLE owns it (the BLE stack uses
+// the peripheral too), never Arduino random() or analogRead().
+void seedSalts() {
   NRF_RNG->TASKS_STOP = 1;
   NRF_RNG->SHORTS = 0;
   NRF_RNG->INTENCLR = RNG_INTENCLR_VALRDY_Msk;
@@ -216,7 +95,7 @@ void seedNonce() {
   NRF_RNG->EVENTS_VALRDY = 0;
   NRF_RNG->TASKS_START = 1;
   const unsigned long started = millis();
-  for (size_t i = 0; i < sizeof(nextNonce); ++i) {
+  for (size_t i = 0; i < sizeof(saltSeed); ++i) {
     while (NRF_RNG->EVENTS_VALRDY == 0) {
       if (millis() - started > 1000) {
         NRF_RNG->TASKS_STOP = 1;
@@ -224,196 +103,269 @@ void seedNonce() {
       }
       delay(1);
     }
-    nextNonce[i] = static_cast<uint8_t>(NRF_RNG->VALUE);
+    saltSeed[i] = static_cast<uint8_t>(NRF_RNG->VALUE);
     NRF_RNG->EVENTS_VALRDY = 0;
   }
   NRF_RNG->TASKS_STOP = 1;
   NRF_RNG->EVENTS_VALRDY = 0;
 }
 
-bool advanceNonce() {
-  // A random 96-bit starting value on each boot, incremented as a big-endian
-  // integer. Consume a nonce even if transmission later fails.
-  for (int i = NONCE_SIZE - 1; i >= 0; --i) {
-    if (++nextNonce[i] != 0) {
-      return true;
-    }
+size_t flushDmaInput() {
+  uint8_t scratch[256];
+  size_t total = 0;
+  size_t count;
+  while ((count = UartDmaRx::read(scratch, sizeof(scratch))) != 0) {
+    total += count;
   }
-  return false;
+  return total;
 }
 
-bool sendEncryptedMessage(const uint8_t *plaintext, size_t length) {
-  if (rawMode || length > MAX_PLAINTEXT || !BLE.connected() || !encryptedData.subscribed()) {
+// A new session: its stream starts empty, at offset 0, between two lines.
+void restartForwarding() {
+  uartLines.clear();
+  pieces.restart();
+  staleBytes += flushDmaInput();
+  discardToNewline = true;
+}
+
+// START: bytes received while stopped are never sent; lines queued before the
+// STOP still are (they belong to the stream), and the line cut by STOP is dropped.
+void resumeForwarding() {
+  uartLines.dropPartial();
+  staleBytes += flushDmaInput();
+  discardToNewline = true;
+}
+
+class Board : public KheepNode::Host {
+public:
+  uint32_t millis() override { return ::millis(); }
+
+  void newSalt(uint8_t salt[KHEEP_SALT_SIZE]) override {
+    uint8_t iv[8];
+    for (size_t i = 0; i < sizeof(iv); ++i) {
+      iv[i] = uint8_t(saltCounter >> (8 * i));
+    }
+    ++saltCounter;
+    const uint8_t zeros[KHEEP_SALT_SIZE] = {0};
+    ChaCha keystream;
+    keystream.setKey(saltSeed, sizeof(saltSeed));
+    keystream.setIV(iv, sizeof(iv));
+    keystream.encrypt(salt, zeros, KHEEP_SALT_SIZE);
+    keystream.clear();
+  }
+
+  bool emit(const uint8_t *frame, size_t length) override {
+    if (outbox.push(frame, length)) {
+      return true;
+    }
+    ++lostFrames;
     return false;
   }
 
-  // Frame: version (authenticated AAD) | nonce | ciphertext | Poly1305 tag.
-  uint8_t frame[1 + NONCE_SIZE + MAX_PLAINTEXT + TAG_SIZE];
-  frame[0] = PROTOCOL_VERSION;
-  memcpy(frame + 1, nextNonce, NONCE_SIZE);
-  if (!advanceNonce()) {
-    fatalError("Nonce space exhausted; restart the device.");
+  uint8_t execute(uint8_t opcode, const uint8_t *args, size_t length, uint8_t *result,
+                  size_t *resultLength) override {
+    switch (opcode) {
+      case KHEEP_OP_START:
+        if (length) return KHEEP_STATUS_BAD_ARGUMENT;
+        if (!measuring) {
+          measuring = true;
+          resumeForwarding();
+          infoPending = true;
+        }
+        return KHEEP_STATUS_OK;
+      case KHEEP_OP_STOP:
+        if (length) return KHEEP_STATUS_BAD_ARGUMENT;
+        measuring = false;
+        return KHEEP_STATUS_OK;
+      case KHEEP_OP_READY:
+        if (length) return KHEEP_STATUS_BAD_ARGUMENT;
+        result[0] = measuring ? 1 : 0;
+        result[1] = BATTERY_PERCENT;
+        *resultLength = 2;
+        return KHEEP_STATUS_OK;
+      case KHEEP_OP_SET_BLE:
+        // ArduinoBLE cannot change the parameters of an open connection.
+        return KHEEP_STATUS_FAILED;
+      default:
+        // For the HEEPidermis: its host runs it (see the top of this file).
+        return opcode >= 0x10 && opcode <= 0x7F ? KHEEP_STATUS_OK : KHEEP_STATUS_UNKNOWN_COMMAND;
+    }
   }
 
-  ChaChaPoly cipher;
-  if (!cipher.setKey(SHARED_KEY, sizeof(SHARED_KEY)) || !cipher.setIV(frame + 1, NONCE_SIZE)) {
-    fatalError("Cipher initialization failed.");
+  void sessionChanged(bool) override {
+    measuring = false;  // a new session waits for its START
+    infoPending = false;
+    restartForwarding();
   }
-  cipher.addAuthData(frame, 1);
-  cipher.encrypt(frame + 1 + NONCE_SIZE, plaintext, length);
-  cipher.computeTag(frame + 1 + NONCE_SIZE + length, TAG_SIZE);
-  cipher.clear();
+};
 
-  const size_t frameLength = 1 + NONCE_SIZE + length + TAG_SIZE;
-  const uint8_t chunkCount = (frameLength + CHUNK_SIZE - 1) / CHUNK_SIZE;
-  const uint16_t id = messageId++;
-  for (uint8_t index = 0; index < chunkCount; ++index) {
-    readUart();
-    BLE.poll();
-    updateUartMode();
-    if (rawMode || !BLE.connected() || !encryptedData.subscribed()) {
-      return false;
-    }
-    const size_t offset = index * CHUNK_SIZE;
-    const size_t remaining = frameLength - offset;
-    const size_t count = remaining < CHUNK_SIZE ? remaining : CHUNK_SIZE;
-    uint8_t chunk[20] = {uint8_t(id), uint8_t(id >> 8), index, chunkCount};
-    memcpy(chunk + 4, frame + offset, count);
-    if (!encryptedData.writeValue(chunk, count + 4)) {
-      return false;
-    }
-    // Allow notifications to drain instead of overrunning the BLE controller.
-    // DMA continues receiving while BLE is serviced. Five ms replaces the
-    // original 20 ms delay to accommodate this source's stream of records.
-    const unsigned long started = millis();
-    while (millis() - started < 5) {
-      readUart();
-      BLE.poll();
-      updateUartMode();
-      if (rawMode || !BLE.connected() || !encryptedData.subscribed()) {
-        return false;
-      }
-      delay(1);
+Board board;
+KheepNode node(NODE_ID, K_DATA, K_CMD, board);
+
+void onCommandChunk(BLEDevice, BLECharacteristic characteristic) {
+  using Result = ChunkReassembler<KheepNode::MAX_FRAME>::Result;
+  const Result result = commandChunks.feed(characteristic.value(), characteristic.valueLength(),
+                                           millis());
+  if (result == Result::Rejected) {
+    ++rejectedChunks;
+  } else if (result == Result::Complete) {
+    if (pendingCommandLength == 0) {  // one at a time; the operator waits for each answer
+      memcpy(pendingCommand, commandChunks.frame(), commandChunks.length());
+      pendingCommandLength = commandChunks.length();
+    } else {
+      ++ignoredCommands;
     }
   }
-  return true;
 }
 
-void beginUart() {
-  if (!UartDmaRx::begin(static_cast<uint32_t>(digitalPinToPinName(PIN_SERIAL_RX)))) {
-    fatalError("Could not initialize DMA UART at 500000 baud.");
+void readUart() {
+  // Bounded per pass so a busy UART cannot starve BLE polling.
+  uint8_t input[256];
+  const size_t count = UartDmaRx::read(input, sizeof(input));
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t byte = input[i];
+    if (!measuring) {
+      ++staleBytes;  // nothing is kept for later outside START .. STOP
+      continue;
+    }
+    if (discardToNewline) {
+      discardToNewline = byte != '\n';
+      continue;
+    }
+    const UartQueue::Result result = uartLines.push(byte);
+    if (result == UartQueue::Result::TooLong) {
+      ++oversizedLines;
+    } else if (result == UartQueue::Result::Full) {
+      ++queueFullLines;  // a whole line: the stream itself stays intact
+    }
   }
 }
 
-void sendRawBytes() {
-  if (!rawMode || !BLE.connected() || !rawData.subscribed() || rawCount == 0) {
+bool linkReady() {
+  return BLE.connected() && dataCharacteristic.subscribed();
+}
+
+// The next piece of text, sealed into a DATA frame, while the outbox has room.
+// Only while connected: lines wait in the UART queue meanwhile. After STOP,
+// what is queued is still sent (readUart keeps nothing new).
+void sealText() {
+  if (!node.open() || !linkReady() || outbox.full()) {
     return;
   }
-  // Each notification is just the original UART bytes, without a protocol
-  // header, encryption, text decoding, trimming or newline detection.
-  uint8_t chunk[20];
-  const size_t count = rawCount < sizeof(chunk) ? rawCount : sizeof(chunk);
-  for (size_t i = 0; i < count; ++i) {
-    chunk[i] = rawBuffer[(rawHead + i) % RAW_BUFFER_SIZE];
+  uint8_t payload[DEVICE_TEXT_HEAD + PIECE_CAPACITY];
+  payload[0] = KHEEP_KIND_DEVICE_TEXT;
+  payload[1] = KHEEP_DEVICE_TEXT_VERSION;
+  KheepNode::writeU32(payload + 2, pieces.offset());
+  size_t length;
+  if (infoPending && !pieces.insideLine()) {
+    length = pieces.text("[i] " DEVICE_NAME " FW " FW_VERSION ": forwarding\n",
+                         payload + DEVICE_TEXT_HEAD, PIECE_CAPACITY);
+    infoPending = false;
+  } else {
+    length = pieces.next(uartLines, payload + DEVICE_TEXT_HEAD, PIECE_CAPACITY);
   }
-  if (rawData.writeValue(chunk, count)) {
-    rawHead = (rawHead + count) % RAW_BUFFER_SIZE;
-    rawCount -= count;
+  if (length) {
+    node.data(payload, DEVICE_TEXT_HEAD + length);
   }
 }
 
-// Send one UART line, splitting it over several encrypted frames when it is
-// longer than one frame's plaintext capacity. UartLineQueue strips the line's
-// newline, so it is re-added to the final piece: the receiver concatenates
-// the decrypted stream and splits it on newlines, and line boundaries
-// survive the split.
-void sendLine(const uint8_t *line, size_t length) {
-  const size_t piece_capacity = MAX_PLAINTEXT - 1;  // Room for the newline.
-  size_t offset = 0;
-  while (offset < length) {
-    const size_t available = length - offset;
-    const size_t piece_size = piece_capacity < available ? piece_capacity : available;
-    uint8_t piece[MAX_PLAINTEXT];
-    memcpy(piece, line + offset, piece_size);
-    const bool last = offset + piece_size >= length;
-    size_t count = piece_size;
-    if (last) {
-      piece[count++] = '\n';
-    }
-    if (!sendEncryptedMessage(piece, count)) {
-      if (offset > 0) {
-        // Earlier pieces were already delivered: retrying the whole line
-        // would duplicate them. Drop the line and flush the receiver's
-        // partial line with a bare newline so it shows up as a parse error
-        // instead of corrupting the next line.
-        uartLines.pop();
-        const uint8_t newline = '\n';
-        sendEncryptedMessage(&newline, 1);
-      }
-      return;  // First piece failed: keep the line and retry it whole.
-    }
-    offset += count;
+// One chunk of the outbox's front frame, if the gap since the last one is over.
+void pumpOutbox() {
+  if (!linkReady()) {
+    chunkIndex = 0;  // a frame cut by a disconnect is sent again whole
+    return;
   }
-  uartLines.pop();
+  if (outbox.empty() || millis() - lastChunkAt < CHUNK_GAP_MS) {
+    return;
+  }
+  uint8_t chunk[chunks::SIZE];
+  const size_t length =
+      chunks::make(outbox.front(), outbox.frontLength(), messageId, chunkIndex, chunk);
+  if (!dataCharacteristic.writeValue(chunk, length)) {
+    return;  // the controller is busy: the same chunk again next time
+  }
+  lastChunkAt = millis();
+  if (++chunkIndex == chunks::countFor(outbox.frontLength())) {
+    outbox.pop();
+    chunkIndex = 0;
+    ++messageId;
+  }
+}
+
+void runCommand() {
+  if (pendingCommandLength == 0) {
+    return;
+  }
+  if (node.receive(pendingCommand, pendingCommandLength) != KheepNode::Ignored::None) {
+    ++ignoredCommands;  // silently: the sender learns nothing
+  }
+  pendingCommandLength = 0;
+}
+
+void reportCounters() {
+  static unsigned long lastReport = 0;
+  static uint32_t reported = 0;
+  const uint32_t sum = oversizedLines + queueFullLines + lostFrames + ignoredCommands +
+                       rejectedChunks + UartDmaRx::droppedBytes() + UartDmaRx::errorEvents();
+  if (Serial && sum != reported && millis() - lastReport >= 1000) {
+    Serial.print("lines too long=");
+    Serial.print(oversizedLines);
+    Serial.print(", queue full=");
+    Serial.print(queueFullLines);
+    Serial.print("; frames lost=");
+    Serial.print(lostFrames);
+    Serial.print("; commands ignored=");
+    Serial.print(ignoredCommands);
+    Serial.print(", chunks rejected=");
+    Serial.print(rejectedChunks);
+    Serial.print("; DMA overflow bytes=");
+    Serial.print(UartDmaRx::droppedBytes());
+    Serial.print(", UART errors=");
+    Serial.print(UartDmaRx::errorEvents());
+    Serial.print("; stale bytes=");
+    Serial.println(staleBytes);
+    reported = sum;
+    lastReport = millis();
+  }
 }
 
 void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
-  Serial.begin(115200);
-  // Do not wait for a USB serial monitor; the board can run on USB power alone.
-  seedNonce();
+  Serial.begin(115200);  // diagnostics only; the board runs without a monitor
+  seedSalts();
   if (!BLE.begin()) {
     fatalError("BLE initialization failed.");
   }
-  BLE.setLocalName("EncryptedUART");
-  BLE.setDeviceName("EncryptedUART");
-  BLE.setConnectionInterval(6, 12);  // Request 7.5-15 ms intervals.
-  BLE.setAdvertisedService(forwarderService);
-  forwarderService.addCharacteristic(encryptedData);
-  forwarderService.addCharacteristic(uartMode);
-  forwarderService.addCharacteristic(rawData);
-  BLE.addService(forwarderService);
-  uartMode.writeValue(MODE_ENCRYPTED);
+  BLE.setLocalName(DEVICE_NAME);
+  BLE.setDeviceName(DEVICE_NAME);
+  BLE.setConnectionInterval(6, 12);  // 7.5-15 ms
+  BLE.setAdvertisedService(nodeService);
+  nodeService.addCharacteristic(dataCharacteristic);
+  nodeService.addCharacteristic(commandCharacteristic);
+  commandCharacteristic.setEventHandler(BLEWritten, onCommandChunk);
+  BLE.addService(nodeService);
   if (!BLE.advertise()) {
     fatalError("BLE advertising failed.");
   }
-  beginUart();
+  if (!UartDmaRx::begin(static_cast<uint32_t>(digitalPinToPinName(PIN_SERIAL_RX)))) {
+    fatalError("Could not initialize DMA UART at 500000 baud.");
+  }
   if (Serial) {
-    Serial.print("EncryptedUART ready (FW " FW_VERSION "): RX DMA 500000 8N1; "
-                 "receiver.py --raw selects byte passthrough.\n");
+    Serial.print(DEVICE_NAME " FW " FW_VERSION ", node " KHEEP_NODE_ID_HEX
+                 ": UART RX 500000 8N1, waiting for SESSION_START\n");
   }
 }
 
 void loop() {
-  BLE.poll();
-  updateUartMode();
+  BLE.poll();  // runs onCommandChunk for every write
+  if (!BLE.connected()) {
+    commandChunks.reset();
+  }
   readUart();
-  const bool subscribed = BLE.connected() &&
-                          (rawMode ? rawData.subscribed() : encryptedData.subscribed());
-  digitalWrite(LED_BUILTIN, subscribed ? HIGH : LOW);
-
-  // A subscription change starts a fresh session; nothing received before it
-  // (DMA backlog, queued or partial lines, raw bytes) is ever forwarded.
-  if (subscribed && !sessionActive) {
-    beginSession();
-  } else if (!subscribed && sessionActive) {
-    endSession();
-  }
-
-  // First message of every session: the firmware version, as an [i]
-  // informational line. Failed sends are retried before any data line.
-  if (subscribed && sendVersionPending) {
-    const char version[] = "[i] EncryptedUART FW " FW_VERSION "\n";
-    if (sendEncryptedMessage(reinterpret_cast<const uint8_t *>(version), strlen(version))) {
-      sendVersionPending = false;
-    }
-  }
-
-  if (rawMode) {
-    sendRawBytes();
-  } else if (subscribed && !sendVersionPending && !uartLines.empty()) {
-    sendLine(uartLines.front(), uartLines.frontLength());
-  }
-  reportDroppedInput();
+  runCommand();
+  sealText();
+  pumpOutbox();
+  digitalWrite(LED_BUILTIN, linkReady() && node.open() ? HIGH : LOW);
+  reportCounters();
   delay(1);
 }

@@ -50,10 +50,15 @@ public:
   size_t frontLength() const { return lengths_[head_]; }
 
   void clear() {
-    partialLength_ = 0;
-    overflow_ = false;
+    dropPartial();
     head_ = 0;
     count_ = 0;
+  }
+
+  // Forget the line being received, keep the queued ones.
+  void dropPartial() {
+    partialLength_ = 0;
+    overflow_ = false;
   }
 
   void pop() {
