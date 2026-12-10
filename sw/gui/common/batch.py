@@ -125,6 +125,62 @@ def parse_feature_batch(line):
     return FeatureBatch(batch_id, end_ms, float(rate), code, sample_count, status, values)
 
 
+@dataclass
+class InferenceBatch:
+    """One I,@5 packet: the device's per-window classification (level 4).
+
+    Same header and status codes as F,@4. label (status 0 only) is 0 for
+    not stress and 1 for stress; None for invalid windows.
+    """
+
+    batch_id: int
+    end_ms: int
+    rate: float
+    current_code: int
+    sample_count: int
+    status: int
+    label: int = None
+
+
+def parse_inference_batch(line, distance=False):
+    """Parse and validate I,@5,batch_id,end_ms,fs_hz,current_code,
+    sample_count,status,value_count[,label].
+
+    Status 0 carries exactly one value, the class (0 or 1); nonzero status
+    carries none. Anything else raises ValueError.
+    """
+    fields = line.split(",")
+    kind, version = ("M", "@6") if distance else ("I", "@5")
+    if len(fields) < 2 or fields[0] != kind or fields[1] != version:
+        raise ValueError("not a versioned inference batch")
+    if len(fields) < 9:
+        raise ValueError("incomplete inference batch")
+    batch_id, end_ms, rate, code, sample_count, status, value_count = map(int, fields[2:9])
+    values = [int(value) for value in fields[9:]]
+    if (not 0 <= batch_id <= 0xffffffff or end_ms < 0 or rate <= 0
+            or not 0 <= code <= 255 or sample_count < 0 or status < 0
+            or len(values) != value_count):
+        raise ValueError("invalid inference batch header")
+    label = None
+    if status == 0:
+        if (value_count != 1 or sample_count < 1
+                or (not distance and values[0] not in (0, 1))
+                or (distance and not -0x80000000 <= values[0] <= 0x7fffffff)):
+            raise ValueError("valid inference batch must carry one class (0 or 1)")
+        label = values[0]
+    elif value_count != 0:
+        raise ValueError("invalid inference batch must carry zero values")
+    return InferenceBatch(batch_id, end_ms, float(rate), code, sample_count, status, label)
+
+
+def parse_distance_batch(line):
+    """M,@6: same result header as I, signed int32 distance in thousandths.
+
+    The returned label field holds the distance, not a binary class.
+    """
+    return parse_inference_batch(line, distance=True)
+
+
 class BatchClock:
     """Anchor once to this receiver; subsequent timed batches use device time.
 

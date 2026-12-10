@@ -45,4 +45,14 @@ void iot_transmit_decomposition(const uint16_t *conductance_nS);
 void iot_transmit_features(void);
 #endif // IOT_PROCESSING_LEVEL >= 2
 
+#if IOT_PROCESSING_LEVEL >= 3
+// Per-batch I,@5: the F,@4 header (capture identity, sample count, status,
+// value count), then for valid batches the class: 0 = not stress,
+// 1 = stress. Invalid results have zero values.
+void iot_transmit_inference(void);
+// M,@6: same header, one signed geometric distance in thousandths of a
+// raw feature-ratio unit (positive = stress side).
+void iot_transmit_distance(void);
+#endif // IOT_PROCESSING_LEVEL >= 3
+
 #endif // TRANSMIT_H_

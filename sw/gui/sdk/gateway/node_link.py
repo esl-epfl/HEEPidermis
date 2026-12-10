@@ -47,6 +47,7 @@ class Routed:
     decrypted: str = ""  # for the frames log
     lines: List[Tuple[int, bytes]] = field(default_factory=list)  # (node_time ms, line)
     execute: Optional[Tuple[str, object]] = None  # a command the board accepted, for the chip
+    answered: Optional[Tuple[str, object, str]] = None  # (command, value, status) of a REPLY
     note: str = ""
     opened_local: bool = False  # the local session's OPEN: time to send START
 
@@ -124,20 +125,22 @@ class NodeHost:
                 routed.lines = [(content.node_time, line) for line in stream.feed(offset, text)]
                 routed.decrypted = f"t={content.node_time} ms, offset {offset}: {text!r}"
         elif parsed.type == p.REPLY:
-            routed.execute = self._accepted(session, content)
+            routed.answered = self._answered(session, content)
+            if routed.answered and routed.answered[2] == "OK" and routed.answered[0] in DELEGATED:
+                routed.execute = routed.answered[:2]
         return routed
 
-    def _accepted(self, session, content) -> Optional[Tuple[str, object]]:
-        """A REPLY OK to a gateway command meant for the chip: (name, value) to run."""
+    def _answered(self, session, content) -> Optional[Tuple[str, object, str]]:
+        """The gateway command a REPLY answers: (name, value, status); None for local ones."""
         frame = self.pending.pop((session.session_id, content.counter), None)
-        if frame is None or content.status != 0:
+        if frame is None:
             return None
         try:
             _, _, plaintext = self.book.unseal_command(frame)
             name, value = self.protocol.unpack_command(plaintext)
         except self.protocol.ProtocolError:
             return None
-        return (name, value) if name in DELEGATED else None
+        return name, value, self.protocol.STATUS.get(content.status, str(content.status))
 
     def _describe(self, content) -> str:
         info = self.protocol.as_dict(content)
@@ -151,10 +154,12 @@ class GatewayServer:
     (to the gateway, a link that is up is a node it can reach).
     """
 
-    def __init__(self, port: int, on_command: Callable, log: Callable[[str], None]) -> None:
+    def __init__(self, port: int, on_command: Callable, log: Callable[[str], None],
+                 on_state: Callable[[bool], None] = lambda connected: None) -> None:
         self.port = port
         self.on_command = on_command  # async (frame) -> None
         self.log = log
+        self.on_state = on_state  # a gateway connected (True) or left (False)
         self.server = None
         self.writer = None
         self.queue: List[bytes] = []
@@ -200,6 +205,7 @@ class GatewayServer:
             return
         self.writer = writer
         self.log(f"Gateway link: gateway connected from {peer}")
+        self.on_state(True)
         queued, self.queue = self.queue, []
         for frame in queued:
             await self.send(frame)
@@ -214,3 +220,4 @@ class GatewayServer:
                 self.writer = None
             writer.close()
             self.log("Gateway link: gateway disconnected")
+            self.on_state(False)

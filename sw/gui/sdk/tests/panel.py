@@ -12,6 +12,7 @@ import bisect
 import dataclasses
 import math
 import os
+from ...common import messages as workspace_messages
 from pathlib import Path
 import queue
 import shlex
@@ -107,6 +108,8 @@ class TestsPanel:
                                        or str(DEFAULT_PATH))
         self.launch_options = tk.StringVar(value="")
         self.status = tk.StringVar(value="Closed")
+        # Its status line is what a person should know: also in the workspace log.
+        self.status.trace_add("write", lambda *_: workspace_messages.post("Tests", self.status.get()))
         self.count_text = tk.StringVar(value="No events yet")
         self.connect_labels = ("Open", "Close")
         # Discovered tests: {title: entry}; placeholders stay in the dropdown.
@@ -540,6 +543,8 @@ class TestsPanel:
                     self.events.insert(index, event)
                     self.times.insert(index, event.time_s)
                     self._log(f"{event.time_s:.3f} s  {event.label}  [{event.test}]")
+                    if event.label not in STIMULUS_LABELS:  # phases, not every trial
+                        workspace_messages.post("Tests", f"{event.test}: {event.label}")
                     self.count_text.set(f"{len(self.events)} events · latest: {event.label}")
                 except (ValueError, KeyError, TypeError) as error:
                     self._log(f"Ignored malformed event: {error}")

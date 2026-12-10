@@ -14,7 +14,7 @@ import unittest
 
 
 def protocol():
-    from gui.sdk.arduino.panel import load_protocol
+    from gui.sdk.gateway.panel import load_protocol
 
     return load_protocol()
 
@@ -48,7 +48,7 @@ class Board:
 
 class NodeHostTests(unittest.TestCase):
     def setUp(self):
-        from gui.sdk.arduino.node_link import NodeHost
+        from gui.sdk.gateway.node_link import NodeHost
 
         self.p = protocol()
         self.keys = self.p.NodeKeys(bytes([0, 0, 0, 1]), bytes(range(32)), bytes(range(32, 64)))

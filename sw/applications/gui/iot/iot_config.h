@@ -12,19 +12,20 @@
 #define SYS_FCLK_HZ 10000000
 // GSR sampling frequency in integer Hz: one VCO differential count per
 // sample, refreshed by the VCO decoder at this rate.
-#define IOT_FS_HZ 5
+#define IOT_FS_HZ 10
 // Reporting frequency, in samples per DMA buffer half. The CPU wakes up,
 // converts and transmits once per IOT_REPORT_SAMPLES samples.
-#define IOT_REPORT_SAMPLES 10
+#define IOT_REPORT_SAMPLES 30
 // Injected current in nA (multiple of IDAC_LSB_NA). Startup value only: the
 // GUI updates the current at run time through the iot_requested_current_na
 // JTAG symbol, applied between batches.
-#define INJECTED_CURRENT_NA 1000
+#define INJECTED_CURRENT_NA 240
 // Processing ladder: 0 = acquisition only, 1 = + tonic/phasic decomposition
 // and phasic peaks (D packets), 2 = + feature extraction (F packets: tonic
-// and coastline ratios). Reserved: 3 = distance to inference boundary,
-// 4 = inference. Neither is implemented.
-#define IOT_PROCESSING_LEVEL 2
+// and coastline ratios), 4 = + inference (I packets: linear SVM class,
+// 0 = not stress, 1 = stress, boundary from svm_model.h).
+// 3 = signed geometric distance to the boundary (M packets, thousandths).
+#define IOT_PROCESSING_LEVEL 4
 // Diagnostic: freeze the P reference used by the LUT conversion to a fixed
 // frequency (Hz) instead of measuring it from the coarse counter each batch.
 // 0 = measure normally. With a nonzero value the absolute conductance is
@@ -33,9 +34,10 @@
 // reference, the reference measurement carried it; if it persists, the
 // per-sample decoder CNT path does.
 #define IOT_FIXED_P_HZ 0
-// 0 = selected payload only (S/D/F); 1 = immediate predecessor then selected
-// payload (S / S,D / D,F). Metadata is independent of this selection.
-#define IOT_FEATURES_DEBUG 0
+// 0 = selected payload only (S/D/F/M/I); 1 = add acquisition inputs for
+// decomposition or the preceding stage (S / S,D / D,F / F,M / M,I).
+// Metadata is independent of this selection.
+#define IOT_FEATURES_DEBUG 1
 // Tonic = exponential moving mean of the conductance (simple exponential
 // smoothing, the algorithm of the SES_filter IP's ses_stage, done in C):
 // tonic += (g - tonic) / 2^shift, so the window is 2^shift samples (time
@@ -54,7 +56,7 @@
 // preceding valley and then falls at least this much below the peak
 // (hysteresis). Minimum 1. Startup value only: the GUI updates it at run time
 // through iot_requested_peak_delta_ns, applied between DMA transactions.
-#define IOT_PEAK_DELTA_NS 7
+#define IOT_PEAK_DELTA_NS 20
 // Feature history (level 2): each feature is reported as the ratio of this
 // window's value to the mean of the previous N windows. 1..8. Startup value
 // only: the GUI updates it at run time through iot_requested_history_n,
@@ -115,8 +117,8 @@
 #if IOT_FS_HZ < 1
 #error "IOT_FS_HZ must be at least 1 Hz"
 #endif
-#if IOT_PROCESSING_LEVEL < 0 || IOT_PROCESSING_LEVEL > 2
-#error "Only levels 0..2 are implemented; 3 (distance to inference boundary) and 4 (inference) are reserved"
+#if IOT_PROCESSING_LEVEL < 0 || IOT_PROCESSING_LEVEL > 4
+#error "Processing level must be 0..4"
 #endif
 #if IOT_FEATURES_DEBUG != 0 && IOT_FEATURES_DEBUG != 1
 #error "IOT_FEATURES_DEBUG must be 0 or 1"

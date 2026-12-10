@@ -54,6 +54,7 @@ class DeviceCommands:
             return
         if changes is None:
             return
+        show(panel, changes)  # the controls show the request at once
         self.log(f"{name} {value}: rebuilding the firmware (data pauses meanwhile)")
         self.rebuilds.append(changes)
         self._next()
@@ -64,6 +65,7 @@ class DeviceCommands:
             if not 1 <= code <= 255:
                 raise ValueError("the iDAC code must be 1-255 (40-10200 nA)")
             panel.current_code.set(code)
+            panel._current_slider_changed(str(code))  # the slider's label follows
             panel.apply_iot_current()  # live, over JTAG
             self.log(f"SET_CURRENT: {code * 40} nA requested over JTAG")
             return None
@@ -114,6 +116,16 @@ class DeviceCommands:
         self._next()
 
 
+def show(panel, changes: Dict[str, object]) -> None:
+    """Set the HEEPidermis panel's controls, and the labels that follow them."""
+    for name, value in changes.items():
+        getattr(panel, name).set(value)
+    if "sampling_index" in changes:
+        panel._sampling_slider_changed(str(changes["sampling_index"]))
+    if "iot_processing" in changes:
+        panel._iot_processing_changed()
+
+
 class Rebuild:
     """Pause -> set fields -> Build -> Start (if it was running), each step when the panel is idle."""
 
@@ -135,10 +147,7 @@ class Rebuild:
                 raise RuntimeError(f"timed out at '{self.step}'")
             if self.step == "pause":
                 if panel.transport_state() == "stopped" and panel.operation is None:
-                    for name, value in self.changes.items():
-                        getattr(panel, name).set(value)
-                    if "iot_processing" in self.changes:
-                        panel._iot_processing_changed()
+                    show(panel, self.changes)
                     panel.build()
                     if panel.operation is None:  # refused: the panel logged why
                         raise RuntimeError("the build did not start (see the HEEPidermis log)")

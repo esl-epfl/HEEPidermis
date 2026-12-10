@@ -121,6 +121,32 @@ class FeatureBatchTests(unittest.TestCase):
         self.assertEqual(unknown.status, 7)
         self.assertEqual(unknown.values, [])
 
+    def test_inference_batches(self):
+        from .batch import parse_inference_batch
+
+        positive = parse_inference_batch("I,@5,42,5000,10,8,10,0,1,1")
+        self.assertEqual((positive.batch_id, positive.end_ms, positive.label), (42, 5000, 1))
+        self.assertEqual(parse_inference_batch("I,@5,42,5000,10,8,10,0,1,0").label, 0)
+        invalid = parse_inference_batch("I,@5,43,5100,10,8,10,3,0")
+        self.assertEqual((invalid.status, invalid.label), (3, None))
+        for bad in ("I,@5,43,5100,10,8,10,0,1,2",   # class other than 0/1
+                    "I,@5,43,5100,10,8,10,0,0",     # valid without a class
+                    "I,@5,43,5100,10,8,10,3,1,1",   # invalid with a class
+                    "I,@5,43,5100,10,8,0,0,1,1",    # valid but 0 samples
+                    "I,@4,43,5100,10,8,10,0,1,1"):  # wrong version
+            with self.assertRaises(ValueError):
+                parse_inference_batch(bad)
+
+    def test_distance_batches(self):
+        from .batch import parse_distance_batch
+        for value in (-2147483648, -1250, 0, 1250, 2147483647):
+            self.assertEqual(parse_distance_batch("M,@6,1,1000,10,8,300,0,1," + str(value)).label, value)
+        self.assertIsNone(parse_distance_batch("M,@6,2,2000,10,8,300,3,0").label)
+        for bad in ("M,@6,1,1000,10,8,300,0,1,2147483648",
+                    "M,@6,1,1000,10,8,300,0,0", "M,@6,1,1000,10,8,300,3,1,0"):
+            with self.assertRaises(ValueError):
+                parse_distance_batch(bad)
+
 
 class EvenSpreadTests(unittest.TestCase):
     def test_slow_device_rate_spreads_samples_without_gaps(self):

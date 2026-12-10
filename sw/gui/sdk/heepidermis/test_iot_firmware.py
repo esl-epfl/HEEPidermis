@@ -266,11 +266,12 @@ int main(void) {
 
     @unittest.skipUnless(shutil.which("gcc"), "host GCC required")
     def test_reserved_levels_are_build_errors(self):
-        for level in (3, 4):
+        # All five processing stages are implemented; reject out-of-range values.
+        for level in (-1, 5):
             result = subprocess.run(["gcc", "-x", "c", "-fsyntax-only", "-"],
                                     input=patched_config(level), text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("are reserved", result.stderr)
+            self.assertIn("must be 0..4", result.stderr)
 
     # Host stubs for the acquisition firmware's peripherals, shared by the
     # level-0 and level-1 DMA tests.

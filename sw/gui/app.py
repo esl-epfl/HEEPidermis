@@ -47,7 +47,8 @@ from .common.widgets import Collapsible, ScrollPane, Tooltip
 from .sdk.heepidermis.panel import VCOGui
 from .sdk.biopac.panel import BiopacGUI
 from .sdk.shimmer.panel import ShimmerGUI
-from .sdk.arduino.panel import ArduinoGUI
+from .sdk.gateway.panel import GatewayGUI
+from .common import messages
 from .sdk.tests.panel import TestsPanel
 from .sdk.classification.panel import ClassificationPanel
 from .sdk.tests.recording import MARKER_COLORS  # Standard event-marker palette.
@@ -135,6 +136,9 @@ def range_default(row: SignalRow):
     return "Auto", 0.0, 1.0
 
 
+# Devices renamed since: saved workspaces and configurations still load.
+RENAMED_DEVICES = {"stroop": "tests", "arduino": "gateway"}
+
 DEVICES = (
     {"key": "heepidermis", "name": "HEEPidermis", "panel": VCOGui, "category": "Devices",
      "description": "X-HEEP VCO GSR board over UART/JTAG (dLC, iDAC, sampling)."},
@@ -143,11 +147,10 @@ DEVICES = (
     {"key": "shimmer", "name": "Shimmer", "panel": ShimmerGUI, "category": "Devices",
      "description": "Shimmer3 GSR+ skin conductance over Bluetooth SPP or dock UART; "
                     "connection is automatic (pairing + serial bind handled in-app)."},
-    {"key": "arduino", "name": "Arduino", "panel": ArduinoGUI, "category": "Devices",
-     "description": "kHEEP node: Arduino Nano 33 BLE (sw/arduino/forwarder) speaking the "
-                    "kHEEP Calm protocol with the node's keys; decrypted into batch "
-                    "conductance and decomposition signals, autosaved; serves the kHEEP "
-                    "gateway and runs the dashboard's device commands; programs the board."},
+    {"key": "gateway", "name": "Gateway", "panel": GatewayGUI, "category": "Devices",
+     "description": "Sends the HEEPidermis' UART, sealed, to kHEEP Calm: the node (Arduino "
+                    "Nano 33 BLE) and its keys, the cloud, the gateway and the dashboard, "
+                    "started from here; runs the dashboard's commands on the HEEPidermis."},
     {"key": "empatica", "name": "Empatica", "panel": None, "category": "Devices",
      "description": "Not implemented yet; SDK slot reserved in sw/gui/sdk/empatica."},
     {"key": "classification", "name": "Classification", "panel": ClassificationPanel,
@@ -630,8 +633,14 @@ class Workspace:
         self.vertical_panes.add(bottom, weight=0)
         bottom.columnconfigure(0, weight=1)
         bottom.rowconfigure(0, weight=1)
-        self.reports = ttk.Notebook(bottom)
-        self.reports.grid(row=0, column=0, sticky="nsew", padx=(6, 6), pady=(6, 6))
+        # Device reports (tabs) and, always visible beside them, the one
+        # message log every device posts to (common/messages.py).
+        report_panes = ttk.Panedwindow(bottom, orient="horizontal")
+        report_panes.grid(row=0, column=0, sticky="nsew", padx=(6, 6), pady=(6, 6))
+        self.reports = ttk.Notebook(report_panes)
+        report_panes.add(self.reports, weight=1)
+        self.messages_frame = ttk.LabelFrame(report_panes, text="MESSAGES", padding=(4, 2))
+        report_panes.add(self.messages_frame, weight=1)
         placeholder = ttk.Frame(self.reports)
         ttk.Label(placeholder, text="Enable a device to see its output, messages and status reports.",
                   style="Muted.TLabel").pack(anchor="center", pady=20)
@@ -672,11 +681,11 @@ class Workspace:
     # ----------------------------------------------------------------- devices
 
     def _build_messages_tab(self):
-        """Workspace-level Messages tab: reports anything that was not possible."""
-        tab = ttk.Frame(self.reports)
+        """The workspace's message log, always visible: few, relevant lines from every device."""
+        tab = self.messages_frame
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
-        text = tk.Text(tab, height=1, wrap="word", background=UI_PLOT,
+        text = tk.Text(tab, height=1, width=30, wrap="word", background=UI_PLOT,
                        foreground=UI_TEXT, font=("Helvetica", 10), relief="flat",
                        padx=8, pady=6, state="disabled",
                        highlightthickness=1, highlightbackground=UI_BORDER)
@@ -684,37 +693,50 @@ class Workspace:
         scroll = ttk.Scrollbar(tab, command=text.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         text.configure(yscrollcommand=scroll.set)
+        text.tag_configure("source", font=("Helvetica", 10, "bold"))
+        text.tag_configure("warning", foreground="#f2cc60")
+        text.tag_configure("error", foreground="#d0453c")
         self.messages_text, self.messages_tab = text, tab
-        self.reports.add(tab, text="Messages")
+        self.root.after(200, self._drain_messages)
+
+    def _drain_messages(self):
+        for stamp, source, message, level in messages.drain():
+            self._write_message(time.strftime("%H:%M:%S", time.localtime(stamp)), source,
+                                message, level)
+        if self.messages_text.winfo_exists():
+            self.root.after(200, self._drain_messages)
+
+    def _write_message(self, stamp, source, message, level="info"):
+        widget = getattr(self, "messages_text", None)
+        if widget is None or not widget.winfo_exists():
+            return
+        widget.configure(state="normal")
+        widget.insert("end", f"{stamp}  ")
+        widget.insert("end", f"{source}  ", ("source",))
+        widget.insert("end", f"{message}\n", (level,) if level != "info" else ())
+        lines = int(widget.index("end-1c").split(".")[0])
+        if lines > 400:
+            widget.delete("1.0", f"{lines - 400 + 1}.0")
+        widget.see("end")
+        widget.configure(state="disabled")
 
     def _log_message(self, message, show=False):
-        """Append a timestamped line to the workspace Messages tab."""
-        widget = getattr(self, "messages_text", None)
-        if widget is not None and widget.winfo_exists():
-            widget.configure(state="normal")
-            widget.insert("end", f"{time.strftime('%H:%M:%S')}  {message}\n")
-            lines = int(widget.index("end-1c").split(".")[0])
-            if lines > 400:
-                widget.delete("1.0", f"{lines - 400 + 1}.0")
-            widget.see("end")
-            widget.configure(state="disabled")
-        if show:
-            tab = getattr(self, "messages_tab", None)
-            if tab is not None and tab.winfo_exists():
-                self.reports.select(tab)
+        """A workspace message (``show``: a problem worth a colour)."""
+        self._write_message(time.strftime("%H:%M:%S"), "Workspace", message,
+                            "warning" if show else "info")
 
     def _build_annotation_menu(self, parent):
         """ANNOTATIONS menu: markers spanning every plot, exported with CSVs.
 
-        Top row: the Add/Edit/Delete actions; below it time, color and signal;
-        below those the label and an expanding description field. The
-        annotation list sits on the right across the full menu height. Keeping
-        the buttons on their own row keeps the menu narrow.
+        A narrow editor stacks actions, type/color, start, end, label and
+        description, followed by the optional signal selector. The annotation
+        list takes the remaining width on the right across the full height.
         """
-        menu = ttk.LabelFrame(parent, text="ANNOTATIONS", padding=(8, 4))
+        menu = ttk.LabelFrame(parent, text="ANNOTATIONS", padding=(4, 2))
         menu.grid(row=0, column=1, sticky="nsew", padx=(0, 6))
-        menu.columnconfigure(0, weight=1)
-        menu.rowconfigure(3, weight=1)  # The description field takes the rest.
+        menu.columnconfigure(0, weight=0)
+        menu.columnconfigure(1, weight=1)
+        menu.rowconfigure(5, weight=1)  # The description field takes the rest.
         self.annotation_time_var = tk.StringVar()
         self.annotation_end_var = tk.StringVar()
         self.annotation_kind_var = tk.StringVar(value="Marker")
@@ -744,31 +766,35 @@ class Workspace:
 
         controls = ttk.Frame(menu)
         controls.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        ttk.Label(controls, text="Time s").pack(side="left")
+        ttk.Combobox(controls, textvariable=self.annotation_kind_var, state="readonly", width=9,
+                     values=("Marker", "Discard", "Positive")).pack(side="left")
+        start = ttk.Frame(menu)
+        start.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        ttk.Button(start, text="Set start", width=9,
+                   command=lambda: self._region_cursor(False)).pack(side="left")
         # Only editable while an annotation is being edited; otherwise it shows
         # the timestamp where + Add would place a new marker.
-        self.annotation_time_entry = ttk.Entry(controls, textvariable=self.annotation_time_var,
-                                               width=8)
-        self.annotation_time_entry.pack(side="left", padx=(2, 6))
+        self.annotation_time_entry = ttk.Entry(start, textvariable=self.annotation_time_var,
+                                               width=6)
+        self.annotation_time_entry.pack(side="left", padx=(4, 0), fill="x", expand=True)
         Tooltip(self.annotation_time_entry, "Selected annotation's timestamp "
                 "(editable while editing); otherwise where + Add would place a marker.")
         self.annotation_color_button = tk.Button(controls, background=self.annotation_color,
                                                  width=3, relief="flat", cursor="hand2",
                                                  activebackground=self.annotation_color,
                                                  command=self._choose_annotation_color)
-        self.annotation_color_button.pack(side="left")
+        self.annotation_color_button.pack(side="left", padx=(4, 0))
         Tooltip(self.annotation_color_button, "Annotation color (default green; "
                 "Positive regions take it, Discard stays grey).")
-        ttk.Label(controls, text="Signal").pack(side="left", padx=(6, 0))
-        self.annotation_signal_box = ttk.Combobox(controls, textvariable=self.annotation_signal_var,
-                                                  width=14, state="readonly")
-        self.annotation_signal_box.pack(side="left", padx=(2, 0))
+        self.annotation_signal_box = ttk.Combobox(menu, textvariable=self.annotation_signal_var,
+                                                  width=10, state="readonly")
+        self.annotation_signal_box.grid(row=6, column=0, sticky="ew", pady=(4, 0))
         self.annotation_signal_box.bind("<<ComboboxSelected>>", self._annotation_signal_chosen)
         Tooltip(self.annotation_signal_box, "Tie the annotation to the timestamp only, "
                 "or to one specific device signal.")
 
         self.annotation_label_entry = ttk.Entry(menu)
-        self.annotation_label_entry.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        self.annotation_label_entry.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         attach_placeholder(self.annotation_label_entry, "label")
         self.annotation_label_entry.bind("<KeyRelease>", self._apply_field_edits, add="+")
         self.annotation_label_entry.bind("<<Paste>>", self._apply_field_edits, add="+")
@@ -776,37 +802,35 @@ class Workspace:
         Tooltip(self.annotation_label_entry, "Shown at the bottom of the marker's line. "
                 "Enter presses + Add.")
 
-        self.annotation_description_text = tk.Text(menu, height=1, wrap="word",
+        self.annotation_description_text = tk.Text(menu, height=1, width=20, wrap="word",
                                                    background=UI_PLOT, foreground=UI_TEXT,
                                                    font=("Helvetica", 10), relief="flat",
                                                    padx=6, pady=4, highlightthickness=1,
                                                    highlightbackground=UI_BORDER)
-        self.annotation_description_text.grid(row=3, column=0, sticky="nsew", pady=(4, 0))
+        self.annotation_description_text.grid(row=5, column=0, sticky="nsew", pady=(4, 0))
         attach_placeholder(self.annotation_description_text, "description")
         self.annotation_description_text.bind("<<Modified>>", self._annotation_description_changed)
         self.annotation_description_text.bind("<Return>", self._annotation_field_return)
         Tooltip(self.annotation_description_text, "Visible here when the annotation "
                 "is selected; stored with the CSV export. Enter presses + Add.")
 
-        # The list of annotations stays thin on the right, across the menu.
-        self.annotation_list = tk.Listbox(menu, width=20, exportselection=False,
+        # Give the list the remaining width, across the full editor height.
+        self.annotation_list = tk.Listbox(menu, width=28, exportselection=False,
                                           background=UI_PLOT, foreground=UI_TEXT,
                                           relief="flat", highlightthickness=1,
                                           highlightbackground=UI_BORDER, activestyle="none")
-        self.annotation_list.grid(row=0, column=1, rowspan=4, sticky="nsew", padx=(8, 0))
+        self.annotation_list.grid(row=0, column=1, rowspan=7, sticky="nsew", padx=(6, 0))
         self.annotation_list.bind("<<ListboxSelect>>", self._annotation_list_selected)
         Tooltip(self.annotation_list, "Existing annotations (time + label); selecting "
                 "one moves the cursor to it and shows its fields here.")
 
         self._refresh_annotation_signal_choices()
         region = ttk.Frame(menu)
-        region.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        ttk.Combobox(region, textvariable=self.annotation_kind_var, state="readonly", width=9,
-                     values=("Marker", "Discard", "Positive")).pack(side="left")
-        ttk.Label(region, text="End s").pack(side="left", padx=(6, 2))
-        ttk.Entry(region, textvariable=self.annotation_end_var, width=9).pack(side="left")
-        ttk.Button(region, text="Set start", command=lambda: self._region_cursor(False)).pack(side="left", padx=3)
-        ttk.Button(region, text="Set end", command=lambda: self._region_cursor(True)).pack(side="left")
+        region.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        ttk.Button(region, text="Set end", width=9,
+                   command=lambda: self._region_cursor(True)).pack(side="left")
+        ttk.Entry(region, textvariable=self.annotation_end_var, width=6).pack(
+            side="left", padx=(4, 0), fill="x", expand=True)
         for variable in (self.annotation_time_var, self.annotation_end_var, self.annotation_kind_var):
             variable.trace_add("write", self._apply_field_edits)
 
@@ -2341,13 +2365,19 @@ class Workspace:
         values, _ = amplify_values(values, row.amplify)
         # Transform is display-only: "markers" plots the raw samples as dots
         # with no connecting line (useful to judge the real sampling rate),
-        # "steps" is zero-order hold, "line" linear, "spline" smooths between
-        # samples without touching the recorded data.
+        # "steps" holds each value back to the previous sample ("pre"): a
+        # batch result (feature, inference) stamped at the batch end describes
+        # the preceding batch. dLC zero-order hold instead holds each level
+        # forward until the next crossing ("post"). "line" is linear,
+        # "spline" smooths between samples without touching the recorded data.
+        if data.get("reconstruction_mode"):
+            steps = "post" if data["reconstruction_mode"] == "ZOH" else False
+        else:
+            steps = "pre" if row.transform == "steps" else False
         return {"times": times, "values": values, "segments": segments, "name": name,
                 "right": row.axis == "Right", "color": row.color, "alpha": row.alpha,
                 "zorder": row.zorder, "markers": row.transform == "markers",
-                "steps": (data["reconstruction_mode"] == "ZOH" if data.get("reconstruction_mode")
-                          else row.transform == "steps"), "line": row.transform != "markers",
+                "steps": steps, "line": row.transform != "markers",
                 "spline": row.transform == "spline" and not data.get("reconstruction_mode"),
                 "row_key": (row.stack, row.axis == "Right"),
                 "amplify": row.amplify, "unit": unit, "label": label,
@@ -3116,9 +3146,11 @@ class Workspace:
                                           {"heepidermis": read_heepidermis,
                                            "biopac": read_biopac, "tests": read_tests,
                                            "shimmer": read_shimmer,
-                                           "arduino": read_heepidermis},  # same format
+                                           "gateway": read_heepidermis,  # same format
+                                           "arduino": read_heepidermis},  # before the rename
                                           {"stroop": "tests"},
                                           {"heepidermis": VCOGui.prepare_loaded_recording,
+                                           "gateway": VCOGui.prepare_loaded_recording,
                                            "arduino": VCOGui.prepare_loaded_recording})
                 self.file_action = "load"
                 self.file_status.set("Loading all devices and signals…")
@@ -3264,13 +3296,14 @@ class Workspace:
     def _migrate_legacy_state(state):
         """Rename the pre-refactor Stroop device to the generic Tests device."""
         devices = state.get("devices")
-        if isinstance(devices, dict) and "stroop" in devices and "tests" not in devices:
-            devices["tests"] = devices.pop("stroop")
+        for old, new in RENAMED_DEVICES.items():
+            if isinstance(devices, dict) and old in devices and new not in devices:
+                devices[new] = devices.pop(old)
         rows = state.get("rows")
         if isinstance(rows, list):
             for row in rows:
-                if isinstance(row, dict) and row.get("device") == "stroop":
-                    row["device"] = "tests"
+                if isinstance(row, dict) and row.get("device") in RENAMED_DEVICES:
+                    row["device"] = RENAMED_DEVICES[row["device"]]
         return state
 
     def _load_state(self):
@@ -3379,8 +3412,9 @@ class Workspace:
     def _migrate_legacy_bundle(bundle):
         """Rename the pre-refactor Stroop device to the generic Tests device."""
         devices = bundle.get("devices")
-        if isinstance(devices, dict) and "stroop" in devices and "tests" not in devices:
-            devices["tests"] = devices.pop("stroop")
+        for old, new in RENAMED_DEVICES.items():
+            if isinstance(devices, dict) and old in devices and new not in devices:
+                devices[new] = devices.pop(old)
         workspace = bundle.get("workspace")
         if isinstance(workspace, dict):
             Workspace._migrate_legacy_state(workspace)

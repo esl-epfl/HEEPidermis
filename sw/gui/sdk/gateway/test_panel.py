@@ -18,21 +18,22 @@ from unittest.mock import patch
 
 class ArduinoPacketTests(unittest.TestCase):
     def panel(self):
-        from gui.sdk.arduino.panel import ArduinoGUI
+        from gui.sdk.gateway.panel import GatewayGUI
         from gui.sdk.heepidermis.panel import PacketHistory
 
-        panel = ArduinoGUI.__new__(ArduinoGUI)
+        panel = GatewayGUI.__new__(GatewayGUI)
         panel.recording_state = "running"
         panel.new_recording = False
         panel.lock = threading.Lock()
         panel.preview = True  # tests write no autosave files
+        panel.debug = True  # debug mode: the lines become its signals
         logs = []
         panel._log = lambda message, stream="info": logs.append(message)
         panel.decoder = PacketHistory(panel._log)
         return panel, logs
 
     def feed(self, panel, received_at, line):
-        with patch("gui.sdk.arduino.panel.time.monotonic", return_value=received_at):
+        with patch("gui.sdk.gateway.panel.time.monotonic", return_value=received_at):
             panel._handle_line(line)
 
     def assert_values(self, actual, expected):
@@ -107,19 +108,19 @@ class ArduinoPacketTests(unittest.TestCase):
             self.feed(panel, 100.0, f"F,@4,{header},1,0,4,1000,1000,500,50")
         saved = panel.get_series()
         offset = 2.5  # workspace alignment, included in exported signal times
-        exported = [{"device": "arduino", "signal": name,
+        exported = [{"device": "gateway", "signal": name,
                      "data": dict(data, times=[t + offset for t in data["times"]])}
                     for name, data in saved.items()]
         with tempfile.TemporaryDirectory() as folder:
             path = write_session(Path(folder) / "session.csv", {"version": 1, "workspace": {}},
-                                 {"arduino": panel.recording_snapshot()}, exported)
+                                 {"gateway": panel.recording_snapshot()}, exported)
             directory, _config, files, notes = read_session(
-                path, {"arduino": read_recording},
-                preparers={"arduino": app.VCOGui.prepare_loaded_recording})
+                path, {"gateway": read_recording},
+                preparers={"gateway": app.VCOGui.prepare_loaded_recording})
             with directory:
                 loaded, _ = self.panel()
-                loaded.load_prepared_recording(files["arduino"], notes["prepared"]["arduino"])
-                loaded.restore_device_signals(notes["device_signals"]["arduino"], offset)
+                loaded.load_prepared_recording(files["gateway"], notes["prepared"]["gateway"])
+                loaded.restore_device_signals(notes["device_signals"]["gateway"], offset)
         restored = loaded.get_series()
         self.assertEqual(set(restored), set(saved))
         for name, data in saved.items():
@@ -127,11 +128,12 @@ class ArduinoPacketTests(unittest.TestCase):
             self.assert_values(restored[name]["values"], data["values"])
             self.assertEqual(len(set(restored[name]["segments"])), 2, name)
 
-    def test_packets_are_ignored_while_not_recording(self):
+    def test_packets_are_ignored_outside_debug_mode(self):
         panel, _ = self.panel()
-        panel.recording_state = "stopped"
-        panel._handle_line("S,1000")
+        panel.debug = False
+        panel._handle_line("S,@1,1,1000,10,8,1,2500")
         self.assertEqual(panel.get_series(), {})
+        self.assertEqual(panel.signals(), {})
 
     def test_unknown_and_invalid_packets_are_logged_without_raising(self):
         panel, logs = self.panel()
@@ -142,7 +144,7 @@ class ArduinoPacketTests(unittest.TestCase):
         self.assertTrue(any("Ignored packet" in message for message in logs))
 
     def test_the_longest_batch_survives_the_ble_line_stream(self):
-        from gui.sdk.arduino.panel import load_protocol
+        from gui.sdk.gateway.panel import load_protocol
 
         protocol = load_protocol()
         line = ("S,@1,4294967295,99999999999,10,255,2048," + ",".join(["65535"] * 2048)).encode()
@@ -162,16 +164,16 @@ class ArduinoPacketTests(unittest.TestCase):
         self.assertEqual(panel.invalid_spans(), [])
 
 
-class ArduinoMonitorTests(unittest.TestCase):
+class GatewayMonitorTests(unittest.TestCase):
     def test_queued_messages_reach_their_terminals_and_polling_continues(self):
-        from gui.sdk.arduino.panel import ArduinoGUI
+        from gui.sdk.gateway.panel import GatewayGUI
 
         try:
             root = tk.Tk()
         except tk.TclError as error:
             self.skipTest(str(error))
         root.withdraw()
-        panel = ArduinoGUI(root)
+        panel = GatewayGUI(root)
         errors = []
         root.report_callback_exception = lambda *args: errors.append(args)
         try:
@@ -188,7 +190,8 @@ class ArduinoMonitorTests(unittest.TestCase):
             self.assertNotIn("DEC C,", panel.log.get("1.0", "end"))
             self.assertIn("Scanning", panel.info_log.get("1.0", "end"))
             self.assertNotIn("Scanning", panel.log.get("1.0", "end"))
-            self.assertEqual(panel.notice.get(), "Connected · ready")
+            self.assertEqual(panel.connection(), ("ok", "Connected · ready"))
+            self.assertEqual(panel.rows["node"][1].get(), "connected")
 
             panel._log("DEC S,1000,500", "dec")
             root.after(150, root.quit)

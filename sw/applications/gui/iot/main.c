@@ -25,13 +25,14 @@
 #include "acquisition.h"
 #include "decompose.h"
 #include "features.h"
+#include "classify.h"
 #include "transmit.h"
 
 #define GPIO_TRANSMIT 0
 
 // JTAG progress: 1 waiting, 2 conversion, 3 decomposition (+ peak detection),
 // 4 features,
-// 5 transmission, 6 settings. Timer deltas include ISR time, exclude WFI.
+// 5 transmission, 6 settings, 7 inference. Timer deltas include ISR time, exclude WFI.
 volatile uint32_t iot_progress;
 volatile uint32_t iot_processing_cycles, iot_transmit_cycles;
 
@@ -119,6 +120,10 @@ int main(void) {
         iot_progress = 4;
         iot_extract_features(batch, valid_samples);
         if (iot_batch_status != IOT_STATUS_VALID) iot_features.status = iot_batch_status;
+#endif
+#if IOT_PROCESSING_LEVEL >= 3
+        iot_progress = 7;
+        iot_classify(); // inherits the feature status
 #endif
         iot_processing_cycles = timer_get_cycles() - started;
         iot_progress = 5;

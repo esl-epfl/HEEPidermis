@@ -732,6 +732,8 @@ class RenderFrameTests(unittest.TestCase):
         line = trace_for("line")
         self.assertTrue(line["line"])
         self.assertFalse(line["markers"] or line["steps"] or line["spline"])
+        # Batch results are stamped at the batch end: hold each value back.
+        self.assertEqual(trace_for("steps")["steps"], "pre")
 
     def test_spline_smoothing_passes_through_every_sample(self):
         from gui.common.plots import spline_points

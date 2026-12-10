@@ -168,6 +168,13 @@ rejected.
   inference checks the device's announced configuration against the model
   and refuses to classify a mismatch.
 
+  The same script also writes the decision boundary of the
+  `FIRMWARE_MODEL` (default `device_ratios_30s.joblib`, 300-sample batches at 10 Hz) as
+  fixed-point constants to `sw/applications/gui/iot/svm_model.h`, which the
+  firmware's inference level (`IOT_PROCESSING_LEVEL 4`) compiles in.
+  The header also exports normalized coefficients for Distance (level 3):
+  signed Euclidean distance in the raw two-ratio plane, positive toward stress.
+
   Train these features with `tools/train_device_ratios.py` (LOPO over the
   training subjects, held-out evaluation on the test subjects, models saved
   to `models/`): the device is authoritative, so training adapts to the

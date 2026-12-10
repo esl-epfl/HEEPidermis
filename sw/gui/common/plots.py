@@ -73,7 +73,10 @@ class Trace:
     alpha: float = 1.0
     zorder: int = 0
     markers: bool = False
-    steps: bool = False
+    # False: no steps. "post" (or True): each value holds until the next
+    # sample (dLC zero-order hold). "pre": each value covers the interval
+    # since the previous sample, for batch results stamped at the batch end.
+    steps: object = False
     line: bool = True
     spline: bool = False
     axis_events: object = ()  # (time, signed level change, packet kind)
@@ -399,7 +402,15 @@ class TimePlot(tk.Canvas):
                 if trace.spline:
                     points = spline_points(points)
                 coords = [coordinate for t, value in points for coordinate in (x(t), y(value, trace.right))]
-                if trace.steps and len(coords) >= 4:
+                if trace.steps == "pre" and len(coords) >= 4:
+                    # Value i spans (t[i-1], t[i]]: jump at the previous
+                    # sample. The first value has no previous sample, so it
+                    # reaches back by the run's first interval (one batch).
+                    stepped = [2 * coords[0] - coords[2], coords[1], coords[0], coords[1]]
+                    for index in range(2, len(coords), 2):
+                        stepped.extend([coords[index - 2], coords[index + 1], coords[index], coords[index + 1]])
+                    coords = stepped
+                elif trace.steps and len(coords) >= 4:
                     stepped = coords[:2]
                     for index in range(2, len(coords), 2):
                         stepped.extend([coords[index], coords[index - 1], coords[index], coords[index + 1]])

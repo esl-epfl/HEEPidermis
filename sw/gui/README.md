@@ -24,6 +24,9 @@ The window is organized for wide screens:
   is draggable, so the reports and annotation menu can be given more vertical
   space when needed. A workspace **Messages** tab collects anything that could
   not be done (skipped recordings, unreadable rows, display errors).
+  Warnings appear yellow; errors and disconnections appear red. The annotation
+  editor uses a narrow left column (actions, type/color, start/end, label and
+  description), leaving the remaining width for the annotation list.
 
 ## Devices and SDKs
 
@@ -284,7 +287,11 @@ the y-axis side (Left/Right), the y-axis **Range** — `Auto` fits the visible
 data, `Fixed` pins it to the Min/Max fields (NRMSE defaults to 0–100,
 correlation to −1–1, device signals to Auto) — the line style
 (`line` linear, `markers` the raw samples as dots with no interpolation,
-`steps` zero-order hold, `spline` Catmull-Rom smoothing that passes through
+`steps` holds each value back to the previous sample, because batch results
+such as device features and inference are stamped at the batch end and
+describe the preceding batch, `t − T_batch … t` (the first value reaches back
+one interval; dLC zero-order hold still holds levels forward), `spline`
+Catmull-Rom smoothing that passes through
 every sample; all display-only, the recorded data is untouched), an
 amplification (0.01x–100x, `normalize`, or
 `normalize row/axis`), color, α and z-order (see the Tests section for how
@@ -576,9 +583,13 @@ each mode runs every stage before it and sends its own packet:
 holds samples), **Decomposition** (level 1, `D` packets with the device's
 tonic/phasic components, batches up to 300 samples) and **Feature extraction**
 (level 2, `F` packets with peak count, summed peak amplitude and tonic change).
-**Distance** and **Inference** are listed but not implemented in the firmware
-yet; Build refuses them. The **Debug** checkbox also sends the previous
-stage's packet (`S` before `D`, `D` before `F`). Only the parameters of the
+**Inference** (level 4, `I` packets with the device's own SVM class per
+window, 0 = not stress / 1 = stress, offered as the **Device inference**
+signal). **Distance** (level 3) reports signed geometric distance in the
+two-ratio feature plane as **Device boundary distance** (positive = stress).
+Debug sends F then M for Distance, and M then I for Inference.
+The **Debug** checkbox also sends the previous
+stage's packet (`S` before `D`, `D` before `F`, `F` before `M`, `M` before `I`). Only the parameters of the
 selected stages are shown: from Decomposition on the **Tonic window rising**
 and **Tonic window falling** (the tonic is an exponential moving mean with a
 window of 2^n samples, n = 0–15, default 7 = 12.8 s at 10 Hz; equal values give

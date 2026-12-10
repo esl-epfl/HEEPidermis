@@ -24,7 +24,7 @@ ANNOTATION_COLUMNS = ("annotation_color", "annotation_description", "annotation_
 # restored from their exported signal rows.
 DEVICE_SIGNALS = ("device_tonic_ns", "device_phasic_ns",
                   "tonic_ratio", "coastline_ratio", "window_tonic_ns",
-                  "window_coastline_ns")
+                  "window_coastline_ns", "device_inference", "device_distance")
 
 
 def metadata_path(path):

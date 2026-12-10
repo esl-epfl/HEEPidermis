@@ -26,6 +26,8 @@ def make_gui(**extra):
         feature_tonic_ns=[], feature_coast_ns=[], applied_feature_config=None,
         decomp_times=[], decomp_tonic_ns=[], decomp_phasic_ns=[],
         feature_ids=[], decomp_ids=[],
+        inference_times=[], inference_labels=[], inference_ids=[],
+        iot_inference_last_id=None,
         iot_debug_stamps={}, iot_feature_last_id=None,
         _stream_current_status=lambda current, code: None,
         _log=lambda *_: None,
@@ -423,6 +425,38 @@ class FeaturePacketTests(unittest.TestCase):
         self.assertEqual(sorted(label for _t, label, _c, _signal in both), ["batch", "peak"])
         self.assertEqual(panel.plot_snapshot(()).get_markers(0.0, 10.0), [])
 
+    def test_inference_packets_store_the_device_class(self):
+        gui = make_gui(first_sample_clock=None)
+        # Debug pair: the I packet reuses the stamp of its batch's F packet.
+        self.assertTrue(VCOGui._handle_acquisition_line(
+            gui, "F,@4,1,1000,10,8,10,0,4,1000,1000,1000,0", 101.0))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "I,@5,1,1000,10,8,10,0,1,1", 101.3))
+        self.assertEqual(gui.inference_labels, [1.0])
+        self.assertEqual(gui.inference_times, gui.feature_times)
+        # Inference alone (normal mode) and a skipped window.
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "I,@5,2,2000,10,8,10,0,1,0", 102.0))
+        self.assertTrue(VCOGui._handle_acquisition_line(gui, "I,@5,3,3000,10,8,10,3,0", 103.0))
+        self.assertEqual(gui.inference_labels, [1.0, 0.0])
+        self.assertEqual(gui.inference_ids, [1, 2])
+
+    def test_distance_packets_store_signed_ratio_distance(self):
+        gui = make_gui(first_sample_clock=None)
+        for batch_id, value in ((1, -1250), (2, 0), (3, 250)):
+            line = f"M,@6,{batch_id},{batch_id*1000},10,8,10,0,1,{value}"
+            self.assertTrue(VCOGui._handle_acquisition_line(gui, line, 100. + batch_id))
+        self.assertEqual(gui.distance_labels, [-1.25, 0., .25])
+        self.assertEqual(gui.distance_ids, [1, 2, 3])
+        VCOGui._handle_acquisition_line(gui, "M,@6,4,4000,10,8,10,3,0", 104.)
+        self.assertEqual(len(gui.distance_labels), 3)
+
+    def test_inference_debug_reuses_distance_timestamp(self):
+        gui = make_gui(first_sample_clock=None)
+        VCOGui._handle_acquisition_line(gui, "M,@6,1,1000,10,8,10,0,1,250", 101.)
+        VCOGui._handle_acquisition_line(gui, "I,@5,1,1000,10,8,10,0,1,1", 103.)
+        self.assertEqual(gui.inference_times, gui.distance_times)
+        self.assertEqual(gui.inference_labels, [1.])
+        self.assertEqual(gui.feature_times, [])
+
     def test_flat_window_keeps_its_raw_values(self):
         gui = make_gui(first_sample_clock=None)
         # A constant window: ratios 1 (1000 milli), coastline 0 nS.
@@ -566,12 +600,10 @@ class DecompositionPacketTests(unittest.TestCase):
             gui, "D,0,2000000,520,13,700000,600000,05", 101.0))
         self.assertEqual(gui.decomp_times, [])
 
-    def test_mode_3_metadata_packet_is_rejected_until_implemented(self):
-        # Levels 3 (distance to inference boundary) and 4 (inference) are
-        # reserved: the GUI must not present them as operational results.
+    def test_mode_3_metadata_packet_is_accepted(self):
         gui = make_gui(first_sample_clock=100.0)
         self.assertTrue(VCOGui._handle_acquisition_line(gui, "C,3,4,10,10", 100.0))
-        self.assertEqual(gui.applied_mode, 0)  # unchanged: the packet was rejected
+        self.assertEqual(gui.applied_mode, 3)
 
     def test_versioned_settings_identifier_announces_level_and_values(self):
         gui = make_gui(first_sample_clock=100.0)
@@ -581,7 +613,7 @@ class DecompositionPacketTests(unittest.TestCase):
         self.assertEqual(gui.applied_feature_config, (9, 5, 15, 8))
         self.assertEqual(gui.decomp_times, [])  # settings, never values
         # Malformed versioned identifiers are consumed and dropped.
-        for bad in ("X,@3,1,7", "X,@3,3,7,7,10,2", "X,@3,0,7,7,10,2",
+        for bad in ("X,@3,1,7", "X,@3,5,7,7,10,2", "X,@3,0,7,7,10,2",
                     "X,@3,2,7,7,0,2", "X,@3,1,16,7,10,2", "X,@3,1,7,-1,10,2",
                     "X,@3,1,7,7,10,0", "X,@3,1,7,7,10,9", "X,@3,1,7,7,10,2,9"):
             self.assertTrue(VCOGui._handle_acquisition_line(gui, bad, 100.3))
@@ -744,15 +776,22 @@ class DeviceOnlySaveTests(unittest.TestCase):
         snapshot = panel_obj.recording_snapshot()
         self.assertEqual(snapshot["count"], 0)
         signals = [{"device": "heepidermis", "signal": "tonic_ratio", "unit": "",
-                    "data": {"times": [1.0, 2.0], "values": [1.2, 1.1], "segments": [0, 0]}}]
+                    "data": {"times": [1.0, 2.0], "values": [1.2, 1.1], "segments": [0, 0]}},
+                   # Level 4 debug (M + I only): the recording holds nothing else.
+                   {"device": "heepidermis", "signal": "device_inference", "unit": "class",
+                    "data": {"times": [3.0, 6.0], "values": [0.0, 1.0], "segments": [0, 0]}},
+                   {"device": "heepidermis", "signal": "device_distance", "unit": "×",
+                    "data": {"times": [3.0, 6.0], "values": [-0.5, 0.2], "segments": [0, 0]}}]
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "device_only.csv"
             write_session(path, {"version": 1, "workspace": {}}, {"heepidermis": snapshot},
                           signals, [], True)
             _directory, _config, _files, extra = read_session(
                 path, {"heepidermis": lambda name: read_recording(name, allow_empty=True)})
-            self.assertEqual(extra["device_signals"]["heepidermis"]["tonic_ratio"]["values"],
-                             [1.2, 1.1])
+            restored = extra["device_signals"]["heepidermis"]
+            self.assertEqual(restored["tonic_ratio"]["values"], [1.2, 1.1])
+            self.assertEqual(restored["device_inference"]["values"], [0.0, 1.0])
+            self.assertEqual(restored["device_distance"]["values"], [-0.5, 0.2])
             _directory.cleanup()
 
 

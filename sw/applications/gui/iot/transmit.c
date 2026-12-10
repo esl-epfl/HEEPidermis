@@ -10,6 +10,7 @@
 #include "acquisition.h"
 #include "decompose.h"
 #include "features.h"
+#include "classify.h"
 #include "div64.h"
 
 #include <stdint.h>
@@ -129,9 +130,8 @@ void iot_transmit_feature_info(void) {
 
 #endif // IOT_PROCESSING_LEVEL >= 1
 
-#if IOT_STORE_TONIC
-
 // Signed decimal without printf: emit the sign before the magnitude.
+#if IOT_STORE_TONIC || IOT_PROCESSING_LEVEL >= 3
 static void signed_field(int32_t value) {
     if (value < 0) {
         _writestr(",-");
@@ -140,6 +140,10 @@ static void signed_field(int32_t value) {
         field((uint32_t)value);
     }
 }
+
+#endif
+
+#if IOT_STORE_TONIC
 
 void iot_transmit_decomposition(const uint16_t *conductance_nS) {
     gpio_write(GPIO_TRANSMIT, true);
@@ -208,6 +212,43 @@ void iot_transmit_features(void) {
 
 #endif // IOT_PROCESSING_LEVEL >= 2
 
+#if IOT_PROCESSING_LEVEL >= 3
+
+static void transmit_classification(bool distance) {
+    gpio_write(GPIO_TRANSMIT, true);
+    // Same header as F,@4; the single value is the class (0 = not stress,
+    // 1 = stress). Invalid windows carry no value.
+    _writestr(distance ? "M,@6" : "I,@5");
+    field(iot_batch_id);
+    _writestr(",");
+    timestamp_ms(iot_batch_end_cycles);
+    field(IOT_FS_HZ);
+    field(iot_current_na / IDAC_LSB_NA);
+    field(iot_batch_samples);
+    field(iot_inference.status);
+    bool valid = iot_inference.status == IOT_STATUS_VALID;
+    field(valid ? 1 : 0); // value count
+    if (valid) {
+        if (distance) signed_field(iot_inference.distance_milli);
+        else field(iot_inference.label);
+    }
+    _writestr("\n");
+    while (!(mmio_region_read32(mmio_region_from_addr((uintptr_t)UART_START_ADDRESS),
+                                UART_STATUS_REG_OFFSET) & UART_STATUS_TXEMPTY)) {
+    }
+    gpio_write(GPIO_TRANSMIT, false);
+}
+
+void iot_transmit_distance(void) {
+    transmit_classification(true);
+}
+
+void iot_transmit_inference(void) {
+    transmit_classification(false);
+}
+
+#endif // IOT_PROCESSING_LEVEL >= 3
+
 void iot_transmit_selected(const uint16_t *conductance_nS) {
     (void)conductance_nS;
     iot_transmit_info();
@@ -220,7 +261,13 @@ void iot_transmit_selected(const uint16_t *conductance_nS) {
 #if IOT_STORE_TONIC // level 1, or level 2 in debug mode
     iot_transmit_decomposition(conductance_nS);
 #endif
-#if IOT_PROCESSING_LEVEL == 2
+#if IOT_PROCESSING_LEVEL == 2 || (IOT_PROCESSING_LEVEL == 3 && IOT_FEATURES_DEBUG)
     iot_transmit_features();
+#endif
+#if IOT_PROCESSING_LEVEL == 3 || (IOT_PROCESSING_LEVEL == 4 && IOT_FEATURES_DEBUG)
+    iot_transmit_distance();
+#endif
+#if IOT_PROCESSING_LEVEL == 4
+    iot_transmit_inference();
 #endif
 }
