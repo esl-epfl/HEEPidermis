@@ -15,7 +15,7 @@
 #define IOT_FS_HZ 10
 // Reporting frequency, in samples per DMA buffer half. The CPU wakes up,
 // converts and transmits once per IOT_REPORT_SAMPLES samples.
-#define IOT_REPORT_SAMPLES 30
+#define IOT_REPORT_SAMPLES 300
 // Injected current in nA (multiple of IDAC_LSB_NA). Startup value only: the
 // GUI updates the current at run time through the iot_requested_current_na
 // JTAG symbol, applied between batches.
@@ -25,7 +25,7 @@
 // and coastline ratios), 4 = + inference (I packets: linear SVM class,
 // 0 = not stress, 1 = stress, boundary from svm_model.h).
 // 3 = signed geometric distance to the boundary (M packets, thousandths).
-#define IOT_PROCESSING_LEVEL 4
+#define IOT_PROCESSING_LEVEL 0
 // Diagnostic: freeze the P reference used by the LUT conversion to a fixed
 // frequency (Hz) instead of measuring it from the coarse counter each batch.
 // 0 = measure normally. With a nonzero value the absolute conductance is
